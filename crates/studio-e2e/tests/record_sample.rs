@@ -37,7 +37,7 @@ fn a_running_take_refuses_a_sample_and_names_the_chord() {
     let mut studio = hermetic();
 
     studio.press_until_taken(|studio| studio.chord("ctrl+shift+r"));
-    studio.pump();
+    studio.wait_for_take_start();
     assert!(
         studio.status().starts_with("● recording - "),
         "the take started: {}",

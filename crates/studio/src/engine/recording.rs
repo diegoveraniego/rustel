@@ -5,7 +5,12 @@ impl StudioEngine {
 
     /// Start writing the final mix to `path`. With nothing playing the
     /// device is opened on a silent score first, so the take starts now.
-    pub fn start_recording(&mut self, path: std::path::PathBuf) -> Result<(), RuntimeError> {
+    /// Returns the path the writer opened: `path`, or `path` with `-2`,
+    /// `-3`... when it is taken.
+    pub fn start_recording(
+        &mut self,
+        path: std::path::PathBuf,
+    ) -> Result<std::path::PathBuf, RuntimeError> {
         if self.closing_recording.is_some() {
             return Err(RuntimeError::Message(
                 "the previous take is still closing".into(),
@@ -29,6 +34,7 @@ impl StudioEngine {
         let sample_rate = live.device.sample_rate();
         let writer = TakeWriter::start(path, sample_rate)
             .map_err(|error| RuntimeError::Message(format!("cannot record: {error}")))?;
+        let opened = writer.path().to_path_buf();
         let capture = live
             .device
             .start_recording_capture()
@@ -46,7 +52,7 @@ impl StudioEngine {
             tap_dropped_seen: 0,
             scratch: Vec::with_capacity(1 << 16),
         });
-        Ok(())
+        Ok(opened)
     }
 
     /// Close and join the take. On success, everything queued reaches disk
@@ -228,7 +234,11 @@ impl StudioEngine {
     /// as a machine with no input refuses it when the config opens no
     /// default input ([`StudioConfig::open_default_input`], a harness's
     /// setting).
-    pub fn start_sample_recording(&mut self, path: std::path::PathBuf) -> Result<(), RuntimeError> {
+    /// Returns the path the writer opened, as `start_recording` does.
+    pub fn start_sample_recording(
+        &mut self,
+        path: std::path::PathBuf,
+    ) -> Result<std::path::PathBuf, RuntimeError> {
         if self.recording.is_some() || self.closing_recording.is_some() {
             return Err(RuntimeError::Message(
                 "a take is recording - finish the take before recording a sample".into(),
@@ -266,6 +276,7 @@ impl StudioEngine {
         }
         let writer = TakeWriter::start(path, sample_rate)
             .map_err(|error| RuntimeError::Message(format!("cannot record: {error}")))?;
+        let opened = writer.path().to_path_buf();
         self.sample_recording = Some(SampleRecording {
             writer,
             cursor: ring.written(),
@@ -273,7 +284,7 @@ impl StudioEngine {
             own_input,
             dropped: 0,
         });
-        Ok(())
+        Ok(opened)
     }
 
     pub fn is_recording_sample(&self) -> bool {

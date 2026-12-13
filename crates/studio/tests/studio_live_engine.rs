@@ -79,7 +79,7 @@ fn recording_a_native_audition_preserves_nonzero_interior_pcm() {
     let capture_id = worker.try_record(Some(path.clone())).expect("start queued");
     assert!(matches!(
         reply(&worker, capture_id, &mut stopped),
-        RecordingReply::Started { capture_id: received } if received == capture_id
+        RecordingReply::Started { capture_id: received, .. } if received == capture_id
     ));
     assert!(!stopped);
     // Startup has already run its intentional allocator canary. Global

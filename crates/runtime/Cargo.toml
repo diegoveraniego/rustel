@@ -240,8 +240,8 @@ objc2-game-controller = { version = "0.3", optional = true, default-features = f
 
 [target.'cfg(unix)'.dependencies]
 # Signal handling for graceful cancellation, handle-relative nonblocking
-# opens for the confined local sample routes, and freed heap handed back to
-# the system.
+# opens for the confined local sample routes, freed heap handed back to
+# the system, and the local time zone for filenames.
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
@@ -249,7 +249,8 @@ libc = "0.2"
 # text.
 libc = "0.2"
 # Validate an opened sample handle's final path before serving from it,
-# and hold the shared Link port beside any other participant.
+# hold the shared Link port beside any other participant, and read the local
+# time zone for filenames.
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Networking_WinSock",
@@ -258,6 +259,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_ProcessStatus",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
+  "Win32_System_Time",
 ] }
 
 [dev-dependencies]

@@ -225,6 +225,8 @@ pub struct ExportSheet {
     /// Digits typed into the number under the caret, until they are taken.
     typed: String,
     pub target: PathBuf,
+    /// The musician edited `target`: it is written as it reads.
+    path_typed: bool,
     /// Vim Command mode until `i` or `a` asks to type.
     pub(crate) vim_insert: bool,
 }
@@ -250,6 +252,7 @@ impl ExportSheet {
             field: Field::Length,
             typed: String::new(),
             target: PathBuf::new(),
+            path_typed: false,
             vim_insert: false,
         };
         sheet.target = directory.join(sheet.filename(unix_seconds));
@@ -500,6 +503,7 @@ impl ExportSheet {
                 let mut path = self.target.to_string_lossy().into_owned();
                 path.push(character);
                 self.target = PathBuf::from(path);
+                self.path_typed = true;
             }
             return;
         }
@@ -519,6 +523,7 @@ impl ExportSheet {
             let mut path = self.target.to_string_lossy().into_owned();
             path.pop();
             self.target = PathBuf::from(path);
+            self.path_typed = true;
             return;
         }
         self.typed.pop();
@@ -582,6 +587,14 @@ impl ExportSheet {
         self.commit_typed();
         self.retarget();
         self.settings
+    }
+
+    /// Keep the suggested name for this job until it finishes writing.
+    pub fn reserve_target(&self) -> std::io::Result<ExportTarget> {
+        if self.path_typed {
+            return Ok(self.target.clone().into());
+        }
+        ExportTarget::reserve(&self.target, self.settings.stems)
     }
 
     fn number_text(&self, field: Field) -> String {
@@ -708,6 +721,93 @@ impl ExportSamples {
     }
 }
 
+/// A suggested name owns a private directory beside the output during the bounce.
+#[derive(Debug)]
+pub struct ExportTarget {
+    pub(super) path: PathBuf,
+    reservation: Option<tempfile::TempDir>,
+}
+
+impl From<PathBuf> for ExportTarget {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            reservation: None,
+        }
+    }
+}
+
+impl ExportTarget {
+    fn reserve(target: &Path, stems: bool) -> std::io::Result<Self> {
+        use std::io::ErrorKind;
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        for number in 1.. {
+            let path = rustel_runtime::session_log::numbered_path(target, number);
+            let folder;
+            let output = if stems {
+                folder = rustel_audio::stems_folder(&path);
+                &folder
+            } else {
+                &path
+            };
+            let mut name = std::ffi::OsString::from(".rustel-export-");
+            name.push(output.file_name().ok_or(ErrorKind::InvalidInput)?);
+            let reservation = match tempfile::Builder::new()
+                .prefix(&name)
+                .rand_bytes(0)
+                .tempdir_in(parent)
+            {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                result => result?,
+            };
+            match output.symlink_metadata() {
+                Ok(_) => continue,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Ok(Self {
+                        path,
+                        reservation: Some(reservation),
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("every numbered export name is taken")
+    }
+
+    fn write(
+        self,
+        stems: bool,
+        render: impl FnOnce(&Path) -> Result<f64, String>,
+    ) -> Result<f64, String> {
+        let Some(reservation) = &self.reservation else {
+            return render(&self.path);
+        };
+        // The stems writer already creates its output directory exclusively.
+        if stems {
+            return render(&self.path);
+        }
+        let staged = reservation
+            .path()
+            .join(self.path.file_name().unwrap_or_default());
+        let outcome = render(&staged);
+        // A bounce can report a refused note after writing usable audio.
+        // Stopping before the first frame produces no file.
+        if staged.try_exists().map_err(|error| error.to_string())? {
+            tempfile::TempPath::try_from_path(staged)
+                .and_then(|file| {
+                    file.persist_noclobber(&self.path)
+                        .map_err(|error| error.error)
+                })
+                .map_err(|error| format!("cannot write {}: {error}", self.path.display()))?;
+        }
+        outcome
+    }
+}
+
 /// The render, on its own thread.
 pub struct ExportJob {
     pub scene_name: String,
@@ -737,7 +837,7 @@ impl ExportJob {
         score: ExportScore,
         settings: ExportSettings,
         config: SessionConfig,
-        target: PathBuf,
+        target: impl Into<ExportTarget>,
     ) -> std::io::Result<Self> {
         if settings.format == ExportFormat::Midi
             && matches!(settings.length, Length::UntilSilence { .. })
@@ -751,7 +851,9 @@ impl ExportJob {
             silence_hold_duration(hold_secs)?;
         }
         let (sender, receiver) = channel();
-        let path = target.clone();
+        let destination = target.into();
+        // The status line keeps the path while the worker owns its reservation.
+        let target = destination.path.clone();
         let progress = Arc::new(Progress {
             frames_written: AtomicUsize::new(0),
             frames_total: AtomicUsize::new(0),
@@ -770,14 +872,17 @@ impl ExportJob {
             // against, and a refusal it means to report becomes a crash.
             .stack_size(rustel_runtime::QUERY_WORKER_STACK_BYTES)
             .spawn(move || {
-                let _ = sender.send(render(
-                    &score,
-                    settings,
-                    config,
-                    &path,
-                    &worker_progress,
-                    &worker_finish,
-                ));
+                let outcome = destination.write(settings.stems, |path| {
+                    render(
+                        &score,
+                        settings,
+                        config,
+                        path,
+                        &worker_progress,
+                        &worker_finish,
+                    )
+                });
+                let _ = sender.send(outcome);
             })?;
         Ok(Self {
             scene_name,
@@ -1492,6 +1597,61 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_exports_keep_both_bounces_and_a_typed_name_is_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut sheet = ExportSheet::open(
+            "drums".into(),
+            ExportSettings {
+                length: Length::Cycles(0.125),
+                ..ExportSettings::default()
+            },
+            directory.path(),
+            0,
+        );
+        for stems in [false, true] {
+            sheet.settings.stems = stems;
+            let first = sheet.reserve_target().unwrap();
+            let second = sheet.reserve_target().unwrap();
+            let bounce = |target, score| {
+                ExportJob::start(
+                    "drums".into(),
+                    plain_score(score),
+                    sheet.settings,
+                    SessionConfig::default(),
+                    target,
+                )
+                .unwrap()
+            };
+            let second = bounce(second, "note('g4').s('sine')");
+            let first = bounce(first, "note('c3').s('sine')");
+            assert_eq!(first.target, sheet.target);
+            assert_eq!(
+                second.target,
+                rustel_runtime::session_log::numbered_path(&sheet.target, 2)
+            );
+            let audio = |job: &ExportJob| {
+                await_outcome(job, Duration::from_secs(120)).unwrap();
+                let output = if stems {
+                    job.output().join("main.wav")
+                } else {
+                    job.output()
+                };
+                rustel_runtime::test_support::read_pcm16_stereo_wav(&output).unwrap()
+            };
+            assert!(
+                audio(&first) != audio(&second),
+                "the exports contain different notes"
+            );
+        }
+
+        sheet.field = Field::Target;
+        sheet.backspace();
+        sheet.type_char('v');
+        std::fs::write(&sheet.target, "typed bounce").unwrap();
+        assert_eq!(sheet.reserve_target().unwrap().path, sheet.target);
+    }
+
+    #[test]
     fn the_sheet_moves_between_fields_and_takes_digits_and_arrows() {
         let mut sheet = ExportSheet::open(
             "drums".into(),
@@ -1499,9 +1659,10 @@ mod tests {
             Path::new("/sets/exports"),
             0,
         );
+        let stamp = rustel_runtime::session_log::dashed_timestamp(0);
         assert_eq!(
             sheet.target,
-            Path::new("/sets/exports/drums-1970-01-01T00-00-00.wav")
+            Path::new(&format!("/sets/exports/drums-{stamp}.wav"))
         );
         assert_eq!(sheet.field, Field::Length);
         sheet.key(KeyCode::Tab, false);
@@ -1521,7 +1682,7 @@ mod tests {
         assert_eq!(
             sheet.target,
             PathBuf::from(format!(
-                "/sets/exports/drums-1970-01-01T00-00-00.{}",
+                "/sets/exports/drums-{stamp}.{}",
                 format.extension()
             ))
         );

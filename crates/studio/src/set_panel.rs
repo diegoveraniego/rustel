@@ -38,8 +38,8 @@ pub struct TapeRow {
     pub bytes: u64,
     /// The tape being written right now.
     pub recording: bool,
-    /// When it was recorded, ISO 8601 from the tape's header, or read off
-    /// its name when the header cannot be.
+    /// When it was recorded, ISO 8601 UTC from the tape's header, or its
+    /// file's modification time when the header cannot be read.
     pub recorded: String,
 }
 
@@ -711,7 +711,9 @@ pub fn scan_tapes(directory: &Path, recording: Option<&Path>) -> Vec<TapeRow> {
         })
         .map(|path| {
             let name = super::scenes::replay_name(&path);
-            let recorded = recorded_at(&path).unwrap_or_else(|| recorded_from_name(&name));
+            let recorded = recorded_at(&path)
+                .or_else(|| modified_at(&path))
+                .unwrap_or_default();
             TapeRow {
                 recorded,
                 bytes: std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
@@ -739,13 +741,11 @@ fn recorded_at(path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The time a tape's name carries, `2026-09-05T12-09-48`, as ISO 8601, so
-/// a tape with no readable header still sorts with the rest.
-fn recorded_from_name(name: &str) -> String {
-    match name.split_once('T') {
-        Some((day, time)) if day.len() == 10 => format!("{day}T{}", time.replace('-', ":")),
-        _ => name.to_owned(),
-    }
+/// When a tape was last written, in UTC like the header, so a tape whose
+/// header cannot be read still sorts among the rest. Its name holds local
+/// time and would not compare with them.
+fn modified_at(path: &Path) -> Option<String> {
+    modified_seconds(path).map(rustel_runtime::session_log::iso8601_utc)
 }
 
 /// Shorten only generated timestamp names, leaving user names untouched.
@@ -807,14 +807,20 @@ fn blank_on_disk(path: &Path) -> bool {
 /// When the file was last saved, read off its mtime when the panel
 /// reads the folder: `Sep 24 03:15:30`. None when the file cannot be asked.
 fn saved_at(path: &Path) -> Option<String> {
-    let seconds = std::fs::metadata(path)
-        .ok()?
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs() as i64;
-    readable_stamp(&rustel_runtime::session_log::dashed_timestamp(seconds))
+    readable_stamp(&rustel_runtime::session_log::dashed_timestamp(
+        modified_seconds(path)?,
+    ))
+}
+
+/// The file's mtime in Unix seconds. None when the file cannot be asked.
+fn modified_seconds(path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    Some(
+        modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs() as i64,
+    )
 }
 
 /// Whether a score's row answers the filter: its name, or any value its
@@ -1611,6 +1617,38 @@ mod tests {
         let rows = panel.detail_rows();
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!(rows[1], "recorded 2026-09-24T03:15:30Z · 36 B");
+    }
+
+    /// A tape whose header cannot be read sorts by when its file was
+    /// written, in UTC like the headers beside it, not by the local time
+    /// in its name.
+    #[test]
+    fn a_tape_without_a_header_sorts_by_its_modification_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let header = directory
+            .path()
+            .join("session-2026-09-24T03-15-30.rustel-session");
+        std::fs::write(&header, "{\"recorded\":\"2026-09-24T03:15:30Z\"}\n").unwrap();
+        // Its name reads earlier than the other tape's header; its file was
+        // written later.
+        let broken = directory
+            .path()
+            .join("session-2026-09-24T00-00-00.rustel-session");
+        std::fs::write(&broken, "not a header\n").unwrap();
+        let written = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_790_300_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&broken)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(written))
+            .unwrap();
+        let tapes = scan_tapes(directory.path(), None);
+        assert_eq!(tapes[0].path, broken, "{tapes:?}");
+        assert_eq!(
+            tapes[0].recorded,
+            rustel_runtime::session_log::iso8601_utc(1_790_300_000)
+        );
+        assert_eq!(tapes[1].path, header);
     }
 
     /// An open score's detail says which strip it is on, when it is the

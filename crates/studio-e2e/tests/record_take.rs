@@ -27,7 +27,7 @@ fn ctrl_shift_r_starts_a_take_with_the_rec_chip() {
     let mut studio = rustel_studio_e2e::hermetic();
 
     studio.press_until_taken(|studio| studio.chord("ctrl+shift+r"));
-    studio.pump();
+    studio.wait_for_take_start();
     let status = studio.status().to_owned();
     assert!(
         status.starts_with("● recording - ") && status.contains(".wav · s(\""),
@@ -77,7 +77,7 @@ fn closing_a_silent_take_discards_it_and_the_next_take_is_fresh() {
     let mut studio = rustel_studio_e2e::hermetic();
 
     studio.press_until_taken(|studio| studio.chord("ctrl+shift+r"));
-    studio.pump();
+    studio.wait_for_take_start();
     let first = studio.status().to_owned();
     assert!(
         first.starts_with("● recording - ") && first.contains(".wav · s(\""),
@@ -99,7 +99,7 @@ fn closing_a_silent_take_discards_it_and_the_next_take_is_fresh() {
     );
 
     studio.press_until_taken(|studio| studio.chord("ctrl+shift+r"));
-    studio.pump();
+    studio.wait_for_take_start();
     let second = studio.status().to_owned();
     assert!(
         second.starts_with("● recording - ") && second.contains(".wav · s(\""),

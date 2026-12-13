@@ -176,22 +176,12 @@ impl App {
             self.dirty_frame = true;
             return;
         }
-        if let Some(request_id) = self.worker.try_record(Some(path.clone())) {
+        if let Some(request_id) = self.worker.try_record(Some(path)) {
             self.pending_recording = Some(request_id);
             self.reported_take_error = None;
-            self.status = format!(
-                "● recording - {} · s(\"{}\") once finished",
-                status_file_path(&path, self.ui_settings.show_full_paths),
-                recording_sound(&path)
-            );
-            self.log.push(
-                LogLevel::Info,
-                "take",
-                format!("started {}", path.display()),
-            );
-            self.record_control(serde_json::json!({
-                "take": { "started": path.file_name().map(|n| n.to_string_lossy().into_owned()) }
-            }));
+            // The file is named once the writer has opened it: a taken name
+            // becomes `-2`, `-3`...
+            self.status = "● recording…".into();
         } else {
             self.status = "engine busy - press again".into();
         }
@@ -275,10 +265,12 @@ impl App {
             self.pending_sample = None;
         }
         match outcome.result {
-            Ok(SampleReply::Started) => {
+            Ok(SampleReply::Started(path)) => {
                 if let Some(take) = self.sample_take.as_mut() {
-                    // The clock counts from when the engine took it.
+                    // The clock counts from when the engine took it, and the
+                    // file is the one the writer opened.
                     take.started = Instant::now();
+                    take.path = path;
                     self.log.push(
                         LogLevel::Info,
                         "take",
@@ -389,8 +381,21 @@ impl App {
             self.pending_recording = None;
         }
         match &outcome.result {
-            Ok(RecordingReply::Started { capture_id }) if requested => {
+            Ok(RecordingReply::Started { capture_id, path }) if requested => {
                 self.active_recording_id = Some(*capture_id);
+                self.status = format!(
+                    "● recording - {} · s(\"{}\") once finished",
+                    status_file_path(path, self.ui_settings.show_full_paths),
+                    recording_sound(path)
+                );
+                self.log.push(
+                    LogLevel::Info,
+                    "take",
+                    format!("started {}", path.display()),
+                );
+                self.record_control(serde_json::json!({
+                    "take": { "started": path.file_name().map(|n| n.to_string_lossy().into_owned()) }
+                }));
                 // A queued snapshot may still describe the previous take.
                 if let Some(snapshot) = self.snapshot.as_mut() {
                     snapshot.recording = None;
@@ -1141,7 +1146,10 @@ mod tests {
             assert_eq!(app.pending_recording, Some(3));
             app.handle_control(StudioControlEvent::Recording(RecordingOutcome {
                 request_id: Some(3),
-                result: Ok(RecordingReply::Started { capture_id: 3 }),
+                result: Ok(RecordingReply::Started {
+                    capture_id: 3,
+                    path: directory.path().join("take.wav"),
+                }),
             }));
             app.watch_take();
             assert_eq!(app.active_recording_id, Some(3));
@@ -1163,8 +1171,12 @@ mod tests {
             app.pending_recording = Some(4);
             app.handle_control(StudioControlEvent::Recording(RecordingOutcome {
                 request_id: Some(4),
-                result: Ok(RecordingReply::Started { capture_id: 4 }),
+                result: Ok(RecordingReply::Started {
+                    capture_id: 4,
+                    path: directory.path().join("take-2.wav"),
+                }),
             }));
+            assert!(app.status.contains("take-2"), "{}", app.status);
             assert_eq!(app.active_recording_id, Some(4));
             assert_eq!(app.pending_recording, None);
         }

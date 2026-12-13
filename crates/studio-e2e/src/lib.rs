@@ -234,6 +234,15 @@ impl Hermetic {
         }
     }
 
+    /// Wait for the writer to name the open take or report why it failed.
+    pub fn wait_for_take_start(&mut self) {
+        self.pump_until(
+            REC_CHIP_BUDGET,
+            "the writer answered the take request",
+            |studio| studio.status() != "● recording…",
+        );
+    }
+
     /// Turn the loop until the header's `● REC` chip has landed: the start
     /// reply and the first recording snapshot travel through the worker
     /// like everything else, so the chip is a beat behind the status that

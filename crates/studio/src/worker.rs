@@ -105,14 +105,14 @@ pub struct RecordingOutcome {
 
 #[derive(Clone, Debug)]
 pub enum RecordingReply {
+    /// `path` is the file the writer opened, numbered when the asked-for
+    /// name was taken.
     Started {
         capture_id: u64,
+        path: std::path::PathBuf,
     },
     /// The writer was joined; `status.error` still determines success.
-    Finished {
-        capture_id: u64,
-        status: TakeStatus,
-    },
+    Finished { capture_id: u64, status: TakeStatus },
     /// No active or closing recorder remains.
     NoActiveTake,
 }
@@ -126,7 +126,8 @@ pub struct SampleRecordingOutcome {
 
 #[derive(Clone, Debug)]
 pub enum SampleReply {
-    Started,
+    /// The file the writer opened, as for a take.
+    Started(std::path::PathBuf),
     /// The writer was joined; `status.error` still decides success.
     Finished(TakeStatus),
     /// Asked to finish with nothing recording.
@@ -2009,13 +2010,14 @@ fn process_command(
                 Some(
                     engine
                         .start_recording(path)
-                        .map(|()| {
+                        .map(|path| {
                             *recording = Some(RecordingCapture {
                                 capture_id: request_id,
                                 stop_request: None,
                             });
                             RecordingReply::Started {
                                 capture_id: request_id,
+                                path,
                             }
                         })
                         .map_err(|error| EngineFailure::runtime(&error, true)),
@@ -2055,7 +2057,7 @@ fn process_command(
             let result = match path {
                 Some(path) => engine
                     .start_sample_recording(path)
-                    .map(|()| SampleReply::Started)
+                    .map(SampleReply::Started)
                     .map_err(|error| EngineFailure::runtime(&error, true)),
                 None => Ok(engine
                     .stop_sample_recording()
@@ -2748,7 +2750,10 @@ mod tests {
             &mut pending,
             StudioControlEvent::Recording(RecordingOutcome {
                 request_id: Some(3),
-                result: Ok(RecordingReply::Started { capture_id: 3 }),
+                result: Ok(RecordingReply::Started {
+                    capture_id: 3,
+                    path: std::path::PathBuf::from("take.wav"),
+                }),
             }),
         );
         flush_pending_control(&sender, &mut pending);
@@ -2765,7 +2770,7 @@ mod tests {
             receiver.try_recv().unwrap(),
             StudioControlEvent::Recording(RecordingOutcome {
                 request_id: Some(3),
-                result: Ok(RecordingReply::Started { capture_id: 3 })
+                result: Ok(RecordingReply::Started { capture_id: 3, .. })
             })
         ));
         assert!(pending.is_empty());

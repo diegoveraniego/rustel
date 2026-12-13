@@ -172,9 +172,10 @@ pub fn write_crash_file(
 ) -> std::io::Result<std::path::PathBuf> {
     let stamp =
         rustel_runtime::session_log::dashed_timestamp(rustel_runtime::session_log::unix_now());
-    let path = directory.join(format!("crash-{stamp}.md"));
     std::fs::create_dir_all(directory)?;
-    let mut file = std::fs::File::create(&path)?;
+    let (path, mut file) = rustel_runtime::session_log::create_unique_file(
+        &directory.join(format!("crash-{stamp}.md")),
+    )?;
     writeln!(file, "# {} crashed", rustel_runtime::product::NAME)?;
     writeln!(file)?;
     match report {

@@ -153,9 +153,11 @@ pub struct TakeWriter {
 }
 
 impl TakeWriter {
-    /// Create the file, write its header, and start the thread.
+    /// Create the file, write its header, and start the thread. A file
+    /// already at `path` is never replaced: the take goes to `name-2.wav`,
+    /// `name-3.wav` and so on, and `status().path` says which.
     pub fn start(path: PathBuf, sample_rate: u32) -> io::Result<Self> {
-        let mut file = File::create(&path)?;
+        let (path, mut file) = rustel_runtime::session_log::create_unique_file(&path)?;
         write_header(&mut file, sample_rate, 0)?;
         file.flush()?;
         let shared = Arc::new(Shared {
@@ -178,6 +180,11 @@ impl TakeWriter {
             queued_samples: 0,
             final_signal: None,
         })
+    }
+
+    /// The file this take writes.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Hand over interleaved stereo frames. Returns `false` when the queue is
@@ -1596,7 +1603,25 @@ mod tests {
     #[test]
     fn a_take_is_named_like_its_tape() {
         let name = take_filename(0, Some(Path::new("/sets/live.strudel")));
-        assert_eq!(name, "live-1970-01-01T00-00-00.wav");
+        let stamp = rustel_runtime::session_log::dashed_timestamp(0);
+        assert_eq!(name, format!("live-{stamp}.wav"));
+    }
+
+    /// Two takes stamped with the same local time (the hour a
+    /// daylight-saving change repeats) both survive.
+    #[test]
+    fn a_take_on_a_taken_name_gets_a_number_and_spares_the_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("live-2026-11-01T01-30-00.wav");
+        std::fs::write(&path, "first take").unwrap();
+        let writer = TakeWriter::start(path.clone(), 48_000).unwrap();
+        let status = writer.finish();
+        assert_eq!(status.error, None);
+        assert_eq!(
+            status.path,
+            directory.path().join("live-2026-11-01T01-30-00-2.wav")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first take");
     }
 
     #[test]

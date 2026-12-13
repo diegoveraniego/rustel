@@ -169,12 +169,11 @@ impl App {
         let (settings, scene_name, target) = match self.export_sheet.as_mut() {
             Some(sheet) => {
                 let settings = sheet.settings();
-                (settings, sheet.scene_name.clone(), sheet.target.clone())
+                (settings, sheet.scene_name.clone(), sheet.reserve_target())
             }
             None => return,
         };
         self.export_settings = settings;
-        self.remember_export_directory(&target);
         let scene = self.scenes.current();
         let source = scene.editor.source().to_string();
         // What play runs, the bounce runs: both setups, global first, as
@@ -198,20 +197,24 @@ impl App {
                 set_folder: Some(self.scenes.directory().to_path_buf()),
             },
         };
-        match ExportJob::start(
-            scene_name,
-            score,
-            settings,
-            super::super::export::session_config(
-                &self.options.session,
-                self.ui_settings.max_polyphony,
-                self.worker.master().max_polyphony_override(),
-                &self.prefs.import_origins,
-                &self.prefs.sample_grants(),
-                self.csound_allowed,
-            ),
-            target,
-        ) {
+        let job = target.and_then(|target| {
+            self.remember_export_directory(&target.path);
+            ExportJob::start(
+                scene_name,
+                score,
+                settings,
+                super::super::export::session_config(
+                    &self.options.session,
+                    self.ui_settings.max_polyphony,
+                    self.worker.master().max_polyphony_override(),
+                    &self.prefs.import_origins,
+                    &self.prefs.sample_grants(),
+                    self.csound_allowed,
+                ),
+                target,
+            )
+        });
+        match job {
             Ok(job) => {
                 let early = if settings.format.is_audio() {
                     format!(
