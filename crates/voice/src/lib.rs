@@ -1266,7 +1266,7 @@ mod tests {
         let host = Stretcher {
             asked: std::cell::RefCell::new(Vec::new()),
         };
-        for ratio in [0.0, 0.01, 40.0] {
+        for ratio in [-0.01, 0.0, 40.0] {
             let refused = sample_controls(
                 &object(&format!(r#"{{"s":"pad","timeStretch":{ratio}}}"#)),
                 &host,

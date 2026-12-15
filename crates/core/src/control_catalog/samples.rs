@@ -334,12 +334,12 @@ pub(super) const TIME_STRETCH: ControlRow = ControlRow {
         name: "timeStretch",
         synonyms: &[],
         summary: "Play a sample for longer or shorter without changing its pitch.",
-        description: "A Rustel-only control. Renders the sample once at value times its length, with its pitch unchanged, and plays that body: 2 is twice as long, 0.5 is half, 1 is the sample itself. Applies to samples, not to soundfonts, live input, wavetables or synth voices. Accepted from 0.0625 to 16. Distinct from `stretch`, which shifts a voice's pitch and keeps its speed.",
+        description: "A Rustel-only control for samples. Renders the selected region once and keeps its pitch. A ratio of 2 doubles its duration. A ratio of 0.5 halves it. The output rounds to the nearest frame, with a minimum of one frame. A ratio of 1 plays the source unchanged. Soundfonts, live input, wavetables and synth voices do not support this control. Use `stretch` to shift pitch and keep the same speed.",
         params: &[
             ReferenceParam {
                 name: "ratio",
                 r#type: "number | Pattern",
-                description: "output duration / input duration, from `0.0625` to `16`. 1.0 plays the sample unchanged.",
+                description: "requested output duration divided by input duration. Use a positive ratio up to `16`. Values below `0.0625` use `0.0625`.",
             },
         ],
         examples: &[
