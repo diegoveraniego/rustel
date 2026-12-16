@@ -1114,7 +1114,7 @@ mod tests {
                 ..StudioSnapshot::default()
             });
             let layout = rustel_runtime::ui_events::visual_layout(source, 1).unwrap();
-            app.handle_control(StudioControlEvent::Layout(layout.clone()));
+            app.handle_control(StudioControlEvent::local_layout(layout.clone()));
             app.visual.start();
             let event = UiScheduledEvent {
                 onset_id: 1,
@@ -1166,7 +1166,7 @@ mod tests {
             assert!(app.mini_spans.is_empty());
             assert!(app.sliders.is_empty());
             // The layout can arrive after the reader has already moved away.
-            app.handle_control(StudioControlEvent::Layout(layout.clone()));
+            app.handle_control(StudioControlEvent::local_layout(layout.clone()));
             app.refresh_decorations();
             assert!(app.visual_revision.is_none());
             assert!(app.marks.is_empty());
@@ -1182,7 +1182,7 @@ mod tests {
             // Identical code in a different tape still belongs to that tape.
             let other = write_tape(directory.path(), "second", &[(0.0, source)]);
             app.open_replay_tab(&other);
-            app.handle_control(StudioControlEvent::Layout(layout));
+            app.handle_control(StudioControlEvent::local_layout(layout));
             app.refresh_decorations();
             assert!(app.visual_revision.is_none());
             assert!(app.marks.is_empty());

@@ -72,15 +72,25 @@ pub struct RelayTarget {
     /// The server's evaluation channel (`wss://flok.cc/pubsub`); `None` for
     /// a bare `y-websocket` server, which has no such channel.
     pub pubsub_url: Option<String>,
-    /// The session's page in the browser (`https://flok.cc/s/<room>`);
-    /// `None` for a bare `y-websocket` server, which has no page.
-    pub web_url: Option<String>,
+    /// The link to copy, with the pane selector separate from the socket address.
+    pub share_url: String,
     /// Room / session identifier (e.g. `my-jam`).
     pub room: String,
     /// Optional explicit pane document ID (e.g. `"1"` or `"2"`).
     /// When `None`, the client selects a pane of a target it plays or
     /// creates one once synced.
     pub doc_id: Option<String>,
+}
+
+impl RelayTarget {
+    pub fn share_pane(&mut self, id: &str) {
+        if let Some((base, _)) = self.share_url.split_once('#') {
+            self.share_url.truncate(base.len());
+        }
+        self.share_url.push_str("#doc=");
+        self.share_url
+            .extend(url::form_urlencoded::byte_serialize(id.as_bytes()));
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -193,35 +203,33 @@ fn parse_url_target(raw: &str) -> Result<RelayTarget, ParseTargetError> {
         format!("/{room}")
     };
 
+    let fragment = parsed.fragment().unwrap_or_default();
     let doc_id = parsed
         .query_pairs()
-        .find(|(k, _)| k == "doc" || k == "pane")
-        .map(|(_, v)| v.into_owned())
-        .or_else(|| parsed.fragment().and_then(extract_doc_id_from_kv))
-        .filter(|id| !id.is_empty());
+        .chain(url::form_urlencoded::parse(fragment.as_bytes()))
+        .find(|(key, value)| matches!(key.as_ref(), "doc" | "pane") && !value.is_empty())
+        .map(|(_, value)| value.into_owned());
 
-    Ok(RelayTarget {
-        ws_url: format!("{ws_scheme}://{host_port}{ws_path}"),
+    let ws_url = format!("{ws_scheme}://{host_port}{ws_path}");
+    let share_url = if relay {
+        let scheme = if ws_scheme == "wss" { "https" } else { "http" };
+        format!("{scheme}://{host_port}/{PAGE_PATH}/{room}")
+    } else {
+        // The share link takes a pane fragment. The socket keeps its original address.
+        ws_url.clone()
+    };
+    let mut target = RelayTarget {
+        ws_url,
         pubsub_url: relay.then(|| format!("{ws_scheme}://{host_port}/{PUBSUB_PATH}")),
-        web_url: relay.then(|| {
-            let scheme = if ws_scheme == "wss" { "https" } else { "http" };
-            format!("{scheme}://{host_port}/{PAGE_PATH}/{room}")
-        }),
+        share_url,
         room,
-        doc_id,
-    })
-}
-
-fn extract_doc_id_from_kv(fragment: &str) -> Option<String> {
-    for part in fragment.split('&') {
-        if let Some((key, value)) = part.split_once('=')
-            && matches!(key, "doc" | "pane")
-            && !value.is_empty()
-        {
-            return Some(value.to_owned());
-        }
+        doc_id: None,
+    };
+    if let Some(id) = doc_id.as_deref() {
+        target.share_pane(id);
     }
-    None
+    target.doc_id = doc_id;
+    Ok(target)
 }
 
 fn validate_room_name(room: &str) -> Result<(), ParseTargetError> {
@@ -274,11 +282,17 @@ mod tests {
         assert_eq!(target.ws_url, "ws://127.0.0.1:3000/doc/local-jam");
         assert_eq!(target.room, "local-jam");
         assert_eq!(target.doc_id.as_deref(), Some("2"));
+        assert_eq!(target.share_url, "http://127.0.0.1:3000/s/local-jam#doc=2");
 
-        let generic = parse_target("https://flok.cc", "ws://127.0.0.1:1234/test-room")
-            .expect("generic ws URL");
+        let generic = parse_target(
+            "https://flok.cc",
+            "ws://127.0.0.1:1234/test-room#pane=a%26b",
+        )
+        .expect("generic ws URL");
         assert_eq!(generic.ws_url, "ws://127.0.0.1:1234/test-room");
         assert_eq!(generic.room, "test-room");
+        assert_eq!(generic.doc_id.as_deref(), Some("a&b"));
+        assert_eq!(parse_target("", &generic.share_url).unwrap(), generic);
     }
 
     #[test]
@@ -288,6 +302,7 @@ mod tests {
         assert_eq!(target.ws_url, "wss://flok.cc/doc/synth-club");
         assert_eq!(target.room, "synth-club");
         assert_eq!(target.doc_id.as_deref(), Some("3"));
+        assert_eq!(target.share_url, "https://flok.cc/s/synth-club#doc=3");
     }
 
     #[test]

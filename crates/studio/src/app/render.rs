@@ -2502,7 +2502,7 @@ mod tests {
                 scene,
                 None,
             );
-            app.handle_control(crate::StudioControlEvent::Layout(layout));
+            app.handle_control(crate::StudioControlEvent::local_layout(layout));
             app.snapshot = Some(support::sounding(true, false));
             app.visual.start();
 

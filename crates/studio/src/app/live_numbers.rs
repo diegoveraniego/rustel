@@ -740,7 +740,7 @@ impl App {
             ..LaunchRequest::default()
         };
         // Nobody changed the score, so the tape has nothing to keep.
-        self.queue_evaluation_for(scene, at, installed, false);
+        self.queue_installed_score(scene, at, installed, self.evaluated_origin);
         true
     }
 
@@ -926,7 +926,7 @@ mod tests {
             None,
         );
         let layout = rustel_runtime::ui_events::visual_layout(source, 1).expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
         app.snapshot = Some(sounding(true, false));
         let seg = source.find("seg(4").expect("the seg") + 4;
         app.editor_mut()
@@ -1010,7 +1010,7 @@ mod tests {
             &as_written(std::slice::from_ref(&cell)),
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
         let written = |app: &App| -> f64 {
             let source = app.editor().source();
             let start = source.find("lpf(").expect("the call") + 4;
@@ -1070,7 +1070,7 @@ mod tests {
         };
         // The reinstall was answered: the engine took it.
         app.worker.wait_until_taken();
-        app.handle_control(StudioControlEvent::Layout(layout(
+        app.handle_control(StudioControlEvent::local_layout(layout(
             2,
             std::slice::from_ref(&cutoff),
         )));
@@ -1107,7 +1107,7 @@ mod tests {
             !app.editor().source().contains("0.5"),
             "the gain rail wrote"
         );
-        app.handle_control(StudioControlEvent::Layout(layout(3, &[cutoff, gain])));
+        app.handle_control(StudioControlEvent::local_layout(layout(3, &[cutoff, gain])));
         assert_eq!(cell(&app), Some(moved), "the cutoff plays its rail's value");
     }
 
@@ -1140,7 +1140,7 @@ mod tests {
                 &as_written(std::slice::from_ref(&cell)),
             )
             .expect("layout");
-            app.handle_control(StudioControlEvent::Layout(layout));
+            app.handle_control(StudioControlEvent::local_layout(layout));
         };
 
         app.drag_knob(at, rail, 20);
@@ -1215,7 +1215,7 @@ mod tests {
                 &as_written(cells),
             )
             .expect("layout");
-            app.handle_control(StudioControlEvent::Layout(layout));
+            app.handle_control(StudioControlEvent::local_layout(layout));
         };
 
         app.drag_knob(cutoff, rail, 20);
@@ -1365,7 +1365,7 @@ mod tests {
             &[],
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
         app.drag_knob(0, rail, 20);
         assert!(app.live_numbers_now(app.scenes.current().id).is_empty());
         let sent = sent(&app);
@@ -1450,7 +1450,7 @@ mod tests {
             &as_written(std::slice::from_ref(&output_cell)),
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
 
         // The second option must stay live (not marked waiting) and move live.
         app.refresh_knobs(Rect::default());
@@ -1477,7 +1477,7 @@ mod tests {
             &as_written(&[output_cell, cutoff_cell.clone()]),
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
         let cutoff_id = live_number_id(cutoff_cell);
         assert!(
             app.sliders.iter().any(|span| span.id == cutoff_id),
@@ -1501,7 +1501,7 @@ mod tests {
             None,
         );
         let layout = rustel_runtime::ui_events::visual_layout(&installed, 1).expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
         app.snapshot = Some(sounding(true, false));
         let caret = app.editor().source().find("4000").expect("cutoff");
         app.editor_mut()
@@ -1523,7 +1523,7 @@ mod tests {
             &as_written(std::slice::from_ref(&cell)),
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
 
         // Undo returns the buffer to `lpf(4000)` while the engine plays the moved value.
         app.editor_mut()
@@ -1578,7 +1578,7 @@ mod tests {
             &as_written(std::slice::from_ref(&depth_cell)),
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
 
         // Now move `gainl` to a different byte length (`0.372` -> `1`, 4 bytes
         // shorter), shifting `depth` left before `gainl` has a slider span.
@@ -1598,7 +1598,7 @@ mod tests {
             &as_written(&[gainl_cell, depth_cell.clone()]),
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
 
         // `depth`'s slider span must point at the shifted literal in the current
         // text, not the stale pre-edit byte offset.
@@ -1676,7 +1676,7 @@ mod tests {
             &as_written(std::slice::from_ref(&depth_cell)),
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout_first));
+        app.handle_control(StudioControlEvent::local_layout(layout_first));
         app.drag_knob(gainl_row, rail, 14);
         assert_eq!(
             app.live_numbers_now(scene).len(),
@@ -1695,7 +1695,7 @@ mod tests {
             &as_written(&[gainl_cell.clone(), depth_cell.clone()]),
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout_both));
+        app.handle_control(StudioControlEvent::local_layout(layout_both));
         let gainl_id = live_number_id(gainl_cell);
         let depth_id = live_number_id(depth_cell);
         assert!(app.sliders.iter().any(|s| s.id == gainl_id));
@@ -1814,7 +1814,7 @@ mod tests {
             &as_written(std::slice::from_ref(&cell_v1)),
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout_v1));
+        app.handle_control(StudioControlEvent::local_layout(layout_v1));
         let id_v1 = live_number_id(cell_v1);
         assert_eq!(app.live_numbers_now(scene)[0].id, id_v1);
 
@@ -1878,7 +1878,7 @@ mod tests {
             &as_written(std::slice::from_ref(&cell_v2)),
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout_v2));
+        app.handle_control(StudioControlEvent::local_layout(layout_v2));
 
         let id_v2 = live_number_id(cell_v2);
         assert_eq!(
@@ -1920,7 +1920,7 @@ mod tests {
             &as_written(std::slice::from_ref(&cell)),
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
 
         // Make 300 edits before `lpf(...)` without touching `live_numbers`.
         for step in 0..300_u64 {
@@ -1977,7 +1977,7 @@ mod tests {
             }],
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
 
         assert!(
             app.slider_tape_due.is_some(),

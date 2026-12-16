@@ -884,7 +884,7 @@ impl App {
         // installed one here would be replaying a gesture that never
         // happened. A snippet preview stays, and so does the score that
         // closing the column puts back.
-        self.queue_evaluation_for(scene, revision, source, false);
+        self.queue_installed_score(scene, revision, source, self.evaluated_origin);
     }
 }
 

@@ -113,7 +113,10 @@ fn tidal_evaluates_lanes_operators_sections_lambdas_bindings_and_offsets() {
     // Every operator family takes its side from the bars, and `1%4` is a
     // ratio.
     for (score, expected) in [
-        (r#"n "0 1" |< n "5 6 7""#, &[0.0, 1.0][..]),
+        ("if 1 > 2 then n 1 else n 2", &[2.0][..]),
+        ("if 2 > 1 then n 1 else n 2", &[1.0]),
+        ("n 1 > n 2", &[2.0]),
+        (r#"n "0 1" |< n "5 6 7""#, &[0.0, 1.0]),
         (r#"n "0 1" <| n "5 6 7""#, &[0.0, 0.0, 1.0]),
         (r#"n ("0 5" |% 3)"#, &[0.0, 2.0]),
         (r#"n ("2" |** 3)"#, &[8.0]),

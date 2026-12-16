@@ -2230,7 +2230,7 @@ $: s("supersaw").seg(16)"#;
             let layout = sent
                 .iter()
                 .find_map(|update| match update {
-                    StudioUpdate::Layout(layout) => Some(layout),
+                    StudioUpdate::Layout(layout, _) => Some(layout),
                     _ => None,
                 })
                 .expect("the layout reaches the display while the start waits");

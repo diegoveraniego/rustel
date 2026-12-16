@@ -1255,8 +1255,7 @@ impl ProgramCompiler {
                 let out = if n >= 0 {
                     items.into_iter().take(n as usize).collect()
                 } else {
-                    let take = (-n) as usize;
-                    let skip = items.len().saturating_sub(take);
+                    let skip = items.len().saturating_sub(n.unsigned_abs());
                     items.into_iter().skip(skip).collect()
                 };
                 Ok(TopVal::Array(out))
@@ -1271,7 +1270,7 @@ impl ProgramCompiler {
                 let out = if n >= 0 {
                     items.into_iter().skip(n as usize).collect()
                 } else {
-                    let keep = items.len().saturating_sub((-n) as usize);
+                    let keep = items.len().saturating_sub(n.unsigned_abs());
                     items.into_iter().take(keep).collect()
                 };
                 Ok(TopVal::Array(out))

@@ -463,16 +463,18 @@ fn run_sample_loader(shared: Weak<Shared>, jobs: Arc<LoadQueue>, dir: PathBuf) {
                             continue;
                         }
                     },
-                    None => decoded,
+                    None => {
+                        // Stretched regions must not replace the source waveform.
+                        let shape = shape_of(&decoded);
+                        shared
+                            .shapes
+                            .lock()
+                            .expect("sample shapes")
+                            .remember(Arc::clone(&url), shape);
+                        decoded
+                    }
                 };
                 let duration = decoded.frames() as f64 / f64::from(decoded.sample_rate());
-                // The only moment the PCM is in hand: from here the body
-                // goes to the device and is not kept.
-                shared
-                    .shapes
-                    .lock()
-                    .expect("sample shapes")
-                    .remember(url.clone(), shape_of(&decoded));
                 // Queue the PCM first: `wait_until_idle` treats a Ready url
                 // as settled, so publish Ready only after the decoded
                 // sample reaches the install queue.
@@ -2323,19 +2325,26 @@ pub(super) mod tests {
                 std::env::temp_dir().join(format!("rustel-stretch-region-{}", std::process::id()));
             std::fs::create_dir_all(&dir).expect("a scratch folder");
             let file = dir.join("tone.wav");
-            std::fs::write(&file, wav_bytes(48_000, 48_000)).expect("a one second tone");
+            let ramp: Vec<_> = (0..48_000).map(|frame| frame as f32 / 48_000.0).collect();
+            std::fs::write(&file, wav_of(48_000, &ramp)).expect("a one second sample");
             let url: Arc<str> = Arc::from(format!("file://{}", file.display()));
 
-            let library = SampleLibrary::empty_without_loading();
+            let library = SampleLibrary::with_background_loaders_at(
+                HashMap::from([("tone".to_owned(), Bank::Array(vec![Arc::clone(&url)]))]),
+                Vec::new(),
+                HashMap::new(),
+                String::new(),
+                dir.join("cache"),
+                Loading::InBackground,
+            )
+            .expect("sample library");
+            let _ = SampleLookup::resolve(&library, "tone", 0.0, 36.0);
+            library.wait_until_idle(Duration::from_secs(10));
+            let source = library.sound_shape("tone").expect("source waveform");
             let asked =
                 library.stretched_resolution(&url, 0.0, (0.25, 0.75), 2.0, LoadPriority::Now);
             assert!(matches!(asked, SampleResolution::Loading));
-            library.shared.jobs.close();
-            run_sample_loader(
-                Arc::downgrade(&library.shared),
-                Arc::clone(&library.shared.jobs),
-                dir.clone(),
-            );
+            library.wait_until_idle(Duration::from_secs(10));
 
             let found =
                 library.stretched_resolution(&url, 0.0, (0.25, 0.75), 2.0, LoadPriority::Now);
@@ -2346,11 +2355,12 @@ pub(super) mod tests {
                 panic!("the derived body was not found");
             };
             assert!((duration_secs - 1.0).abs() < 1e-6, "{duration_secs}");
+            assert_eq!(library.sound_shape("tone"), Some(source));
             let body = library.peek_ready_sample(id).expect("the body waits");
             assert_eq!(
                 body.frames(),
                 48_000,
-                "half of a one-second tone, twice as long"
+                "half of a one-second sample, twice as long"
             );
             let _ = std::fs::remove_dir_all(&dir);
         }

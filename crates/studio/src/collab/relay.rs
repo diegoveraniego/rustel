@@ -110,10 +110,7 @@ impl Session for CollabSession {
     }
 
     fn link(&self) -> &str {
-        self.target
-            .web_url
-            .as_deref()
-            .unwrap_or(&self.target.ws_url)
+        &self.target.share_url
     }
 
     fn text(&self) -> &str {
@@ -122,7 +119,7 @@ impl Session for CollabSession {
 
     fn details(&self) -> Vec<(&'static str, String)> {
         let mut details = vec![("pane", self.state().pane_id().unwrap_or("…").to_owned())];
-        if self.target.web_url.is_none() {
+        if self.target.pubsub_url.is_none() {
             details.push(("server", "y-websocket only, with no evaluations".to_owned()));
         }
         details

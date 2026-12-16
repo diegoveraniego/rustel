@@ -139,12 +139,12 @@ impl Link {
         // the one every participant shares: two of them on one machine
         // would otherwise have their unicast shared out from under them.
         let measure_socket = UdpSocket::bind(("0.0.0.0", 0))?;
-        let measure_v4 = local_address().map(|address| {
-            let port = measure_socket
-                .local_addr()
-                .map(|address| address.port())
-                .unwrap_or(0);
-            (address, port)
+        // Local peers still need the timing port when there is no default route.
+        let measure_v4 = measure_socket.local_addr().ok().map(|bound| {
+            (
+                local_address().unwrap_or(Ipv4Addr::LOCALHOST.octets()),
+                bound.port(),
+            )
         });
         let (commands, inbox) = channel();
         let node_id = random_id();

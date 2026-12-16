@@ -67,11 +67,19 @@ pub(super) struct SnippetPreview {
     pub(super) offset: usize,
     /// The score to put back, and the revision it was evaluated at. Absent
     /// when the studio was silent and the snippet is playing alone.
-    pub(super) restore: Option<(Arc<str>, Revision)>,
+    pub(super) restore: Option<PreviewScore>,
     pub(super) scene: SceneId,
     /// Where the count-in stands. It dies with the preview, so the next
     /// one counts afresh.
     pub(super) count_in: std::cell::Cell<CountIn>,
+}
+
+#[cfg(feature = "hydra")]
+#[derive(Clone, Debug)]
+pub(super) struct PreviewScore {
+    source: Arc<str>,
+    revision: Revision,
+    origin: rustel_runtime::ScoreOrigin,
 }
 
 /// Where a preview's count-in stands. It only moves forward.
@@ -555,7 +563,11 @@ impl App {
                         .visual_revision
                         .or_else(|| self.audible_editor().map(Editor::revision))
                         .unwrap_or_else(|| self.editor().revision());
-                    (score, revision)
+                    PreviewScore {
+                        source: score,
+                        revision,
+                        origin: self.evaluated_origin,
+                    }
                 }),
         };
         let scene = under
@@ -563,8 +575,8 @@ impl App {
             .and(self.audible_scene)
             .unwrap_or_else(|| self.scenes.current().id);
         let (source, offset) = match &under {
-            Some((score, _)) => {
-                let mut text = labelled_score_text(score);
+            Some(score) => {
+                let mut text = labelled_score_text(&score.source);
                 if !text.ends_with('\n') {
                     text.push('\n');
                 }
@@ -600,12 +612,13 @@ impl App {
         };
         let revision = under
             .as_ref()
-            .map(|(_, revision)| *revision)
+            .map(|score| score.revision)
             .or_else(|| self.scenes.get(scene).map(|scene| scene.editor.revision()))
             .unwrap_or_default();
         // Examples keep their immediate audition behavior. Generated edits
         // join a playing set at the next cycle; auditioning alone has no
         // external cycle to wait for.
+        let base_origin = under.as_ref().map(|score| score.origin);
         let alone = under.is_none();
         let launch = if generator && !alone {
             Launch::Quantised { unit_cycles: 1.0 }
@@ -682,7 +695,11 @@ impl App {
             rewind,
             ..LaunchRequest::default()
         };
-        self.queue_evaluation_for(scene, revision, source, false);
+        if let Some(origin) = base_origin {
+            self.queue_installed_score(scene, revision, source, origin);
+        } else {
+            self.queue_evaluation_for(scene, revision, source, false);
+        }
         self.status = if alone {
             "previewing the snippet".into()
         } else {
@@ -911,8 +928,13 @@ impl App {
         };
         let playing = self.is_playing() && !self.is_stopping() && !self.stop_requested;
         match preview.restore {
-            Some((score, revision)) if playing => {
-                self.queue_evaluation_for(preview.scene, revision, score, false);
+            Some(score) if playing => {
+                self.queue_installed_score(
+                    preview.scene,
+                    score.revision,
+                    score.source,
+                    score.origin,
+                );
                 self.status = "preview stopped; the score plays on".into();
             }
             // The set it was playing under has stopped since. Putting the
@@ -1364,7 +1386,7 @@ mod tests {
                     .restore
                     .as_ref()
                     .unwrap()
-                    .0,
+                    .source,
                 score
             );
             install_generator_preview(&mut app, 0.25);
@@ -3527,7 +3549,7 @@ mod tests {
             app.inflight.clear();
             let layout =
                 rustel_runtime::ui_events::visual_layout(&first.source, 1).expect("layout");
-            app.handle_control(StudioControlEvent::Layout(layout.clone()));
+            app.handle_control(StudioControlEvent::local_layout(layout.clone()));
             app.visual.start();
             let event = UiScheduledEvent {
                 onset_id: 1,

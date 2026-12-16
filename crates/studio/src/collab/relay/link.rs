@@ -37,16 +37,6 @@ const MAX_MESSAGE: usize = 1024 * 1024;
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
-/// To the network.
-pub enum Up {
-    /// A document frame. Dropped while the socket is down: the next
-    /// connection resyncs the whole document anyway.
-    Doc(Vec<u8>),
-    /// An evaluation for the room, `{topic, msg}`. Dropped while the
-    /// evaluation socket is down, as the web editor drops it.
-    Publish { topic: String, message: Value },
-}
-
 /// From the network.
 pub enum Down {
     /// The document socket is open: the room owes its opening frames.
@@ -98,29 +88,23 @@ impl Link {
         })
     }
 
-    /// Queue a message. A full queue hands it back to retry next frame.
-    pub fn send(&self, message: Up) -> Result<(), Up> {
-        match message {
-            Up::Doc(frame) => match self
-                .doc
-                .try_send(Outgoing::Frame(Frame::Binary(frame.into())))
-            {
-                Ok(()) | Err(TrySendError::Disconnected(_)) => Ok(()),
-                Err(TrySendError::Full(Outgoing::Frame(Frame::Binary(bytes)))) => {
-                    Err(Up::Doc(bytes.to_vec()))
-                }
-                Err(TrySendError::Full(_)) => Ok(()),
-            },
-            Up::Publish { topic, message } => {
-                let Some(pubsub) = &self.pubsub else {
-                    return Ok(());
-                };
-                let publish =
-                    json!({ "type": "publish", "payload": { "topic": topic, "msg": message } });
-                // An evaluation that cannot go now is not worth sending late.
-                let _ = pubsub.try_send(Outgoing::Frame(Frame::Text(publish.to_string().into())));
-                Ok(())
-            }
+    /// A full document queue hands the frame back to retry.
+    pub fn send_doc(&self, frame: Vec<u8>) -> Result<(), Vec<u8>> {
+        match self
+            .doc
+            .try_send(Outgoing::Frame(Frame::Binary(frame.into())))
+        {
+            Err(TrySendError::Full(Outgoing::Frame(Frame::Binary(bytes)))) => Err(bytes.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// A live play request expires if the evaluation channel cannot accept it.
+    pub fn publish(&self, topic: &str, message: Value) {
+        if let Some(pubsub) = &self.pubsub {
+            let publish =
+                json!({ "type": "publish", "payload": { "topic": topic, "msg": message } });
+            let _ = pubsub.try_send(Outgoing::Frame(Frame::Text(publish.to_string().into())));
         }
     }
 
@@ -204,19 +188,12 @@ fn run(
                 thread::sleep(POLL);
                 continue;
             }
-            match open(url) {
-                Ok(mut opened) => {
+            match open(url, kind) {
+                Ok(opened) => {
                     failures = 0;
                     heard = Instant::now();
                     said_down = false;
-                    let announced = match kind {
-                        Kind::Doc => inbox.send(Down::DocOpened).is_ok(),
-                        Kind::PubSub(topics) => {
-                            let state = json!({ "type": "state", "payload": { "topics": topics } });
-                            opened.send(Frame::Text(state.to_string().into())).is_ok()
-                        }
-                    };
-                    if !announced {
+                    if matches!(kind, Kind::Doc) && inbox.send(Down::DocOpened).is_err() {
                         return;
                     }
                     socket = Some(opened);
@@ -314,7 +291,7 @@ fn run(
 
 /// Connect with a time limit on every step: the TCP connect, the TLS and
 /// WebSocket handshake, and each send after it.
-fn open(url: &str) -> Result<Socket, String> {
+fn open(url: &str, kind: &Kind) -> Result<Socket, String> {
     let request = url
         .into_client_request()
         .map_err(|error| error.to_string())?;
@@ -354,6 +331,12 @@ fn open(url: &str) -> Result<Socket, String> {
         .max_frame_size(Some(MAX_MESSAGE));
     let (mut socket, _) = tungstenite::client_tls_with_config(request, stream, Some(limits), None)
         .map_err(|error| error.to_string())?;
+    if let Kind::PubSub(topics) = kind {
+        let state = json!({ "type": "state", "payload": { "topics": topics } });
+        socket
+            .send(Frame::Text(state.to_string().into()))
+            .map_err(|error| error.to_string())?;
+    }
     let tcp = match socket.get_mut() {
         MaybeTlsStream::Plain(tcp) => tcp,
         MaybeTlsStream::Rustls(tls) => &mut tls.sock,
@@ -389,6 +372,50 @@ fn published(text: &str) -> Option<Down> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stalled_peer_receives_every_edit_and_the_current_caret() {
+        use super::super::client::CollabSession;
+        use super::super::room::{PaneWish, Room};
+        use super::super::target::parse_target;
+
+        let (doc, sent) = sync_channel(1);
+        let (inbox, down) = sync_channel(1);
+        let link = Link {
+            doc,
+            pubsub: None,
+            down,
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let target = parse_target("https://relay.invalid", "session").unwrap();
+        let mut host = CollabSession::with_link(target, None, "host".into(), link);
+        let mut peer = Room::new(
+            "guest".into(),
+            PaneWish {
+                target: None,
+                subset: None,
+                doc_id: None,
+            },
+        );
+        let empty = peer.receive(&peer.opening()[0]).replies.pop().unwrap();
+        peer.receive(&empty);
+        inbox.send(Down::Doc(empty)).unwrap();
+        host.poll();
+
+        let mut score = String::from("bd");
+        host.push_text(&score);
+        host.push_caret(0, 1);
+        for _ in 0..1_300 {
+            score.push('x');
+            host.push_text(&score);
+        }
+        while let Ok(Outgoing::Frame(Frame::Binary(frame))) = sent.try_recv() {
+            peer.receive(&frame);
+            host.poll();
+        }
+        assert_eq!(peer.text(), score);
+        assert_eq!(peer.peers()[0].caret, Some((0, 1)));
+    }
 
     #[test]
     fn a_publish_reads_its_topic_message_and_sender() {

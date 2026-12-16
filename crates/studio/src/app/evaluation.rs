@@ -669,6 +669,7 @@ impl App {
             if !update.is_replay
                 && !rewinding
                 && !caps.in_room
+                && (self.layout_generation.is_none() || self.evaluated_origin == caps.origin)
                 && self.install_would_be_redundant(scene, &update.source)
             {
                 self.rebind_unchanged_score(scene, update.revision, Arc::clone(&update.source));
@@ -790,6 +791,36 @@ impl App {
         source: Arc<str>,
         record: bool,
     ) {
+        let origin = self.origin_for(scene);
+        self.queue_score(scene, revision, source, record, origin);
+    }
+
+    /// Reusing a score keeps both its original restrictions and those of its scene.
+    pub(super) fn queue_installed_score(
+        &mut self,
+        scene: SceneId,
+        revision: Revision,
+        source: Arc<str>,
+        installed_origin: rustel_runtime::ScoreOrigin,
+    ) {
+        use rustel_runtime::ScoreOrigin;
+
+        let origin = if self.origin_for(scene) == ScoreOrigin::Shared {
+            ScoreOrigin::Shared
+        } else {
+            installed_origin
+        };
+        self.queue_score(scene, revision, source, false, origin);
+    }
+
+    fn queue_score(
+        &mut self,
+        scene: SceneId,
+        revision: Revision,
+        source: Arc<str>,
+        record: bool,
+        origin: rustel_runtime::ScoreOrigin,
+    ) {
         // Taken whatever happens next, so none of a gesture's options
         // reaches a later evaluation.
         let request = std::mem::take(&mut self.next_evaluation);
@@ -908,13 +939,7 @@ impl App {
             .is_some_and(|preview| Arc::ptr_eq(&preview.source, &source));
         #[cfg(not(feature = "hydra"))]
         let preview = false;
-        if let Some(pending) = &self.pending_evaluation {
-            // The request it replaces is never sent, so no outcome ends an
-            // arming that request carries.
-            self.launch_arming.dropped_unsent(pending.request_id);
-            self.finish_evaluation_request(pending.request_id, None);
-        }
-        let origin = self.origin_for(scene);
+        self.discard_pending_evaluation();
         self.pending_evaluation = Some(PendingEvaluation {
             request_id,
             scene,
@@ -997,12 +1022,22 @@ impl App {
         self.invalidate_maps();
     }
 
+    pub(super) fn discard_pending_evaluation(&mut self) {
+        // An unsent request receives no worker reply to clear its arming or feedback.
+        if let Some(pending) = self.pending_evaluation.take() {
+            self.launch_arming.dropped_unsent(pending.request_id);
+            self.finish_evaluation_request(pending.request_id, None);
+        }
+    }
+
     pub(super) fn flush_pending_evaluation(&mut self) {
         if !self.engine_connected {
             self.finish_evaluation_feedback(false);
             self.pending_evaluation = None;
             return;
         }
+        self.pending_withdrawals
+            .retain(|id| self.inflight.contains_key(id) && !self.worker.try_cancel_launch(*id));
         // A score never overtakes a setup it may depend on. The engine
         // takes commands in order, so only what is still waiting here can
         // get ahead: hold it one turn.
@@ -1120,7 +1155,7 @@ impl App {
             StudioControlEvent::Prebake(outcome) => self.handle_prebake(outcome),
             StudioControlEvent::Recording(outcome) => self.handle_recording(outcome),
             StudioControlEvent::SampleRecording(outcome) => self.handle_sample_recording(outcome),
-            StudioControlEvent::Layout(layout) => {
+            StudioControlEvent::Layout(layout, origin) => {
                 let hash = layout.ui_layout.source_revision.clone();
                 // What the engine has taken as the running score: a layout
                 // arrives once the source is evaluated and observed, which can
@@ -1162,6 +1197,7 @@ impl App {
                         self.visual_revision = entry.revision;
                         self.visual_replay_block = entry.replay_block;
                         self.evaluated_source = Some(entry.source);
+                        self.evaluated_origin = origin;
                         self.audible_scene = Some(entry.scene);
                         self.pin_visual_revision();
                         if let Some(revision) = entry.revision {
@@ -1173,6 +1209,7 @@ impl App {
                         self.visual_revision = None;
                         self.visual_replay_block = None;
                         self.evaluated_source = None;
+                        self.evaluated_origin = rustel_runtime::ScoreOrigin::Shared;
                         self.audible_scene = None;
                     }
                 }
@@ -1698,6 +1735,7 @@ impl App {
             self.end_playback();
             self.pending_evaluation = None;
             self.inflight.clear();
+            self.pending_withdrawals.clear();
             self.prebake_queue.clear();
             self.prebake_inflight = None;
             self.deferred_score_update = None;
@@ -2626,7 +2664,7 @@ mod tests {
             let directory = tempfile::tempdir().expect("temp dir");
             let mut app = app_over(directory.path());
             let layout = |generation| {
-                StudioControlEvent::Layout(UiLayoutEnvelope::new(
+                StudioControlEvent::local_layout(UiLayoutEnvelope::new(
                     UiLayout::new(
                         generation,
                         revision.clone(),

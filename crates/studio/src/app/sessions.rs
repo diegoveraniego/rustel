@@ -898,7 +898,7 @@ mod tests {
                 scene,
                 None,
             );
-            app.handle_control(StudioControlEvent::Layout(
+            app.handle_control(StudioControlEvent::local_layout(
                 visual_layout(&source, 0).unwrap(),
             ));
             app.record_save(SaveStatus::Installed, &source, None, None);

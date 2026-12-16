@@ -486,31 +486,31 @@ impl App {
             && !self.controls_diverged_from(source)
     }
 
-    /// A deleted score never plays: its update not yet sent goes with its
-    /// file, and the engine drops its launch still waiting for a line or
-    /// for its sounds.
+    /// Withdraw a deleted score while its launch still waits for a line or sounds.
     pub(super) fn withdraw_launches_of(&mut self, scene: SceneId) {
         if self
             .pending_evaluation
             .as_ref()
             .is_some_and(|pending| pending.scene == scene)
         {
-            self.pending_evaluation = None;
+            self.discard_pending_evaluation();
         }
-        if self
-            .deferred_score_update
-            .as_ref()
-            .is_some_and(|update| update.scene == scene)
-        {
-            self.deferred_score_update = None;
-        }
+        self.withdraw_deferred_update(scene);
         for pending in self
             .inflight
             .values()
             .filter(|pending| pending.scene == scene)
         {
-            self.worker.try_cancel_launch(pending.request_id);
+            if !self.worker.try_cancel_launch(pending.request_id) {
+                self.pending_withdrawals.push(pending.request_id);
+            }
         }
+    }
+
+    /// Setup can finish for the set after the scene withdraws its score.
+    pub(super) fn withdraw_deferred_update(&mut self, scene: SceneId) {
+        self.deferred_score_update
+            .take_if(|update| update.scene == scene);
     }
 
     /// Whether the score the set is about to play is `scene`'s: the last

@@ -490,7 +490,7 @@ fn a_burst_of_slider_moves_makes_a_couple_of_flips_not_thirty() {
     while started.elapsed() < Duration::from_millis(1_000) && slider_id.is_none() {
         engine
             .tick(|update| {
-                if let StudioUpdate::Layout(envelope) = &update
+                if let StudioUpdate::Layout(envelope, _) = &update
                     && let Some(slider) = envelope.ui_layout.sliders.first()
                 {
                     slider_id = Some(slider.id.clone());
@@ -554,7 +554,7 @@ fn a_direct_slider_after_pitch_transforms_updates_sustained_audio_before_the_nex
     while started.elapsed() < Duration::from_secs(1) && slider_id.is_none() {
         engine
             .tick(|update| {
-                if let StudioUpdate::Layout(layout) = update {
+                if let StudioUpdate::Layout(layout, _) = update {
                     slider_id = layout
                         .ui_layout
                         .sliders
@@ -1122,7 +1122,7 @@ fn a_live_note_plays_through_its_plugin() {
                 );
                 peak = 0.0;
                 let mut layout = |update: &StudioUpdate| {
-                    if let StudioUpdate::Layout(envelope) = update
+                    if let StudioUpdate::Layout(envelope, _) = update
                         && let Some(first) = envelope.ui_layout.sliders.first()
                     {
                         slider = Some(first.id.clone());
@@ -1212,7 +1212,7 @@ fn a_live_note_plays_through_its_plugin() {
                 "silent: {score}"
             );
             let mut layout = |update: &StudioUpdate| {
-                if let StudioUpdate::Layout(envelope) = update
+                if let StudioUpdate::Layout(envelope, _) = update
                     && let Some(first) = envelope.ui_layout.sliders.first()
                 {
                     slider = Some(first.id.clone());

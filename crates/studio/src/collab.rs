@@ -138,6 +138,8 @@ pub enum CollabEvent {
     /// The session holds no text that Studio plays: the reason, for the
     /// status line. The scene leaves it.
     Refused(String),
+    /// The host changed the bound pane's language subset.
+    Subset(CollabDialect),
     /// Text other people typed.
     Edits(Vec<ByteEdit>),
     /// Someone came, left, or moved their caret.

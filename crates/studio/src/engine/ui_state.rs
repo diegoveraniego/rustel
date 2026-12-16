@@ -41,24 +41,24 @@ pub(super) struct LayoutDelivery {
     delivered_generation: Option<u64>,
     source_revision: Option<String>,
     sliders: BTreeMap<String, UiSlider>,
-    pub(super) pending: Option<UiLayoutEnvelope>,
+    pub(super) pending: Option<(UiLayoutEnvelope, rustel_runtime::ScoreOrigin)>,
     visual_audio_mask: u64,
 }
 
 impl LayoutDelivery {
-    /// `live_numbers` gives the numbers the evaluation made live: each is a
-    /// slider of the layout. It is read only for a new generation.
+    /// A new generation supplies its live sliders and permissions together.
     pub(super) fn observe(
         &mut self,
         source: &str,
         language: Language,
         generation: u64,
-        live_numbers: impl FnOnce() -> Arc<[LiveNumber]>,
+        install: impl FnOnce() -> (Arc<[LiveNumber]>, rustel_runtime::ScoreOrigin),
     ) -> Result<bool, UiLayoutValidationError> {
         if self.observed_generation == Some(generation) {
             return Ok(false);
         }
-        let parsed = visual_layout_with_live_numbers(source, language, generation, &live_numbers());
+        let (live_numbers, origin) = install();
+        let parsed = visual_layout_with_live_numbers(source, language, generation, &live_numbers);
         self.observed_generation = Some(generation);
         self.delivered_generation = None;
         self.source_revision = None;
@@ -73,13 +73,16 @@ impl LayoutDelivery {
                 // layout, then surface the validation error separately.
                 let revision = source_revision(source);
                 self.source_revision = Some(revision.clone());
-                self.pending = Some(UiLayoutEnvelope::new(UiLayout::new(
-                    generation,
-                    revision,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                )?));
+                self.pending = Some((
+                    UiLayoutEnvelope::new(UiLayout::new(
+                        generation,
+                        revision,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )?),
+                    origin,
+                ));
                 return Err(error);
             }
         };
@@ -105,7 +108,7 @@ impl LayoutDelivery {
                 .cloned()
                 .map(|slider| (slider.id.clone(), slider)),
         );
-        self.pending = Some(layout);
+        self.pending = Some((layout, origin));
         Ok(true)
     }
 
@@ -135,7 +138,7 @@ impl LayoutDelivery {
         if let Some(slider) = self.sliders.get_mut(id) {
             slider.value = value;
         }
-        if let Some(layout) = self.pending.as_mut()
+        if let Some((layout, _)) = self.pending.as_mut()
             && let Some(slider) = layout
                 .ui_layout
                 .sliders
@@ -150,17 +153,17 @@ impl LayoutDelivery {
         &mut self,
         emit: &mut dyn FnMut(StudioUpdate) -> StudioUpdateSendResult,
     ) -> bool {
-        let Some(layout) = self.pending.take() else {
+        let Some((layout, origin)) = self.pending.take() else {
             return false;
         };
         let generation = layout.ui_layout.generation;
-        match emit(StudioUpdate::Layout(Box::new(layout))) {
+        match emit(StudioUpdate::Layout(Box::new(layout), origin)) {
             Ok(()) => {
                 self.delivered_generation = Some(generation);
                 true
             }
-            Err((_, StudioUpdate::Layout(layout))) => {
-                self.pending = Some(*layout);
+            Err((_, StudioUpdate::Layout(layout, origin))) => {
+                self.pending = Some((*layout, origin));
                 false
             }
             Err(_) => unreachable!("layout handoff returned a different update kind"),
@@ -428,7 +431,7 @@ impl StudioUiState {
             match self
                 .layout
                 .observe(source, language, session_generation, || {
-                    session.live_numbers(source)
+                    (session.live_numbers(source), session.score_origin())
                 }) {
                 Ok(true) => self.layout.sync_slider_values(session),
                 Ok(false) => {}
@@ -608,7 +611,7 @@ mod tests {
         let layout = updates
             .iter()
             .find_map(|update| match update {
-                StudioUpdate::Layout(layout) => Some(layout),
+                StudioUpdate::Layout(layout, _) => Some(layout),
                 _ => None,
             })
             .expect("a layout was emitted before the device cut over");
@@ -644,20 +647,29 @@ mod tests {
         let source = "note(\"c4\").scope()";
         assert!(
             delivery
-                .observe(source, Default::default(), 7, || Arc::from([]))
+                .observe(source, Default::default(), 7, || (
+                    Arc::from([]),
+                    rustel_runtime::ScoreOrigin::Shared
+                ))
                 .expect("layout")
         );
         assert!(!delivery.ready_for(7));
 
         let mut refused = |update| match update {
-            StudioUpdate::Layout(_) => Err((UiEventSendStatus::DroppedFull, update)),
+            StudioUpdate::Layout(_, _) => Err((UiEventSendStatus::DroppedFull, update)),
             _ => unreachable!(),
         };
         assert!(!delivery.try_deliver(&mut refused));
         assert!(!delivery.ready_for(7));
         assert!(delivery.pending.is_some());
 
-        assert!(delivery.try_deliver(&mut accepted));
+        assert!(delivery.try_deliver(&mut |update| {
+            assert!(matches!(
+                update,
+                StudioUpdate::Layout(_, rustel_runtime::ScoreOrigin::Shared)
+            ));
+            Ok(())
+        }));
         assert!(delivery.ready_for(7));
         assert!(delivery.pending.is_none());
     }
@@ -668,7 +680,7 @@ mod tests {
         assert!(
             delivery
                 .observe("note(60)._pianoroll()", Default::default(), 1, || {
-                    Arc::from([])
+                    (Arc::from([]), rustel_runtime::ScoreOrigin::Own)
                 })
                 .expect("initial layout")
         );
@@ -682,10 +694,13 @@ mod tests {
         .join(";\n");
         assert!(
             delivery
-                .observe(&invalid, Default::default(), 2, || Arc::from([]))
+                .observe(&invalid, Default::default(), 2, || (
+                    Arc::from([]),
+                    rustel_runtime::ScoreOrigin::Own
+                ))
                 .is_err()
         );
-        let reset = delivery.pending.as_ref().expect("empty reset layout");
+        let (reset, _) = delivery.pending.as_ref().expect("empty reset layout");
         assert_eq!(reset.ui_layout.generation, 2);
         assert_eq!(reset.ui_layout.source_revision, source_revision(&invalid));
         assert!(reset.ui_layout.visuals.is_empty());

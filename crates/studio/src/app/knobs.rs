@@ -3642,7 +3642,7 @@ mod tests {
             None,
         );
         let layout = rustel_runtime::ui_events::visual_layout(score, 1).expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
         app.snapshot = Some(sounding(true, false));
         app.refresh_knobs(Rect::default());
         let at = app
@@ -3686,7 +3686,7 @@ mod tests {
             }],
         )
         .expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
         // The host knows no such plugin here: each new text is told again.
         let known = |app: &mut App| {
             app.refresh_knobs(Rect::default());
@@ -3753,7 +3753,7 @@ mod tests {
             None,
         );
         let layout = rustel_runtime::ui_events::visual_layout(played, 1).expect("layout");
-        app.handle_control(StudioControlEvent::Layout(layout));
+        app.handle_control(StudioControlEvent::local_layout(layout));
         app.snapshot = Some(sounding(true, false));
         app.refresh_knobs(Rect::default());
         app.drag_knob(at, Rect::new(0, 0, 24, 1), 12);

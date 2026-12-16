@@ -605,7 +605,7 @@ impl StudioDiagnostic {
 pub enum StudioUpdate {
     // Boxed so the channel and nonblocking send errors stay small across
     // frequent trace and audio updates.
-    Layout(Box<UiLayoutEnvelope>),
+    Layout(Box<UiLayoutEnvelope>, rustel_runtime::ScoreOrigin),
     Traces(UiTraceBatchRequest),
     Audio {
         metadata: UiAudioMetadata,

@@ -10,7 +10,7 @@
 - Plugins in a Tidal score, with their parameters: `vst "ott" "depth" 0.6`. In Mondo and Tidal, Studio completes plugin names, keys and presets, and the vst tab writes its picks as words.
 - A Strudel score that fails is no longer retried as mini-notation.
 - Vim mode: a yank or delete stays in Vim's register, which every scene shares, and leaves the system clipboard alone. Turn on Vim system clipboard in Settings > Keybinds to share them again.
-- Shared sessions: Studio hosts or joins Flok sessions from Scene ▸ Collab or `--join`, with a Collab panel, per-server subsets in Settings ▸ collab, and a sandbox: a session's code makes sound and nothing else.
+- Host or join Flok from Scene ▸ Collab or `--join`. Studio keeps your edits while joining and copies a link to your pane. Leaving cancels play requests still waiting for setup. The Collab panel shows the session. Choose each server's subset in Settings ▸ collab. Shared code can only make sound.
 - `s("blue")` blue noise, also as an `fmwave` modulator. A loaded sample named `blue` plays instead.
 - `timeStretch(2)` doubles a sample's duration and keeps its pitch. `timeStretch(0.5)` halves the duration, even for short drum hits.
 - Five evaluation animations under Settings > Appearance > Editor: `shockwave`, `prism`, `decipher`, `thermal` and `elastic`. They need no graphics protocol.

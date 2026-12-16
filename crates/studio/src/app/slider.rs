@@ -1111,7 +1111,7 @@ mod tests {
                 None,
             );
             let layout = rustel_runtime::ui_events::visual_layout(source, 1).expect("layout");
-            app.handle_control(StudioControlEvent::Layout(layout.clone()));
+            app.handle_control(StudioControlEvent::local_layout(layout.clone()));
             app.snapshot = Some(sounding(true, false));
             assert!(app.live_chip_at(scene, call).is_some());
             assert_eq!(app.sliders.len(), 1);
@@ -1142,7 +1142,7 @@ mod tests {
             );
 
             // A later layout echo must not restore the now-unmappable revision.
-            app.handle_control(StudioControlEvent::Layout(layout));
+            app.handle_control(StudioControlEvent::local_layout(layout));
             assert_eq!(app.sliders.len(), 1);
             app.editor_mut()
                 .set_selection(Selection::caret(ByteOffset(call)))
@@ -1183,7 +1183,7 @@ mod tests {
                     scene
                 );
                 let layout = rustel_runtime::ui_events::visual_layout(source, 1).expect("layout");
-                app.handle_control(StudioControlEvent::Layout(layout.clone()));
+                app.handle_control(StudioControlEvent::local_layout(layout.clone()));
                 app.snapshot = Some(sounding(true, false));
                 assert!(app.live_chip_at(scene, call).is_some());
 
@@ -1239,7 +1239,7 @@ mod tests {
                 assert_eq!(retained.scene, queued.scene);
                 assert_eq!(retained.revision, queued.revision);
                 assert_eq!(retained.replay_block, queued.replay_block);
-                app.handle_control(StudioControlEvent::Layout(layout));
+                app.handle_control(StudioControlEvent::local_layout(layout));
                 assert_eq!(app.audible_scene, Some(queued_scene));
                 assert_eq!(app.visual_revision, queued.revision);
                 assert_eq!(app.visual_replay_block, queued.replay_block);
@@ -1283,7 +1283,7 @@ mod tests {
 
             // When its line arrives, the layout uses the replacement's coordinates.
             let layout = rustel_runtime::ui_events::visual_layout(source, 1).expect("layout");
-            app.handle_control(StudioControlEvent::Layout(layout));
+            app.handle_control(StudioControlEvent::local_layout(layout));
             assert_eq!(app.visual_revision, Some(app.editor().revision()));
             assert_eq!(app.sliders.len(), 1);
             app.editor_mut()
@@ -1430,7 +1430,7 @@ mod tests {
                 None,
             );
             let layout = rustel_runtime::ui_events::visual_layout(source, 1).expect("layout");
-            app.handle_control(StudioControlEvent::Layout(layout));
+            app.handle_control(StudioControlEvent::local_layout(layout));
             app.snapshot = Some(sounding(true, false));
             let id_after = |app: &App, call: usize| {
                 app.sliders

@@ -140,7 +140,7 @@ pub enum StudioControlEvent {
     Prebake(PrebakeOutcome),
     Recording(RecordingOutcome),
     SampleRecording(SampleRecordingOutcome),
-    Layout(UiLayoutEnvelope),
+    Layout(UiLayoutEnvelope, rustel_runtime::ScoreOrigin),
     Diagnostic(StudioDiagnostic),
     Snapshot(Box<StudioSnapshot>),
     Stopped(Box<StudioStop>),
@@ -2172,11 +2172,13 @@ fn route_update(
                 StudioUpdate::Traces(request),
             )),
         },
-        StudioUpdate::Layout(layout) => send_structural(
+        StudioUpdate::Layout(layout, origin) => send_structural(
             controls,
-            StudioControlEvent::Layout(*layout),
+            StudioControlEvent::Layout(*layout, origin),
             |event| match event {
-                StudioControlEvent::Layout(layout) => StudioUpdate::Layout(Box::new(layout)),
+                StudioControlEvent::Layout(layout, origin) => {
+                    StudioUpdate::Layout(Box::new(layout), origin)
+                }
                 _ => unreachable!(),
             },
         ),

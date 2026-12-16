@@ -68,6 +68,8 @@ pub struct Received {
     /// The pane was bound by this frame: its whole text, which replaces
     /// whatever the scene held.
     pub joined: Option<String>,
+    /// A change to the subset of an already bound pane.
+    pub subset: Option<CollabDialect>,
 }
 
 /// The pane this room asked for.
@@ -188,9 +190,8 @@ impl Room {
     /// document each time: the host's write can arrive after the bind.
     pub fn pane_subset(&self) -> Option<CollabDialect> {
         let (id, _) = self.pane.as_ref()?;
-        let doc = self.awareness.doc();
-        let subsets: MapRef = doc.get_or_insert_map(SUBSETS);
-        let txn = doc.transact();
+        let txn = self.awareness.doc().transact();
+        let subsets = txn.get_map(SUBSETS)?;
         let subset = subsets.get(&txn, id)?;
         CollabDialect::from_label(&subset.to_string(&txn))
     }
@@ -207,6 +208,19 @@ impl Room {
         let state = self.awareness.doc().transact().state_vector();
         let mut frames = vec![Message::Sync(SyncMessage::SyncStep1(state)).encode_v1()];
         frames.extend(self.presence_frame());
+        frames
+    }
+
+    /// Replace missed deltas with the whole document and the current local presence.
+    pub fn resync(&self) -> Vec<Vec<u8>> {
+        let update = self
+            .awareness
+            .doc()
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        let mut frames = vec![Message::Sync(SyncMessage::Update(update)).encode_v1()];
+        // A reconnect's opening request can still be in the queue we replace.
+        frames.extend(self.opening());
         frames
     }
 
@@ -239,6 +253,12 @@ impl Room {
         };
         let first_sync =
             self.pane.is_none() && matches!(message, Message::Sync(SyncMessage::SyncStep2(_)));
+        let previous_subset = (self.pane.is_some()
+            && matches!(
+                message,
+                Message::Sync(SyncMessage::SyncStep2(_) | SyncMessage::Update(_))
+            ))
+        .then(|| self.pane_subset().unwrap_or_default());
         let presence = matches!(message, Message::Awareness(_));
         if let Ok(Some(reply)) = DefaultProtocol.handle_message(&mut self.awareness, message) {
             received.replies.push(reply.encode_v1());
@@ -251,6 +271,10 @@ impl Room {
             while self.changes.try_recv().is_ok() {}
         } else {
             received.edits = self.drain_changes();
+            if let Some(previous) = previous_subset {
+                let subset = self.pane_subset().unwrap_or_default();
+                received.subset = (subset != previous).then_some(subset);
+            }
         }
         if presence || !received.edits.is_empty() || received.joined.is_some() {
             received.peers_changed = self.refresh_peers();
@@ -462,7 +486,13 @@ impl Room {
                         .filter_map(|(id, _)| id.parse::<u32>().ok())
                         .max()
                         .unwrap_or(0);
-                    ((highest + 1).to_string(), new_target.to_owned(), true)
+                    let id = match highest.checked_add(1) {
+                        Some(next) => next.to_string(),
+                        None => (1..=u32::MAX)
+                            .map(|number| number.to_string())
+                            .find(|id| !targets.contains_key(&txn, id))?,
+                    };
+                    (id, new_target.to_owned(), true)
                 }
             }
         };
@@ -820,6 +850,7 @@ mod tests {
         let server = Doc::new();
         let targets = server.get_or_insert_map("targets");
         targets.insert(&mut server.transact_mut(), "1", "hydra");
+        targets.insert(&mut server.transact_mut(), u32::MAX.to_string(), "hydra");
         let state = server
             .transact()
             .encode_state_as_update_v1(&yrs::StateVector::default());
@@ -862,8 +893,17 @@ mod tests {
             editor: String::new(),
         };
         let mut guest = Side::new("ben");
-        meet(&mut host, &mut guest);
-        assert_eq!(guest.room.pane_id(), host.room.pane_id());
+        // Both bind before either receives the other's new pane.
+        let to_guest = host.room.receive(&guest.room.opening()[0]).replies;
+        let to_host = guest.room.receive(&host.room.opening()[0]).replies;
+        let host_pane = host.room.receive(&to_host[0]).replies;
+        assert!(guest.room.receive(&to_guest[0]).joined.is_some());
+        guest.type_text("s(\"bd\")");
+        let received = guest.room.receive(&host_pane[0]);
+        assert_eq!(received.subset, Some(CollabDialect::Rustel));
+        assert!(received.joined.is_none());
+        assert!(received.edits.is_empty());
+        assert_eq!(guest.room.text(), "s(\"bd\")");
         assert_eq!(guest.room.pane_subset(), Some(CollabDialect::Rustel));
     }
 

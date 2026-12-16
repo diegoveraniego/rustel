@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use super::link::{Down, Link, Up};
+use super::link::{Down, Link};
 use super::room::{EvalMessage, PaneWish, Room, shown_name};
 use super::target::{RelayTarget, eval_topic, language_of, plays_only, targets};
 use crate::collab::{ByteEdit, CollabDialect, CollabEvent, CollabStatus, Peer};
@@ -16,10 +16,8 @@ pub struct CollabSession {
     pub status: CollabStatus,
     room: Room,
     link: Link,
-    /// Document frames the link had no room for, sent first next time. At
-    /// most `WAITING` of them: past that the socket is stuck, and its
-    /// reconnect resyncs the whole document anyway.
-    waiting: VecDeque<Up>,
+    /// Document frames awaiting space. A full queue is replaced by a snapshot.
+    waiting: VecDeque<Vec<u8>>,
 }
 
 impl CollabSession {
@@ -36,21 +34,30 @@ impl CollabSession {
             .map(|relay_target| eval_topic(&target.room, relay_target))
             .collect();
         let link = Link::start(target.ws_url.clone(), target.pubsub_url.clone(), topics)?;
+        Ok(Self::with_link(target, wish, name, link))
+    }
+
+    pub(super) fn with_link(
+        mut target: RelayTarget,
+        wish: Option<(&'static str, CollabDialect)>,
+        name: String,
+        link: Link,
+    ) -> Self {
         let room = Room::new(
             name,
             PaneWish {
                 target: wish.map(|(relay_target, _)| relay_target),
                 subset: wish.map(|(_, subset)| subset),
-                doc_id: target.doc_id.clone(),
+                doc_id: target.doc_id.take(),
             },
         );
-        Ok(Self {
+        Self {
             target,
             status: CollabStatus::Connecting,
             room,
             link,
             waiting: VecDeque::new(),
-        })
+        }
     }
 
     /// The topic of the bound pane's evaluations.
@@ -82,7 +89,7 @@ impl CollabSession {
                     // that opens this one carries it.
                     self.waiting.clear();
                     for frame in self.room.opening() {
-                        self.send(Up::Doc(frame));
+                        self.send(frame);
                     }
                     if self.room.pane_id().is_some() {
                         self.set_status(CollabStatus::Connected, &mut events);
@@ -91,12 +98,15 @@ impl CollabSession {
                 Down::Doc(frame) => {
                     let received = self.room.receive(&frame);
                     for reply in received.replies {
-                        self.send(Up::Doc(reply));
+                        self.send(reply);
                     }
                     if let Some(text) = received.joined {
                         let target = self.room.pane_target().unwrap_or_default();
                         match language_of(target) {
                             Some(language) => {
+                                if let Some(id) = self.room.pane_id() {
+                                    self.target.share_pane(id);
+                                }
                                 self.set_status(CollabStatus::Connected, &mut events);
                                 events.push(CollabEvent::Joined {
                                     text,
@@ -111,6 +121,9 @@ impl CollabSession {
                         }
                     } else if !received.edits.is_empty() {
                         events.push(CollabEvent::Edits(received.edits));
+                    }
+                    if let Some(subset) = received.subset {
+                        events.push(CollabEvent::Subset(subset));
                     }
                     if received.peers_changed {
                         events.push(CollabEvent::Peers);
@@ -143,7 +156,7 @@ impl CollabSession {
             }
         }
         if let Some(frame) = self.room.tick(Instant::now()) {
-            self.send(Up::Doc(frame));
+            self.send(frame);
         }
         events
     }
@@ -151,14 +164,14 @@ impl CollabSession {
     /// The scene's text changed here.
     pub fn push_text(&mut self, text: &str) {
         if let Some(frame) = self.room.local_text(text) {
-            self.send(Up::Doc(frame));
+            self.send(frame);
         }
     }
 
     /// The scene's caret moved here.
     pub fn push_caret(&mut self, anchor: usize, head: usize) {
         if let Some(frame) = self.room.local_caret(anchor, head) {
-            self.send(Up::Doc(frame));
+            self.send(frame);
         }
     }
 
@@ -187,7 +200,7 @@ impl CollabSession {
         let Some(topic) = self.eval_topic() else {
             return;
         };
-        self.send(Up::Publish { topic, message });
+        self.link.publish(&topic, message);
     }
 
     /// Leave the room, saying goodbye so the others drop this caret at once.
@@ -197,32 +210,34 @@ impl CollabSession {
 
     fn send_update(&mut self, frame: Vec<u8>) {
         if !frame.is_empty() {
-            self.send(Up::Doc(frame));
+            self.send(frame);
         }
     }
 
-    fn send(&mut self, message: Up) {
+    fn send(&mut self, frame: Vec<u8>) {
         if !self.waiting.is_empty() {
-            self.wait(message);
+            self.wait(frame);
             self.flush();
             return;
         }
-        if let Err(message) = self.link.send(message) {
-            self.wait(message);
+        if let Err(frame) = self.link.send_doc(frame) {
+            self.wait(frame);
         }
     }
 
-    fn wait(&mut self, message: Up) {
+    fn wait(&mut self, frame: Vec<u8>) {
         if self.waiting.len() >= WAITING {
             self.waiting.clear();
+            self.waiting.extend(self.room.resync());
+        } else {
+            self.waiting.push_back(frame);
         }
-        self.waiting.push_back(message);
     }
 
     fn flush(&mut self) {
-        while let Some(message) = self.waiting.pop_front() {
-            if let Err(message) = self.link.send(message) {
-                self.waiting.push_front(message);
+        while let Some(frame) = self.waiting.pop_front() {
+            if let Err(frame) = self.link.send_doc(frame) {
+                self.waiting.push_front(frame);
                 return;
             }
         }

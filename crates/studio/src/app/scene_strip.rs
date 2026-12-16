@@ -629,7 +629,11 @@ impl App {
                 self.refresh_set_panel(None);
                 self.persist_manifest();
                 self.match_lang_field(scene_id, language);
-                self.auto_evaluate_due = true;
+                if self.scenes.current().id == scene_id
+                    && self.scene_capabilities(scene_id).allow_auto_evaluate
+                {
+                    self.auto_evaluate_due = true;
+                }
                 self.status = format!("{name:?} is written in {}", language.label());
             }
             Err(error) => self.set_error(

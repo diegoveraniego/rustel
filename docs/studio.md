@@ -571,6 +571,9 @@ it. When this studio starts or stops, the session is told the same. A new
 tempo from an evaluation is given to the session, and a tempo change made
 elsewhere is followed here.
 
+Two players on the same computer can share a Link clock even when the
+computer has no default network route.
+
 The Link session and the MIDI clock in are two outside clocks. Only one of
 them leads. Join the Link session, and the clock in is released.
 
@@ -1377,7 +1380,13 @@ another one.
 
 The session opens in a new scene, on the session's first Strudel pane. A
 session with no Strudel pane gets one. To join another pane, add its
-number, as in `my-jam#doc=2`.
+number, as in `my-jam#doc=2`. Copying the session link keeps the selected
+pane.
+
+You can type while Studio joins. If the shared pane is empty, Studio sends
+your edits to it. If you edited while joining and the shared pane already
+has different text, Studio leaves the session and keeps your text in the
+scene. The other players keep their copy.
 
 In the session:
 
@@ -1450,6 +1459,10 @@ when switching to a non-collab scene and returns when switching back.
 To leave a session, pick Leave session in the Collab panel, choose Scene ▸
 Collab ▸ Leave (both ask for confirmation first), or close the scene's tab
 (the first Ctrl+W asks and the second leaves). The scene keeps its text.
+Leaving cancels any play request for that scene that still waits for
+setup. If the shared score is already playing, it keeps the session's
+permissions when Studio applies a new setup. You can review the score
+and play it yourself.
 
 Settings ▸ collab manages your display name and the list of collaboration
 servers (0 to many entries, persisted in `studio.json`). The default entry is

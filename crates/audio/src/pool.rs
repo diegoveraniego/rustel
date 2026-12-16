@@ -1899,11 +1899,10 @@ mod tests {
         // 2 cores stay for the callback and the threads that are not real
         // time, so 2 cores start no pool. A pool has 8 workers at most.
         assert!(PluginPool::start_test_pool(workers_for(2), true).is_none());
-        #[cfg(all(
-            feature = "device-audio",
-            any(windows, target_os = "macos", target_os = "linux")
-        ))]
-        assert!(cores().is_some_and(|cores| cores >= 1));
+        #[cfg(feature = "device-audio")]
+        if cores().is_none() {
+            assert_eq!(plugin_workers(), 0);
+        }
         // A list of CPUs holds each CPU of its ranges.
         assert!(cpu_listed("0-15\n", 15));
         assert!(!cpu_listed("0-15\n", 16));

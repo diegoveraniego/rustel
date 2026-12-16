@@ -1149,11 +1149,12 @@ impl WebSocketTestServer {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                            if let Ok(upgraded) = server_handshake(stream) {
+                            if let Ok(upgraded) = server_handshake(stream)
+                                && let Ok(mut list) = thread_clients.lock()
+                            {
+                                list.push(upgraded);
+                                // A waiter can send as soon as it sees the connection.
                                 thread_seen.fetch_add(1, Ordering::Release);
-                                if let Ok(mut list) = thread_clients.lock() {
-                                    list.push(upgraded);
-                                }
                             }
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {

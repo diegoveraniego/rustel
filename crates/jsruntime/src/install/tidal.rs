@@ -579,6 +579,7 @@ fn eval_op<'js>(
         && let (Some(a), Some(b)) = (left.as_number(), right.as_number())
     {
         let res = match core {
+            ">" => return Ok(rquickjs::Value::new_bool(ctx.clone(), a > b)),
             "+" => Some(a + b),
             "-" => Some(a - b),
             "*" => Some(a * b),

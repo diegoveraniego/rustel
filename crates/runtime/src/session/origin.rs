@@ -68,10 +68,15 @@ impl Origins {
 }
 
 impl super::Session {
+    /// The permissions of the score evaluated for the current generation.
+    pub fn score_origin(&self) -> ScoreOrigin {
+        self.origins.of(self.generation())
+    }
+
     /// Whether the score in play may reach past the sound of this machine.
     #[cfg(feature = "vst")]
     pub(super) fn score_in_play_reaches_host(&self) -> bool {
-        self.origins.of(self.generation()).reaches_host()
+        self.score_origin().reaches_host()
     }
 
     /// Whether the score that made `onset` may reach past the sound of this

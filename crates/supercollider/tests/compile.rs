@@ -1097,6 +1097,19 @@ fn string_dict_event_set_array_and_number_stdlib_work() {
 }
 
 #[test]
+fn array_keep_and_drop_accept_large_negative_counts() {
+    let compiled = compile(
+        r#"
+        var n = -9223372036854775808;
+        [1, 2, 3].keep(n).join(",").postln;
+        [1, 2, 3].drop(n).size.postln;
+        "#,
+    )
+    .expect("compile array slices");
+    assert_eq!(compiled.post_lines, ["1,2,3", "0"]);
+}
+
+#[test]
 fn non_ascii_char_literal_lexes_without_panicking() {
     let _ = compile(r#"var c = $\é; c.postln;"#);
 }
