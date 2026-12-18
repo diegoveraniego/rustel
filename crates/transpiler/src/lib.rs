@@ -451,7 +451,7 @@ impl OrdinaryStringLiteralRanges {
 /// `.midi("Pilote IAC Bus 1")` reaches the call as four words: `Pilote`,
 /// `IAC`, `Bus`, `1`. The transpiler leaves the string unchanged, so a
 /// name means the same in single and double quotes.
-const PORT_NAMED_CALLS: [(&str, usize); 30] = [
+const PORT_NAMED_CALLS: [(&str, usize); 32] = [
     ("midi", 0),
     ("midin", 0),
     ("midikeys", 0),
@@ -481,6 +481,9 @@ const PORT_NAMED_CALLS: [(&str, usize); 30] = [
     ("samples", 0),
     ("samples", 1),
     ("loadSoundfont", 0),
+    // A sound to look up, as `bd:2`: the name of a sample, not a rhythm.
+    ("getDuration", 0),
+    ("getDur", 0),
     ("loadOrc", 0),
     ("loadCSound", 0),
     ("loadCsound", 0),
@@ -5666,6 +5669,8 @@ mod tests {
             r#"await samples("github:tidalcycles/dirt-samples")"#,
             r#"await samples({ bd: ["bd.wav"] }, "https://example.test/audio/")"#,
             r#"await loadOrc("local:custom voices.orc")"#,
+            r#"const d = await getDuration("my kick:2")"#,
+            r#"const d = await getDur("my kick:2")"#,
             r#"await loadCSound("instr Bell\nendin")"#,
             r#"await loadCsound(`instr Bell\nendin`)"#,
             r#"await loadcsound("instr Bell\nendin")"#,
@@ -5693,6 +5698,7 @@ mod tests {
                         .contains("m('github:tidalcycles/dirt-samples'")
                     && !output.output.contains("m('https://example.test/audio/'")
                     && !output.output.contains("m('local:custom voices.orc'")
+                    && !output.output.contains("m('my kick:2'")
                     && !output.output.contains("m('instr Bell")
                     && !output.output.contains("m('/dev/tty.usbmodem 1'")
                     && !output.output.contains("m('Valhalla Supermassive'")
