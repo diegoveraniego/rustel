@@ -54,7 +54,7 @@ impl App {
     /// Would this key edit the score if it fell through? Under the
     /// editor's sheet the score is invisible, so such a key is swallowed
     /// rather than let it edit a document nobody can see.
-    fn key_would_edit_hidden_score(
+    pub(super) fn key_would_edit_hidden_score(
         &self,
         code: KeyCode,
         primary: bool,

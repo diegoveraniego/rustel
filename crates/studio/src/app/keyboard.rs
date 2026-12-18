@@ -388,8 +388,15 @@ impl App {
             }
             PanelKind::Log => self.handle_log_key(code, primary, shift),
             PanelKind::Jobs => self.handle_jobs_key(code, primary, shift),
-            PanelKind::Export => self.handle_export_key(code, primary, shift),
-            PanelKind::Theme => self.handle_theme_key(code, primary),
+            // A key these sheets do not take must not edit the score under them.
+            PanelKind::Export => {
+                self.handle_export_key(code, primary, shift)
+                    || self.key_would_edit_hidden_score(code, primary, shift, alt)
+            }
+            PanelKind::Theme => {
+                self.handle_theme_key(code, primary)
+                    || self.key_would_edit_hidden_score(code, primary, shift, alt)
+            }
             PanelKind::ThemeEditor => self.handle_theme_editor_key(code, primary, shift, alt),
             PanelKind::Settings if alt && !primary && matches!(code, KeyCode::Char('o' | 'O')) => {
                 self.reveal_selected_sample_source_folder()
@@ -3469,6 +3476,30 @@ mod tests {
             assert_eq!(app.theme_picker.as_ref().unwrap().selected, 0);
             assert_eq!(app.editor().source(), source);
             assert_eq!(app.focus, Focus::Panel(PanelKind::Theme));
+        }
+
+        #[test]
+        fn select_all_and_cut_under_the_theme_picker_or_export_sheet_keep_the_score() {
+            for sheet in [PanelKind::Theme, PanelKind::Export] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut app = app(directory.path());
+                let source = app.editor().source();
+                assert!(!source.is_empty());
+                match sheet {
+                    PanelKind::Theme => app.toggle_theme_picker(),
+                    _ => app.toggle_export_sheet(),
+                }
+                assert_eq!(app.focus, Focus::Panel(sheet));
+                for code in [KeyCode::Char('a'), KeyCode::Char('x')] {
+                    app.handle_terminal_event(Event::Key(KeyEvent::new(
+                        code,
+                        KeyModifiers::CONTROL,
+                    )))
+                    .unwrap();
+                }
+                assert_eq!(app.editor().source(), source, "{sheet:?}");
+                assert_eq!(app.focus, Focus::Panel(sheet), "{sheet:?}");
+            }
         }
 
         #[test]
