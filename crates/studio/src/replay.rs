@@ -25,7 +25,9 @@ use super::minimap::{Minimap, MinimapView};
 use super::prefs::StudioPrefs;
 use super::scenes::{SetLimiter, SetManifest};
 use super::theme::Theme;
-use rustel_runtime::session_log::{STOP_SOURCE, SaveStatus, SessionMode, SessionScript};
+use rustel_runtime::session_log::{
+    STOP_SOURCE, SaveStatus, SessionMode, SessionScript, TapeControl,
+};
 
 /// The master limiter a tape was played through, for its replay export: the
 /// one of the set whose `sessions` folder holds it, or the studio's for a set
@@ -218,14 +220,15 @@ pub struct ReplayRun {
 /// before it stops here rather than crossing it.
 pub const MIN_BLOCK_SECONDS: f64 = 0.1;
 
-/// A recorded master fader move kept with the block it sounded during, or
-/// before the first block (`after: None`) so block resizes carry it along.
-#[derive(Clone, Copy, Debug)]
-struct ReplayFader {
+/// A recorded control (a master fader move, a take that starts or ends) kept
+/// with the block it sounded during, or before the first block
+/// (`after: None`) so block resizes carry it along.
+#[derive(Clone, Debug)]
+struct ReplayControl {
     after: Option<usize>,
     /// Seconds after block `after`'s start, or tape time when `after` is `None`.
     offset: f64,
-    db: f32,
+    fields: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -241,8 +244,8 @@ pub struct ReplayTab {
     pub events: Vec<ReplayEvent>,
     /// The saves kept off the timeline, written back with the rest.
     pub aside: Vec<Aside>,
-    /// Recorded master fader moves, written back with the tape.
-    faders: Vec<ReplayFader>,
+    /// Recorded controls, written back with the tape.
+    controls: Vec<ReplayControl>,
     /// A trailing recorded stop bounds the final block. Legacy tapes with
     /// no such stop remain indefinite; no duration is guessed for them.
     end_at: Option<f64>,
@@ -265,7 +268,7 @@ impl ReplayTab {
         let script = SessionScript::load_for_editing(path)?;
         let (events, mut aside) = events_of(&script)?;
         let end_at = take_endpoint(&events, &mut aside);
-        let faders = faders_of(&events, &script.faders);
+        let controls = controls_of(&events, &script.controls);
         Ok(Self {
             path: path.to_path_buf(),
             recorded: script.recorded,
@@ -273,7 +276,7 @@ impl ReplayTab {
             baseline_cps: script.baseline_cps,
             events,
             aside,
-            faders,
+            controls,
             end_at,
             dirty: false,
             selected: 0,
@@ -349,10 +352,10 @@ impl ReplayTab {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| owner_a.cmp(owner_b))
         });
-        let mut faders: Vec<(f64, f32)> = Vec::with_capacity(self.faders.len());
-        for fader in &self.faders {
-            let at = match fader.after {
-                None => fader.offset,
+        let mut controls: Vec<TapeControl> = Vec::with_capacity(self.controls.len());
+        for control in &self.controls {
+            let at = match control.after {
+                None => control.offset,
                 Some(after) => {
                     let Some(block) = self.events.get(after) else {
                         continue;
@@ -363,20 +366,23 @@ impl ReplayTab {
                         .map(|next| next.at)
                         .or(self.end_at)
                         .map(|end| (end - block.at).max(0.0));
-                    let offset = limit.map_or(fader.offset, |limit| fader.offset.min(limit));
+                    let offset = limit.map_or(control.offset, |limit| control.offset.min(limit));
                     block.at + offset
                 }
             };
-            faders.push((at, fader.db));
+            controls.push(TapeControl {
+                at,
+                fields: control.fields.clone(),
+            });
         }
-        faders.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        controls.sort_by(|a, b| a.at.total_cmp(&b.at));
         SessionScript {
             keeps: self.keeps.clone(),
             recorded: self.recorded.clone(),
             baseline_cps: self.baseline_cps,
             saves: saves.into_iter().map(|(_, save)| save).collect(),
             logs: 0,
-            faders,
+            controls,
         }
     }
 
@@ -487,9 +493,9 @@ impl ReplayTab {
                 aside.after -= 1;
             }
         }
-        self.faders.retain(|fader| fader.after != Some(index));
-        for fader in &mut self.faders {
-            if let Some(after) = &mut fader.after
+        self.controls.retain(|control| control.after != Some(index));
+        for control in &mut self.controls {
+            if let Some(after) = &mut control.after
                 && *after > index
             {
                 *after -= 1;
@@ -497,7 +503,7 @@ impl ReplayTab {
         }
         self.end_at = if self.events.is_empty() {
             self.aside.clear();
-            self.faders.retain(|fader| fader.after.is_none());
+            self.controls.retain(|control| control.after.is_none());
             None
         } else if was_last {
             Some(start)
@@ -535,7 +541,7 @@ impl ReplayTab {
         }
         self.events = events;
         self.aside = aside;
-        self.faders = faders_of(&self.events, &script.faders);
+        self.controls = controls_of(&self.events, &script.controls);
         self.end_at = end_at;
         self.selected = self.selected.min(self.events.len().saturating_sub(1));
         self.scroll = self.scroll.min(self.events.len().saturating_sub(1));
@@ -805,33 +811,26 @@ impl ReplayTab {
     }
 }
 
-/// Attach each recorded master fader move to the block it sounded during,
-/// keeping moves at or before the first block unattached (`after: None`).
-fn faders_of(events: &[ReplayEvent], faders: &[(f64, f32)]) -> Vec<ReplayFader> {
-    faders
+/// Attach each recorded control to the block it sounded during, keeping
+/// controls at or before the first block unattached (`after: None`).
+fn controls_of(events: &[ReplayEvent], controls: &[TapeControl]) -> Vec<ReplayControl> {
+    controls
         .iter()
-        .copied()
-        .filter(|(at, db)| at.is_finite() && db.is_finite())
-        .map(|(at, db)| {
-            let Some(first) = events.first() else {
-                return ReplayFader {
-                    after: None,
-                    offset: at,
-                    db,
-                };
+        .map(|control| {
+            let (after, offset) = match events.first() {
+                Some(first) if control.at > first.at => {
+                    let after = events
+                        .iter()
+                        .rposition(|event| event.at <= control.at)
+                        .unwrap_or(0);
+                    (Some(after), control.at - events[after].at)
+                }
+                _ => (None, control.at),
             };
-            if at <= first.at {
-                return ReplayFader {
-                    after: None,
-                    offset: at,
-                    db,
-                };
-            }
-            let after = events.iter().rposition(|event| event.at <= at).unwrap_or(0);
-            ReplayFader {
-                after: Some(after),
-                offset: at - events[after].at,
-                db,
+            ReplayControl {
+                after,
+                offset,
+                fields: control.fields.clone(),
             }
         })
         .collect()
@@ -1551,7 +1550,7 @@ mod tests {
     }
 
     #[test]
-    fn saving_an_edited_replay_preserves_recorded_master_faders() {
+    fn saving_an_edited_replay_preserves_recorded_faders_and_takes() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("faders.rustel-session");
         let mut recorder = rustel_runtime::session_log::SessionRecorder::create(
@@ -1562,8 +1561,10 @@ mod tests {
         .unwrap();
         recorder.record_control(0.0, serde_json::json!({ "fader_db": -6.0 }));
         recorder.record_save(0.0, SaveStatus::Installed, "$: s(\"bd\")", None);
+        recorder.record_control(1.0, serde_json::json!({ "take": { "started": "a.wav" } }));
         recorder.record_save(4.0, SaveStatus::Installed, "$: s(\"sd\")", None);
         recorder.record_control(5.5, serde_json::json!({ "fader_db": -2.5 }));
+        recorder.record_control(6.0, serde_json::json!({ "take": { "ended": "a.wav" } }));
         drop(recorder);
 
         let mut tab = ReplayTab::open(&path).unwrap();
@@ -1572,11 +1573,20 @@ mod tests {
         tab.save().unwrap();
 
         let reloaded = SessionScript::load(&path).unwrap();
-        assert_eq!(reloaded.faders.len(), 2, "faders: {:?}", reloaded.faders);
-        assert!((reloaded.faders[0].0 - 0.0).abs() < 1e-6);
-        assert!((reloaded.faders[0].1 - (-6.0)).abs() < 1e-5);
-        // Block 0 grew by +2.0s, carrying block 1's fader move from 5.5s to 7.5s.
-        assert!((reloaded.faders[1].0 - 7.5).abs() < 1e-6);
-        assert!((reloaded.faders[1].1 - (-2.5)).abs() < 1e-5);
+        let controls: Vec<(f64, &serde_json::Map<_, _>)> = reloaded
+            .controls
+            .iter()
+            .map(|control| (control.at, &control.fields))
+            .collect();
+        assert_eq!(controls.len(), 4, "controls: {controls:?}");
+        assert!((controls[0].0 - 0.0).abs() < 1e-6);
+        assert_eq!(reloaded.controls[0].fader_db(), Some(-6.0));
+        assert!((controls[1].0 - 1.0).abs() < 1e-6);
+        assert_eq!(controls[1].1["take"]["started"], "a.wav");
+        // Block 0 grew by +2.0s, carrying block 1's controls 2.0s later.
+        assert!((controls[2].0 - 7.5).abs() < 1e-6);
+        assert_eq!(reloaded.controls[2].fader_db(), Some(-2.5));
+        assert!((controls[3].0 - 8.0).abs() < 1e-6);
+        assert_eq!(controls[3].1["take"]["ended"], "a.wav");
     }
 }

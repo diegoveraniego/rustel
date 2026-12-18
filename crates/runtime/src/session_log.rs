@@ -407,8 +407,29 @@ pub struct SessionScript {
     pub saves: Vec<SessionSave>,
     /// Diagnostics kept alongside the saves (debug recordings only).
     pub logs: usize,
-    /// Each master fader move the tape recorded: `(seconds, dB)`.
-    pub faders: Vec<(f64, f32)>,
+    /// Each control record the tape holds, in tape order.
+    pub controls: Vec<TapeControl>,
+}
+
+/// One control record of a tape: a master fader move, or a take that starts
+/// or ends. A rewrite of the tape writes its fields back as they were read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TapeControl {
+    /// Seconds into the tape.
+    pub at: f64,
+    /// The record without its `t` and `kind`.
+    pub fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl TapeControl {
+    /// The master level this record sets, in dB, if it is a fader move.
+    pub fn fader_db(&self) -> Option<f32> {
+        self.fields
+            .get("fader_db")
+            .and_then(|db| db.as_f64())
+            .filter(|db| db.is_finite())
+            .map(|db| db as f32)
+    }
 }
 
 impl SessionScript {
@@ -449,7 +470,7 @@ impl SessionScript {
 
         let mut saves = Vec::new();
         let mut logs = 0usize;
-        let mut faders = Vec::new();
+        let mut controls = Vec::new();
         for line_number in 2.. {
             let Some(line) = read_session_line(&mut reader, path, line_number)? else {
                 break;
@@ -515,11 +536,17 @@ impl SessionScript {
                 }
                 Some("log") => logs += 1,
                 Some("control") => {
-                    if let Some(db) = record.get("fader_db").and_then(|db| db.as_f64())
-                        && db.is_finite()
-                    {
-                        let at = record.get("t").and_then(|t| t.as_f64()).unwrap_or(0.0);
-                        faders.push((at, db as f32));
+                    let at = record.get("t").and_then(|t| t.as_f64()).unwrap_or(0.0);
+                    let serde_json::Value::Object(mut fields) = record else {
+                        continue;
+                    };
+                    fields.remove("t");
+                    fields.remove("kind");
+                    let control = TapeControl { at, fields };
+                    let bad_fader =
+                        control.fields.contains_key("fader_db") && control.fader_db().is_none();
+                    if at.is_finite() && !bad_fader {
+                        controls.push(control);
                     }
                 }
                 _ => {}
@@ -545,7 +572,7 @@ impl SessionScript {
                 .and_then(|c| c.as_f64()),
             saves,
             logs,
-            faders,
+            controls,
         })
     }
 
@@ -572,30 +599,28 @@ impl SessionScript {
         }
         let mut text = header.to_string();
         text.push('\n');
-        let mut faders: Vec<(f64, f32)> = self
-            .faders
+        let mut controls: Vec<&TapeControl> = self
+            .controls
             .iter()
-            .copied()
-            .filter(|(at, db)| at.is_finite() && db.is_finite())
+            .filter(|control| control.at.is_finite())
             .collect();
-        faders.sort_by(|(a, _), (b, _)| a.total_cmp(b));
-        let mut next_fader = 0usize;
-        let write_fader = |text: &mut String, at: f64, db: f32| {
-            let record = serde_json::json!({
-                "t": at,
-                "kind": "control",
-                "fader_db": f64::from(db),
-            });
-            text.push_str(&record.to_string());
+        controls.sort_by(|a, b| a.at.total_cmp(&b.at));
+        let mut next_control = 0usize;
+        let write_control = |text: &mut String, control: &TapeControl| {
+            let mut record = serde_json::Map::new();
+            record.insert("t".into(), control.at.into());
+            record.insert("kind".into(), "control".into());
+            record.extend(control.fields.clone());
+            text.push_str(&serde_json::Value::Object(record).to_string());
             text.push('\n');
         };
         let mut seen: HashMap<String, usize> = HashMap::new();
         for (index, save) in self.saves.iter().enumerate() {
-            while let Some(&(at, db)) = faders.get(next_fader)
-                && at <= save.at
+            while let Some(control) = controls.get(next_control)
+                && control.at <= save.at
             {
-                write_fader(&mut text, at, db);
-                next_fader += 1;
+                write_control(&mut text, control);
+                next_control += 1;
             }
             let mut record = serde_json::json!({
                 // Edited block lengths can be finer than the recorder's
@@ -622,8 +647,8 @@ impl SessionScript {
             text.push_str(&record.to_string());
             text.push('\n');
         }
-        for &(at, db) in &faders[next_fader..] {
-            write_fader(&mut text, at, db);
+        for control in &controls[next_control..] {
+            write_control(&mut text, control);
         }
         crate::atomic_file::replace_file(
             path,
