@@ -3012,12 +3012,14 @@ impl VisualOptions {
         Self { entries }
     }
 
+    /// A NaN reads as absent, so the renderer keeps its default.
     pub fn number(&self, key: &str) -> Option<f64> {
-        match self.entries.get(key)? {
+        let number = match self.entries.get(key)? {
             OptionValue::Number(value) => Some(*value),
             OptionValue::Bool(value) => Some(f64::from(u8::from(*value))),
             OptionValue::Text(text) => text.parse().ok(),
-        }
+        };
+        number.filter(|value| !value.is_nan())
     }
 
     pub fn flag(&self, key: &str) -> Option<bool> {
@@ -3811,6 +3813,14 @@ mod tests {
         assert_eq!(options.number("min"), Some(-80.0));
         assert_eq!(options.text("label"), Some("a, b"));
         assert_eq!(options.number("pos"), None);
+    }
+
+    #[test]
+    fn a_nan_option_reads_as_absent() {
+        let options = VisualOptions::parse("{ min: NaN, stretch: 'NaN', inset: 2 }");
+        assert_eq!(options.number("min"), None);
+        assert_eq!(options.number("stretch"), None);
+        assert_eq!(options.number("inset"), Some(2.0));
     }
 }
 
