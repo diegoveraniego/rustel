@@ -37,9 +37,11 @@ pub const DEFAULT_JS_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 /// Maximum call stack size exceeded`, and the outer boundary turned that into
 /// silence. Nothing had re-entered anything: one callback, called once.
 ///
-/// The size is the graph core already admits. `MAX_PATTERN_DEPTH` of 512 debug
-/// frames is roughly 24 MiB, and a callback reached at a depth the graph
-/// allows has to be callable, or the two bounds contradict each other.
+/// The size is the largest rquickjs passes on: it turns any limit above
+/// `RQUICKJS_MAX_STACK_BYTES` into 0, which switches the check off, and then
+/// a recursive score overflows the thread and aborts the process. A release
+/// `query_node` frame is far smaller than a debug one, so the graph depth that
+/// `MAX_PATTERN_DEPTH` admits still reaches its callbacks there.
 ///
 /// This is a budget, not a guarantee: QuickJS refuses a call once it is this
 /// far below the anchor, so a thread whose real stack is SMALLER overflows for
@@ -47,7 +49,10 @@ pub const DEFAULT_JS_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 /// then queries must therefore have more stack than this. `rustel-runtime`
 /// spawns those threads with `QUERY_WORKER_STACK_BYTES` and asserts the
 /// relation at compile time.
-pub const MAX_JS_STACK_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_JS_STACK_BYTES: usize = RQUICKJS_MAX_STACK_BYTES;
+
+/// The largest stack limit `rquickjs::Runtime::set_max_stack_size` keeps.
+const RQUICKJS_MAX_STACK_BYTES: usize = 1 << 24;
 
 /// What a query of the active slot answers when no score is in play.
 pub(super) const ACTIVE_SLOT_EMPTY: &str = "active slot is empty";

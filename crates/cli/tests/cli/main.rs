@@ -4294,6 +4294,14 @@ fn a_self_reentrant_callback_reports_a_query_error_without_aborting() {
 }
 
 #[test]
+fn unbounded_javascript_recursion_is_refused_without_aborting() {
+    assert_reported_failure(
+        &["query", "-e", "function f() { return f(); } f();"],
+        "Maximum call stack size exceeded",
+    );
+}
+
+#[test]
 fn weighted_choice_evaluator_does_not_inflate_unrelated_query_frames() {
     // The first WChoose implementation lived directly in query_node's match
     // arm. Its nested-loop locals enlarged EVERY recursive native query frame,
