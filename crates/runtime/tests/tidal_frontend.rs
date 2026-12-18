@@ -643,3 +643,29 @@ fn tidal_theme_works_with_hash_and_as_function() {
             .is_err()
     );
 }
+
+#[test]
+fn tidal_list_functions_spread_their_list_as_the_library_call_does() {
+    let count = |source: &str| {
+        let mut session = Session::new().expect("session");
+        session.evaluate(source).expect("evaluate");
+        session
+            .query(Fraction::ZERO, Fraction::ONE)
+            .expect("query")
+            .len()
+    };
+    for (name, list) in [
+        ("zip", r#""c4 d4", "e4 f4 g4""#),
+        ("stackCenter", r#""bd sd cp", "hh hh""#),
+        ("polymeter", r#""bd sd cp", "hh hh""#),
+        ("stepcat", r#""bd sd cp", "hh hh", "cb""#),
+        ("stepalt", r#""c4 d4", "e4 f4 g4""#),
+        ("tour", r#""c4 d4", "e4 f4 g4""#),
+    ] {
+        assert_eq!(
+            count(&format!("tidal`d1 $ s $ {name} [{list}]`")),
+            count(&format!("$: s({name}({list}))")),
+            "{name}"
+        );
+    }
+}
