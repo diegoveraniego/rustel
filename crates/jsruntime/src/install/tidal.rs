@@ -61,7 +61,6 @@ const LIST_FNS: &[&str] = &[
     "seq",
     "sequence",
     "timecat",
-    "layer",
     "choose",
     "chooseCycles",
     "randcat",
@@ -669,6 +668,40 @@ fn eval_tidal_builtin<'js>(
                 ctx.clone(),
                 |ctx: Ctx<'js>, v: rquickjs::Value<'js>| -> rquickjs::Result<bool> {
                     Ok(!is_truthy(&ctx, &v)?)
+                },
+            )?;
+            return Ok(Some(f.into_value()));
+        }
+        // `layer [rev, fast 2] pat` stacks each function applied to `pat`.
+        // The library has `layer` only as a method: the global name is
+        // Hydra's.
+        "layer" => {
+            let f = Function::new(
+                ctx.clone(),
+                |ctx: Ctx<'js>,
+                 functions: rquickjs::Value<'js>|
+                 -> rquickjs::Result<Function<'js>> {
+                    let Some(functions) = functions.into_array() else {
+                        return Err(throw_type_error(
+                            &ctx,
+                            "tidal: layer expects a list of functions",
+                        ));
+                    };
+                    Function::new(
+                        ctx.clone(),
+                        move |ctx: Ctx<'js>,
+                              pat: rquickjs::Value<'js>|
+                              -> rquickjs::Result<rquickjs::Value<'js>> {
+                            let pat = reify_value(&ctx, pat)?;
+                            let layer: Function = pat.get("layer")?;
+                            let mut args = Args::new(ctx.clone(), functions.len());
+                            args.this(pat)?;
+                            for function in functions.iter::<rquickjs::Value>() {
+                                args.push_arg(function?)?;
+                            }
+                            args.apply(&layer)
+                        },
+                    )
                 },
             )?;
             return Ok(Some(f.into_value()));

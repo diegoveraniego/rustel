@@ -209,6 +209,29 @@ fn tidal_renders_audio_and_init_tidal_exposes_d1_through_d9() {
 }
 
 #[test]
+fn tidal_layer_and_fmap_call_the_library_methods() {
+    let mut session = Session::new().expect("session");
+    session
+        .evaluate(r#"tidal`d1 $ layer [rev, fast 2] $ note "c3 e3"`"#)
+        .expect("evaluate layer");
+    let haps = session
+        .query(Fraction::ZERO, Fraction::ONE)
+        .expect("query layer");
+    assert_eq!(haps.len(), 6, "2 reversed notes and 4 fast notes");
+
+    session
+        .evaluate(r#"tidal`d1 $ note (fmap (+ 12) "48 52 55")`"#)
+        .expect("evaluate fmap");
+    let notes: Vec<f64> = session
+        .query(Fraction::ZERO, Fraction::ONE)
+        .expect("query fmap")
+        .iter()
+        .filter_map(|h| h.value.as_object()?.get("note")?.as_f64())
+        .collect();
+    assert_eq!(notes, [60.0, 64.0, 67.0]);
+}
+
+#[test]
 fn tidal_refuses_invalid_and_oversized_inputs_cleanly() {
     let mut session = Session::new().expect("session");
     assert!(session.evaluate(r#"tidal`s "unterminated`"#).is_err());

@@ -393,10 +393,12 @@ fn operator_info(op: &str) -> Option<(u8, Assoc)> {
 
 /// The library name a Tidal name stands for. Tidal spells a few of the
 /// library's functions its own way: `up` has been `note` since Tidal 1.0.
-/// Outside Tidal, `up` is an extension that writes controls.
+/// Outside Tidal, `up` is an extension that writes controls. `fmap` is the
+/// library's `withValue`, which has that name only as a method.
 pub fn tidal_library_name(name: &str) -> &str {
     match name {
         "up" => "note",
+        "fmap" => "withValue",
         other => other,
     }
 }
