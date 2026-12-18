@@ -80,7 +80,6 @@ impl CollabSession {
 
     /// Take what the network brought.
     pub fn poll(&mut self) -> Vec<CollabEvent> {
-        self.flush();
         let mut events = Vec::new();
         while let Some(down) = self.link.try_recv() {
             match down {
@@ -100,6 +99,12 @@ impl CollabSession {
                     for reply in received.replies {
                         self.send(reply);
                     }
+                    if received.oversized {
+                        events.push(CollabEvent::Refused(
+                            "the session's text exceeds the editor size limit".into(),
+                        ));
+                        continue;
+                    }
                     if let Some(text) = received.joined {
                         let target = self.room.pane_target().unwrap_or_default();
                         match language_of(target) {
@@ -115,7 +120,8 @@ impl CollabSession {
                                 });
                             }
                             None => events.push(CollabEvent::Refused(format!(
-                                "the session's pane plays {target} - {}",
+                                "the session's pane plays {} - {}",
+                                shown_name(target),
                                 plays_only()
                             ))),
                         }
@@ -155,6 +161,7 @@ impl CollabSession {
                 }
             }
         }
+        self.flush();
         if let Some(frame) = self.room.tick(Instant::now()) {
             self.send(frame);
         }
@@ -189,18 +196,19 @@ impl CollabSession {
     }
 
     /// Ask everyone in the room to play `body`, as the web client's Ctrl+Enter
-    /// does.
-    pub fn publish_evaluation(&mut self, body: &str) {
+    /// does. Returns `true` when the message was queued for delivery.
+    pub fn publish_evaluation(&mut self, body: &str) -> bool {
         let Some(message) = self.room.evaluation(body) else {
-            return;
+            return false;
         };
         let Ok(message) = serde_json::to_value(message) else {
-            return;
+            return false;
         };
         let Some(topic) = self.eval_topic() else {
-            return;
+            return false;
         };
         self.link.publish(&topic, message);
+        true
     }
 
     /// Leave the room, saying goodbye so the others drop this caret at once.

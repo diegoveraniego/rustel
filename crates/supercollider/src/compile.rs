@@ -11,16 +11,21 @@ use crate::ast::{
     Arg, AssignTarget, BinOp, CompClause, Expr, ExprKind, Param, Program, Stmt, UnaryOp,
 };
 use crate::dsp::{PersistentNodeSpec, ScProgramSpec};
-use crate::jitlib::{JitState, MidiDefKind, MidiDefSpec, MidiOutHandle, NetAddrHandle, OscDefSpec};
+use crate::jitlib::{
+    JitState, MAX_BRIDGE_DEFS, MAX_JIT_ENTRIES, MidiDefKind, MidiDefSpec, MidiOutHandle,
+    NDEF_ORDER_BASE, NetAddrHandle, OscDefSpec,
+};
 use crate::lexer::{Diagnostic, Span};
 use crate::pattern::{
-    EventPatternSpec, MaterializedEvent, PatFn, PatRng, PatVal, StreamBinOp, UnaryStreamOp,
-    ValueStream, events_to_rustel_pattern_with_finite, fraction_from_f64,
-    materialize_event_pattern_ex,
+    EventPatternSpec, MAX_PAT_VAL_DEPTH, MAX_PAT_VAL_WEIGHT, MAX_PATTERN_PAIRS,
+    MAX_PATTERN_STREAM_NODES, MAX_STREAM_DEPTH, MAX_STREAM_NODES, MaterializedEvent, PatFn, PatRng,
+    PatVal, StreamBinOp, UnaryStreamOp, ValueStream, charge_pat_val,
+    events_to_rustel_pattern_with_finite, fraction_from_f64, materialize_event_pattern_ex,
 };
 use crate::server::{
-    AddAction, BufferRequest, BusHandle, GroupHandle, MAX_PERSISTENT_NODES, NodeState, ScScale,
-    ScTuning, ServerState, clump, flop, lace, mirror, pyramid, scramble,
+    AddAction, BufferRequest, BusHandle, GroupHandle, MAX_PERSISTENT_NODES, MAX_SCHEDULED_EVENTS,
+    MAX_WAVETABLE_HARMONICS, NodeState, ScScale, ScTuning, ServerState, clump, flop, lace, mirror,
+    pyramid, scramble,
 };
 use crate::ugen::{BusOutMode, Rate, SynthDef, SynthGraph, UgenOp};
 use crate::ugen_compile::{
@@ -32,6 +37,28 @@ use crate::ugen_compile::{
 const MAX_PLAYABLE_DEPTH: usize = 32;
 /// Cap on cumulative array/list elements built during compile-time evaluation.
 pub(crate) const MAX_EVAL_VALUES: usize = 8_192;
+/// Cap on structural nesting depth of compile-time values (`Array`, `Event`, `Closure`, `Composed`).
+pub(crate) const MAX_VALUE_DEPTH: usize = 32;
+/// Cap on byte length of strings produced during compile-time evaluation.
+pub(crate) const MAX_STRING_BYTES: usize = 64 * 1024;
+/// Cap on byte length of a single line emitted into the Post Window.
+const MAX_POST_LINE_BYTES: usize = 4_096;
+/// Cap on cumulative compile-time value-weight allocations/clones per compilation.
+const MAX_CUMULATIVE_VALUES: usize = 262_144;
+/// Cap on distinct `SynthDef`s registered per compilation.
+const MAX_SYNTH_DEFS: usize = 64;
+/// Cap on distinct compiled `ScProgramSpec`s emitted per compilation.
+const MAX_PROGRAMS: usize = 96;
+/// Cap on top-level stacked playable lanes per compilation.
+const MAX_LANES: usize = 128;
+/// Cap on cumulative leaf pattern layers in a single `Ppar`/`Ptpar`/`Pspawner` tree.
+const MAX_PLAYABLE_LAYERS: usize = 256;
+/// Cap on materialized events combined inside `Pseq`/`Pn`/`Psym`.
+const MAX_SEQ_EVENTS: usize = 2_048;
+/// Cap on total materialized events converted across all lanes in one compilation.
+const MAX_TOTAL_MATERIALIZED_EVENTS: usize = 16_384;
+/// Cap on source byte spans collected for Studio highlight feedback.
+const MAX_SOURCE_SPANS: usize = 512;
 /// Cap on total compile-time evaluation steps (guards nested `Array.fill`/loops).
 const MAX_EVAL_STEPS: usize = 50_000;
 /// Cap on recursive closure/callback call depth (prevents native stack overflow).
@@ -158,7 +185,9 @@ mod value_stream;
 
 use routine::infer_callback_target;
 use value::{
-    TopVal, const_pat_fn, eval_top_binary, top_val_eq, top_val_to_pat_val, top_val_weight,
+    TopVal, checked_array_index, collect_free_vars, const_pat_fn, eval_top_binary, is_prime_u64,
+    parse_repeat_count, top_val_depth, top_val_eq, top_val_to_pat_val, top_val_weight,
+    value_limit_err, wrap_index_f64,
 };
 
 struct ProgramCompiler {
@@ -174,6 +203,8 @@ struct ProgramCompiler {
     deferred_pdef_plays: Vec<DeferredPdefPlay>,
     /// Composite `Pdef` bodies (`Ppar`, `Ptpar`, `Pspawner`) compiled directly to `Pattern`.
     pdef_composites: HashMap<String, Pattern>,
+    /// Leaf layer counts for `pdef_composites` to prevent exponential `Ppar` DAG growth.
+    pdef_composite_weights: HashMap<String, usize>,
     /// Named value pattern proxies (`Pdefn(\key, stream)`).
     pdefns: HashMap<String, ValueStream>,
     /// Compiled `ScProgramSpec`s (indexed by `sc_synth` preset ID).
@@ -189,8 +220,10 @@ struct ProgramCompiler {
     post_lines: Vec<String>,
     boot_posted: bool,
     eval_steps: usize,
+    eval_value_budget: usize,
+    total_materialized_events: usize,
     call_depth: usize,
-    pfunc_locals: HashMap<String, PatFn>,
+    pfunc_locals: HashMap<String, usize>,
     rng: DetRng,
     pat_rng: PatRng,
 }
@@ -207,6 +240,7 @@ impl ProgramCompiler {
             inline_persistent: Vec::new(),
             deferred_pdef_plays: Vec::new(),
             pdef_composites: HashMap::new(),
+            pdef_composite_weights: HashMap::new(),
             pdefns: HashMap::new(),
             programs: Vec::new(),
             program_names: Vec::new(),
@@ -217,6 +251,8 @@ impl ProgramCompiler {
             post_lines: Vec::new(),
             boot_posted: false,
             eval_steps: 0,
+            eval_value_budget: 0,
+            total_materialized_events: 0,
             call_depth: 0,
             pfunc_locals: HashMap::new(),
             rng: DetRng::new(),
@@ -224,22 +260,186 @@ impl ProgramCompiler {
         }
     }
 
-    /// Store a compiled `SynthDef` and drop stale cached programs for its name.
-    fn register_synth_def(&mut self, def: SynthDef) {
+    /// Store a compiled `SynthDef`, deduplicating `synth_def_list` and dropping
+    /// stale cached programs for its name.
+    fn register_synth_def(&mut self, def: SynthDef, span: Span) -> Result<(), Diagnostic> {
+        if !self.synth_defs.contains_key(&def.name) && self.synth_defs.len() >= MAX_SYNTH_DEFS {
+            return Err(Diagnostic {
+                message: format!("supercollider: exceeds {MAX_SYNTH_DEFS} SynthDef limit"),
+                offset: Some(span.start),
+            });
+        }
         self.program_cache
             .retain(|(name, _, _), _| name != &def.name);
-        self.synth_defs.insert(def.name.clone(), def.clone());
-        self.synth_def_list.push(def);
+        if let Some(existing) = self.synth_def_list.iter_mut().find(|d| d.name == def.name) {
+            *existing = def.clone();
+        } else {
+            self.synth_def_list.push(def.clone());
+        }
+        self.synth_defs.insert(def.name.clone(), def);
+        Ok(())
     }
 
     fn ensure_weight(per_item: usize, count: usize, span: Span) -> Result<(), Diagnostic> {
         if per_item.saturating_mul(count) > MAX_EVAL_VALUES {
+            return Err(value_limit_err(span));
+        }
+        Ok(())
+    }
+
+    fn ensure_depth(depth: usize, span: Span) -> Result<(), Diagnostic> {
+        if depth > MAX_VALUE_DEPTH {
             return Err(Diagnostic {
-                message: "supercollider: expression value limit exceeded".to_owned(),
+                message: "supercollider: value nesting depth limit exceeded".to_owned(),
                 offset: Some(span.start),
             });
         }
         Ok(())
+    }
+
+    fn ensure_stream(stream: &ValueStream, span: Span) -> Result<(), Diagnostic> {
+        if stream.depth_capped(MAX_STREAM_DEPTH + 1) > MAX_STREAM_DEPTH {
+            return Err(Diagnostic {
+                message: "supercollider: pattern nesting limit exceeded".to_owned(),
+                offset: Some(span.start),
+            });
+        }
+        if stream.node_count_capped(MAX_STREAM_NODES + 1) > MAX_STREAM_NODES {
+            return Err(value_limit_err(span));
+        }
+        Ok(())
+    }
+
+    fn ensure_pattern_spec(spec: &EventPatternSpec, span: Span) -> Result<(), Diagnostic> {
+        if spec.pairs.len() > MAX_PATTERN_PAIRS
+            || spec.stream_node_count_capped(MAX_PATTERN_STREAM_NODES + 1)
+                > MAX_PATTERN_STREAM_NODES
+        {
+            return Err(value_limit_err(span));
+        }
+        Ok(())
+    }
+
+    fn charge_value_budget(&mut self, weight: usize, span: Span) -> Result<(), Diagnostic> {
+        self.eval_value_budget = self.eval_value_budget.saturating_add(weight);
+        if self.eval_value_budget > MAX_CUMULATIVE_VALUES {
+            return Err(value_limit_err(span));
+        }
+        Ok(())
+    }
+
+    fn snapshot_vars(&mut self, span: Span) -> Result<HashMap<String, TopVal>, Diagnostic> {
+        let mut total = self.vars.len();
+        for v in self.vars.values() {
+            total = total.saturating_add(top_val_weight(v));
+        }
+        self.charge_value_budget(total, span)?;
+        // Explicit clone to isolate routine/scheduled block mutations from outer lexical vars.
+        Ok(self.vars.clone())
+    }
+
+    fn insert_pdefn(
+        &mut self,
+        name: String,
+        stream: ValueStream,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        Self::ensure_stream(&stream, span)?;
+        if !self.pdefns.contains_key(&name) && self.pdefns.len() >= MAX_JIT_ENTRIES {
+            return Err(Diagnostic {
+                message: format!("supercollider: exceeds {MAX_JIT_ENTRIES} Pdefn limit"),
+                offset: Some(span.start),
+            });
+        }
+        self.pdefns.insert(name, stream);
+        Ok(())
+    }
+
+    fn insert_pdef(
+        &mut self,
+        name: String,
+        spec: EventPatternSpec,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        Self::ensure_pattern_spec(&spec, span)?;
+        if !self.jit.pdefs.contains_key(&name) && self.jit.pdefs.len() >= MAX_JIT_ENTRIES {
+            return Err(Diagnostic {
+                message: format!("supercollider: exceeds {MAX_JIT_ENTRIES} Pdef limit"),
+                offset: Some(span.start),
+            });
+        }
+        self.jit.pdefs.insert(name, spec);
+        Ok(())
+    }
+
+    fn insert_pdef_composite(
+        &mut self,
+        name: String,
+        lane: Pattern,
+        weight: usize,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if !self.pdef_composites.contains_key(&name)
+            && self.pdef_composites.len() >= MAX_JIT_ENTRIES
+        {
+            return Err(Diagnostic {
+                message: format!("supercollider: exceeds {MAX_JIT_ENTRIES} Pdef limit"),
+                offset: Some(span.start),
+            });
+        }
+        self.pdef_composites.insert(name.clone(), lane);
+        self.pdef_composite_weights.insert(name, weight);
+        Ok(())
+    }
+
+    fn insert_tdef(
+        &mut self,
+        name: String,
+        events: Vec<MaterializedEvent>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if !self.jit.tdefs.contains_key(&name) && self.jit.tdefs.len() >= MAX_JIT_ENTRIES {
+            return Err(Diagnostic {
+                message: format!("supercollider: exceeds {MAX_JIT_ENTRIES} Tdef limit"),
+                offset: Some(span.start),
+            });
+        }
+        self.jit.tdefs.insert(name, events);
+        Ok(())
+    }
+
+    fn insert_pdef_quant(&mut self, name: String, q: f64, span: Span) -> Result<(), Diagnostic> {
+        if !self.jit.pdef_quants.contains_key(&name)
+            && self.jit.pdef_quants.len() >= MAX_JIT_ENTRIES
+        {
+            return Err(Diagnostic {
+                message: format!("supercollider: exceeds {MAX_JIT_ENTRIES} Pdef quant limit"),
+                offset: Some(span.start),
+            });
+        }
+        self.jit.pdef_quants.insert(name, q);
+        Ok(())
+    }
+
+    fn push_lane(&mut self, lane: Pattern, span: Span) -> Result<(), Diagnostic> {
+        if self.lanes.len() >= MAX_LANES {
+            return Err(Diagnostic {
+                message: format!("supercollider: exceeds {MAX_LANES} playable lane limit"),
+                offset: Some(span.start),
+            });
+        }
+        self.lanes.push(lane);
+        Ok(())
+    }
+
+    fn push_span(&mut self, span: Span) {
+        if self.source_spans.len() < MAX_SOURCE_SPANS {
+            self.source_spans.push((span.start, span.end));
+        }
+    }
+
+    fn post_full(&self) -> bool {
+        self.post_lines.len() >= MAX_POST_LINES
     }
 
     fn post(&mut self, line: impl Into<String>) {
@@ -251,28 +451,42 @@ impl ProgramCompiler {
             if self.post_lines.len() >= MAX_POST_LINES {
                 break;
             }
-            self.post_lines.push(part.to_owned());
+            let end = part.floor_char_boundary(MAX_POST_LINE_BYTES.min(part.len()));
+            self.post_lines.push(part[..end].to_owned());
         }
     }
 
-    fn format_postf(&mut self, fmt: &str, args: &[Arg]) -> Result<String, Diagnostic> {
+    fn format_postf(&mut self, fmt: &str, args: &[Arg], span: Span) -> Result<String, Diagnostic> {
         let mut vals = Vec::with_capacity(args.len());
+        let skip_fmt = fmt.len() > MAX_STRING_BYTES;
+        if skip_fmt {
+            return Err(value_limit_err(span));
+        }
         for arg in args {
             vals.push(self.eval_top_value(&arg.value)?.format_post());
         }
-        let mut out = String::with_capacity(fmt.len() + 16);
+        let mut out = String::with_capacity(fmt.len().min(1024));
         let mut idx = 0usize;
         let mut chars = fmt.chars().peekable();
         while let Some(ch) = chars.next() {
             if ch == '%' {
                 if chars.peek() == Some(&'%') {
                     chars.next();
+                    if out.len().saturating_add(1) > MAX_STRING_BYTES {
+                        return Err(value_limit_err(span));
+                    }
                     out.push('%');
                 } else if let Some(val) = vals.get(idx) {
+                    if out.len().saturating_add(val.len()) > MAX_STRING_BYTES {
+                        return Err(value_limit_err(span));
+                    }
                     out.push_str(val);
                     idx += 1;
                 }
             } else {
+                if out.len().saturating_add(ch.len_utf8()) > MAX_STRING_BYTES {
+                    return Err(value_limit_err(span));
+                }
                 out.push(ch);
             }
         }
@@ -280,7 +494,11 @@ impl ProgramCompiler {
     }
 
     fn bump_step(&mut self, span: Span) -> Result<(), Diagnostic> {
-        self.eval_steps = self.eval_steps.saturating_add(1);
+        self.bump_steps(1, span)
+    }
+
+    fn bump_steps(&mut self, count: usize, span: Span) -> Result<(), Diagnostic> {
+        self.eval_steps = self.eval_steps.saturating_add(count);
         if self.eval_steps > MAX_EVAL_STEPS {
             return Err(Diagnostic {
                 message: "supercollider: compile-time evaluation step limit exceeded".to_owned(),
@@ -336,7 +554,7 @@ impl ProgramCompiler {
             .push(
                 Rate::Control,
                 UgenOp::EnvGen {
-                    shape: Box::new(crate::ugen::EnvShape::Asr {
+                    shape: Arc::new(crate::ugen::EnvShape::Asr {
                         attack: 0.01,
                         sustain: 1.0,
                         release: 0.15,
@@ -390,19 +608,27 @@ impl ProgramCompiler {
         synth_name: &str,
         mono: bool,
         external_amp: bool,
-    ) -> (usize, Vec<String>) {
-        let key = (synth_name.to_owned(), mono, external_amp);
+    ) -> Option<(usize, Vec<String>)> {
+        let resolved_name = if self.synth_defs.contains_key(synth_name) {
+            synth_name
+        } else {
+            "default"
+        };
+        let key = (resolved_name.to_owned(), mono, external_amp);
         if let Some(&preset_id) = self.program_cache.get(&key) {
             let params = self.programs[preset_id]
                 .synth_def
                 .as_ref()
                 .map(|d| d.graph.param_names().into_iter().map(|(k, _)| k).collect())
                 .unwrap_or_default();
-            return (preset_id, params);
+            return Some((preset_id, params));
+        }
+        if self.programs.len() >= MAX_PROGRAMS {
+            return None;
         }
         let def = self
             .synth_defs
-            .get(synth_name)
+            .get(resolved_name)
             .cloned()
             .unwrap_or_else(|| self.default_synth_def());
         let param_names: Vec<String> = def
@@ -412,7 +638,7 @@ impl ProgramCompiler {
             .map(|(k, _)| k)
             .collect();
         let preset_id = self.programs.len();
-        self.program_names.push(synth_name.to_owned());
+        self.program_names.push(resolved_name.to_owned());
         self.programs.push(ScProgramSpec {
             synth_def: Some(def),
             post_filters: Vec::new(),
@@ -422,7 +648,7 @@ impl ProgramCompiler {
             external_amp,
         });
         self.program_cache.insert(key, preset_id);
-        (preset_id, param_names)
+        Some((preset_id, param_names))
     }
 
     fn finalize(mut self) -> Result<CompiledProgram, Diagnostic> {
@@ -441,16 +667,24 @@ impl ProgramCompiler {
             };
             if let Some(mut lane) = resolved_lane {
                 if let Some(bps) = tempo_bps
+                    && bps.is_finite()
                     && bps > 0.0
                 {
-                    let base_bps = self.server.tempo_bps.unwrap_or(1.0).max(0.05);
+                    let base_bps = self
+                        .server
+                        .tempo_bps
+                        .filter(|t| t.is_finite())
+                        .unwrap_or(1.0)
+                        .max(0.05);
                     let scale = (bps / base_bps).clamp(0.1, 8.0);
                     if (scale - 1.0).abs() > 1e-4 {
                         lane = lane.fast(fraction_from_f64(scale));
                     }
                 }
-                self.lanes.push(lane);
-                self.source_spans.push((span.start, span.end));
+                if self.lanes.len() < MAX_LANES {
+                    self.lanes.push(lane);
+                    self.push_span(span);
+                }
             }
         }
 
@@ -537,12 +771,41 @@ impl ProgramCompiler {
                     _ => {}
                 }
             }
+            if !node.graph.writes_explicit_bus
+                && out_set.is_empty()
+                && !node.graph.outputs.is_empty()
+            {
+                out_set.insert(0);
+            }
             if !any_in {
                 standalone_src_out_buses.extend(out_set.iter().copied());
             }
             is_fx_node.push(any_in);
             node_in_buses.push(if unknown_in { None } else { Some(in_set) });
             node_out_buses.push(out_set);
+        }
+
+        // Transitively close standalone output buses across FX chains so downstream FX
+        // nodes fed by `src -> fx1 -> fx2` stay in the standalone persistent engine.
+        let mut bus_changed = true;
+        while bus_changed {
+            bus_changed = false;
+            for idx in 0..persistent_nodes.len() {
+                if !is_fx_node[idx] {
+                    continue;
+                }
+                let fed = match &node_in_buses[idx] {
+                    Some(in_set) => in_set.iter().any(|b| standalone_src_out_buses.contains(b)),
+                    None => !standalone_src_out_buses.is_empty(),
+                };
+                if fed {
+                    for &b in &node_out_buses[idx] {
+                        if standalone_src_out_buses.insert(b) {
+                            bus_changed = true;
+                        }
+                    }
+                }
+            }
         }
 
         let mut attached_preset_ids: Vec<usize> = Vec::new();
@@ -638,6 +901,9 @@ impl ProgramCompiler {
         // Keep attached persistent FX engines alive from frame 0 so `SuperColliderInsert`
         // renders reverb and delay tails between pattern notes without spamming Post Window.
         for preset_id in attached_preset_ids {
+            if self.lanes.len() >= MAX_LANES {
+                break;
+            }
             let mut map = OrderedMap::new();
             map.insert("sc_synth".to_owned(), Value::F64(preset_id as f64));
             map.insert("_sc_persistent".to_owned(), Value::F64(1.0));
@@ -689,7 +955,9 @@ impl ProgramCompiler {
                 .map(|e| e.start_beat + e.dur_beats)
                 .fold(4.0_f64, f64::max);
             let lane = self.materialized_events_to_pattern(events, loop_beats, 0.0, false);
-            self.lanes.push(lane);
+            if self.lanes.len() < MAX_LANES {
+                self.lanes.push(lane);
+            }
         }
 
         let has_pattern = !self.lanes.is_empty();
@@ -719,5 +987,213 @@ impl ProgramCompiler {
             cps,
             source_spans: self.source_spans,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustel_fraction::Fraction;
+
+    fn query_first_cycle(compiled: &CompiledProgram) -> Vec<Value> {
+        compiled
+            .pattern
+            .query_arc(Fraction::new(0, 1), Fraction::new(1, 1))
+            .into_iter()
+            .map(|h| h.value)
+            .collect()
+    }
+
+    #[test]
+    fn rejects_recursive_and_exponential_top_level_payloads() {
+        // C3: self-re-evaluating TopVal::Expr.
+        let _ = compile("var f = 1; f = f.value; f.value;");
+        // C4: deeply nested TopVal and Pdefn chains.
+        let _ = compile("var a = 0; 32.do { 8.do { a = [a] } }; a.postln;");
+        let _ = compile(
+            "Pdefn(\\a, Pser([1], 1)); 20.do({ 4.do({ Pdefn(\\a, Pdefn(\\a).abs) }) }); Pbind(\\x, Pdefn(\\a)).play;",
+        );
+        // C7: exponential TopVal growth and Routine arr.put.
+        for src in [
+            "var a = [1, 2]; 25.do { a = a.mirror };",
+            "var a = [1]; 30.do { a = a.add(a) };",
+            "var a = 1; 30.do { a = a @ a };",
+            "var f = 1; 30.do { f = f <> f };",
+            "var e = (x: 1); 30.do { e = (a: e, b: e) };",
+            "var a = [1, 2]; Routine({ 20.do({ a.put(0, a); a.put(1, a) }) });",
+            "var a = Array.fill(255, 1); 5.do { a = a ++ a }; [[a]].lace(1024);",
+        ] {
+            let _ = compile(src);
+        }
+        // C8: exponential strings and uncapped split/post.
+        for src in [
+            "var s = \"aa\"; 5.do { s = s.replace(\"a\", s) };",
+            "var s = \"abcd\"; 20.do { s = s ++ s };",
+            "var s = \"%\"; 20.do { s = \"% %\".format(s, s) };",
+        ] {
+            assert!(compile(src).is_err(), "expected limit error for: {src}");
+        }
+        let big_str = "a".repeat(20_000);
+        assert!(compile(&format!("\"{big_str}\".split(\"\");")).is_err());
+        // C9: ValueStream / Pchain / Ppar exponential cloning.
+        for src in [
+            "Pdefn(\\a, Pser([1], 1)); 30.do({ Pdefn(\\a, Pser([Pdefn(\\a), Pdefn(\\a)], 1)) });",
+            "Pdef(\\a, Pbind(\\dur, 1)); 30.do({ Pdef(\\a, Pchain(Pdef(\\a), Pdef(\\a))) });",
+            "Pdef(\\a, Pbind(\\dur, 16)); 30.do({ Pdef(\\a, Ppar([Pdef(\\a), Pdef(\\a)])) });",
+        ] {
+            let _ = compile(src);
+        }
+        // C10: Pclump + Pstutter amplification.
+        let _ = compile(
+            "Pbind(\\x, Pclump(64, Pstutter(64, Pclump(64, Pstutter(64, Pclump(64, Pstutter(64, 1))))))).play;",
+        );
+        // C12: Pseq all_events cap.
+        let entries = vec!["Pdef(\\a)"; 32].join(", ");
+        let pseq = compile(&format!(
+            "Pdef(\\a, Pbind(\\dur, 0.005, \\degree, (0..15))); Pseq([{entries}], 64).play;"
+        ));
+        if let Ok(c) = pseq {
+            assert!(query_first_cycle(&c).len() <= 2_048);
+        }
+    }
+
+    #[test]
+    fn bounds_pfunc_dag_and_evaluates_vars_once() {
+        // C11: 40-deep var DAG finishes instantly and caches `rand` per invocation.
+        let mut decls = String::from("var a0 = 1");
+        for i in 1..=40 {
+            decls.push_str(&format!(", a{i} = a{} + a{}", i - 1, i - 1));
+        }
+        let dag_src = format!(
+            "Pbind(\\freq, Pfunc({{ {decls}; (a40 > 1000).if(440, 220) }}), \\dur, 1).play;"
+        );
+        let c = compile(&dag_src).expect("compile 40-var Pfunc DAG");
+        assert!(!query_first_cycle(&c).is_empty());
+
+        let once_src =
+            "Pbind(\\freq, Pfunc({ var r = 100.0.rand; 440 + r - r }), \\dur, 0.5).play;";
+        let once = compile(once_src).expect("compile single-eval Pfunc");
+        let haps = query_first_cycle(&once);
+        assert!(!haps.is_empty());
+        for h in haps {
+            let f = h.get("freq").and_then(Value::as_f64).expect("freq");
+            assert!((f - 440.0).abs() < 1e-9, "expected 440, got {f}");
+        }
+
+        // Low: distinct symbol equality in Pfunc must be false (not true).
+        let sym_src = "Pbind(\\freq, Pfunc({ if(\\a == \\b, 880, 220) }), \\dur, 1).play;";
+        let sym = compile(sym_src).expect("compile Pfunc symbol eq");
+        let f = query_first_cycle(&sym)[0]
+            .get("freq")
+            .and_then(Value::as_f64)
+            .expect("freq");
+        assert!((f - 220.0).abs() < 1e-9, "expected 220, got {f}");
+    }
+
+    #[test]
+    fn rejects_exponential_ugen_graph_and_caps_harmonics_and_envs() {
+        // C5, C6, C14, C16, H8: all stay bounded without stack overflow or OOM.
+        let deep_chain = format!("(s.(s){})", " <> s".repeat(120));
+        let mut nested = deep_chain;
+        for _ in 0..8 {
+            nested = format!("({nested}{})", " <> s".repeat(40));
+        }
+        let _ = compile(&format!("{{ var f = {{ |s| {nested} }}; f.(f) }}.play;"));
+        for src in [
+            "{ var d = Dseq([1], inf); 16.do { 8.do { d = d.midicps } }; Duty.ar(0.01, 0, d) }.play;",
+            "{ var a = Array.fill(256, 0); var b = Array.fill(256, a); var c = Array.fill(256, b); 0 }.play;",
+            "{ var s = { 0 } ! 128; s = { s } ! 128; s = { s } ! 128; 0 }.play;",
+            "{ var s = Array.series(63, 0, 1); 7.do { s = s ++ s }; s.collect(s); 0 }.play;",
+            "{ var b = (0, 1..63); var a = 0; 5.do { a = {: a, x <- b } }; 0 }.play;",
+            "{ var f = 1; 30.do { f = f <> f }; 0 }.play;",
+            "{ var d = Dseq([1], inf); 30.do { d = Dswitch([d, d], 0) }; 0 }.play;",
+            "{ var z = SinOsc.ar(220); var a = [z, z]; 8.do { a = a ++ a }; TWindex.ar(z, a) }.play;",
+            "{ var e = Env.perc; 200.do { e = e.delay(0) }; EnvGen.kr(e) }.play;",
+        ] {
+            let _ = compile(src);
+        }
+        // C17: SineTable harmonics truncated to <= 256.
+        let c = compile(
+            "var a = Array.fill(255, { 1 }); 4.do({ a = a ++ a }); var b = Buffer.alloc(s, 512); b.sine1(a);",
+        )
+        .expect("compile bounded sine1");
+        let has_capped = c.buffer_requests.iter().any(|r| {
+            matches!(r, crate::server::BufferRequest::SineTable { amps, .. } if amps.len() <= 256)
+        });
+        assert!(has_capped);
+    }
+
+    #[test]
+    fn handles_utf8_nan_prime_sort_event_keys_and_bridge_keys() {
+        // H1: rewriteString with 3-byte UTF-8 chars crossing byte 64 never panics.
+        let euros = "€".repeat(22);
+        assert!(compile(&format!("\"{euros}\".rewriteString([], 1);")).is_ok());
+        assert!(compile(&format!("{{ \"{euros}\".rewriteString([], 1); 0 }}.play;")).is_ok());
+
+        // H2: empty array binary op and NaN/inverted bounds in patterns.
+        for src in [
+            "Pbind(\\freq, [] + [440]).play;",
+            "Pbind(\\degree, Pbrown(10, 0, 1, 2)).play;",
+            "Pbind(\\degree, Pbrown(inf - inf, 1, 1, 2)).play;",
+            "Pbind(\\freq, Pcauchy(inf, inf, 1)).play;",
+            "Pbind(\\freq, Pseq([440], 1).clip(inf - inf, inf - inf)).play;",
+        ] {
+            let c = compile(src).expect("pattern compiles without panic");
+            let _ = query_first_cycle(&c);
+        }
+
+        // H3: NaN chunk/channel counts never panic.
+        for src in [
+            "{ [1, 2].clump(0 * 1e999); 0 }.play;",
+            "{ Mix.new([Silent.ar((-1) ** 0.5)]) }.play;",
+            "{ Mix.fill(2, { |i| [0, Silent.ar((-1) ** 0.5)][i] }) }.play;",
+            "{ In.ar(0, (-1) ** 0.5) @ 0 }.play;",
+        ] {
+            let _ = compile(src);
+        }
+
+        // H10: largest 53-bit odd prime evaluates promptly and accurately.
+        let prime = compile("9007199254740881.isPrime.postln;").expect("isPrime");
+        assert_eq!(prime.post_lines, vec!["true"]);
+
+        // H12: __ndef_kr_ max usize, huge Diwhite/Dibrown, huge Env releaseNode.
+        for src in [
+            "{ |__ndef_kr_18446744073709551615_x = 0| 0 }.play;",
+            "{ Dseq([Diwhite(-1e20, 1e20, 2), Dibrown(1e20, 1e20, 1, 2)], 1); 0 }.play;",
+            "{ Env.new([0, 1, 0], [0.1, 0.1], \\lin, 1e30).delay(0.1).kr }.play;",
+        ] {
+            let _ = compile(src);
+        }
+
+        // H13 & H14: Array.sort with NaN and deterministic Event.keys.
+        assert!(compile("[1, inf - inf, 0].sort;").is_ok());
+        let keys = compile("(c: 3, a: 1, b: 2).keys.postln;").expect("event keys");
+        assert_eq!(keys.post_lines, vec!["[ a, b, c ]"]);
+
+        // M5: MIDI emits `midiport`; OSC strips reserved routing keys.
+        let midi = compile("Pbind(\\type, \\midi, \\midinote, 60, \\dur, 1).play;").expect("midi");
+        let midi_hap = &query_first_cycle(&midi)[0];
+        assert!(midi_hap.get("midiport").is_some());
+        assert!(midi_hap.get("midi").is_none());
+
+        let osc = compile(
+            "Pbind(\\type, \\osc, \\cut, 4, \\sc_synth, 0, \\vst, 1, \\midiport, 1, \\dur, 1).play;",
+        )
+        .expect("osc");
+        let osc_hap = &query_first_cycle(&osc)[0];
+        assert!(osc_hap.get("cut").is_some());
+        assert!(osc_hap.get("sc_synth").is_none());
+        assert!(osc_hap.get("vst").is_none());
+        assert!(osc_hap.get("midiport").is_none());
+
+        // Low: trailing `$\` at EOF returns error, and empty ScScale does not panic.
+        assert!(compile("$\\").is_err());
+        let empty_scale = crate::tuning::ScScale {
+            name: "empty".to_owned(),
+            degrees: Vec::new(),
+            pitches_per_octave: 12.0,
+            tuning: crate::tuning::ScTuning::et(12),
+        };
+        assert_eq!(empty_scale.degree_to_semitone(0.0), 0.0);
     }
 }

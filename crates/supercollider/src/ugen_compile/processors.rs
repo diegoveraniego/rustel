@@ -20,18 +20,19 @@ impl<'r> GraphBuilder<'r> {
                 let fs = freq_scale.first();
                 let fo = freq_offset.first();
                 let ds = decay_scale.first();
-                // Check if the spec contains any dynamic (non-constant) SynthDef param/signal;
-                // if so, compile directly as a sum of `Ringz` so per-note `freq` & LFOs work!
-                let has_dynamic = args
+                // Evaluate the spec once; compile statically to `UgenOp::Klank` only when all
+                // mode entries are literal constants (not `Param`s) and `freqoffset` is constant 0.
+                let (freqs, amps, decays) = args
                     .first()
-                    .is_some_and(|a| self.spec_has_dynamic_nodes(&a.value))
-                    || self.const_val(fo).unwrap_or(0.0).abs() > 1e-9;
-                if has_dynamic {
-                    let (freqs, amps, decays) = args
-                        .first()
-                        .map(|a| self.extract_dynamic_bank_spec(&a.value, span))
-                        .transpose()?
-                        .unwrap_or_default();
+                    .map(|a| self.extract_dynamic_bank_spec(&a.value, span))
+                    .transpose()?
+                    .unwrap_or_default();
+                let all_const = freqs.len() <= MAX_KLANK_MODES
+                    && freqs.iter().all(|&id| self.const_val(id).is_some())
+                    && amps.iter().all(|&id| self.const_val(id).is_some())
+                    && decays.iter().all(|&id| self.const_val(id).is_some())
+                    && self.const_val(fo).is_some_and(|v| v.abs() <= 1e-9);
+                if !all_const {
                     let bank_gain = if class == "DynKlank" { 1.0 } else { 0.5 };
                     let bg_id = self.push_const(bank_gain, span)?;
                     let def_dec = self.push_const(1.0, span)?;
@@ -69,21 +70,35 @@ impl<'r> GraphBuilder<'r> {
                             None => self.push_const(0.0, span)?,
                         });
                     }
-                    return Ok(if out_chs.len() == 1 {
-                        Signal::Mono(out_chs[0])
-                    } else {
-                        Signal::Multi(out_chs)
+                    return Ok(match Signal::from_ids(out_chs) {
+                        Some(s) => s,
+                        None => Signal::Mono(self.push_const(0.0, span)?),
                     });
                 }
-                let mut modes = args
-                    .first()
-                    .map(|a| self.extract_klank_modes(&a.value))
-                    .unwrap_or_default();
-                if class == "DynKlank" {
-                    for m in &mut modes {
-                        m.amp *= 2.0;
-                    }
-                }
+                let freq_vals: Vec<f64> = if freqs.is_empty() {
+                    vec![440.0, 880.0]
+                } else {
+                    freqs.iter().filter_map(|&id| self.const_val(id)).collect()
+                };
+                let amp_scale = if class == "DynKlank" { 2.0 } else { 1.0 };
+                let modes: Vec<KlankMode> = freq_vals
+                    .into_iter()
+                    .take(MAX_KLANK_MODES)
+                    .enumerate()
+                    .map(|(i, freq)| KlankMode {
+                        freq: freq.max(20.0),
+                        amp: amps
+                            .get(i)
+                            .and_then(|&id| self.const_val(id))
+                            .unwrap_or(1.0)
+                            * amp_scale,
+                        decay: decays
+                            .get(i)
+                            .and_then(|&id| self.const_val(id))
+                            .unwrap_or(1.0)
+                            .max(0.005),
+                    })
+                    .collect();
                 self.map_unary_at(&input, rate, span, |i| UgenOp::Klank {
                     input: i,
                     modes: modes.clone(),
@@ -763,8 +778,9 @@ impl<'r> GraphBuilder<'r> {
                 let input = self.arg_or_const(args, 0, "in", 0.0, span)?;
                 let freq = self.arg_or_const(args, 1, "ffreq", 440.0, span)?;
                 let res = self.arg_or_const(args, 2, "res", 0.0, span)?;
-                let mul = self.arg_or_const(args, 3, "mul", 1.0, span)?;
-                let add = self.arg_or_const(args, 4, "add", 0.0, span)?;
+                let mul_pos = if class == "RLPFD" { 4 } else { 3 };
+                let mul = self.arg_or_const(args, mul_pos, "mul", 1.0, span)?;
+                let add = self.arg_or_const(args, mul_pos + 1, "add", 0.0, span)?;
                 let scale = self.push_const(3.8, span)?;
                 let g_id = self.push(Rate::Control, UgenOp::Mul(res.first(), scale), span)?;
                 let sig = self.map_binary_at(&input, &freq, rate, span, |i, f| UgenOp::MoogFF {
@@ -859,10 +875,14 @@ impl<'r> GraphBuilder<'r> {
                 self.apply_mul_add(sig, mul, add, span)
             }
             "Median" => {
-                let length = find_arg(args, 0, "length")
-                    .and_then(|e| self.eval_const_num_in_graph(e))
-                    .unwrap_or(3.0)
-                    .clamp(3.0, 5.0) as u8;
+                let length = clamp_count(
+                    find_arg(args, 0, "length")
+                        .and_then(|e| self.eval_const_num_in_graph(e))
+                        .unwrap_or(3.0),
+                    3,
+                    5,
+                    3,
+                ) as u8;
                 let input = self.arg_or_const(args, 1, "in", 0.0, span)?;
                 let mul = self.arg_or_const(args, 2, "mul", 1.0, span)?;
                 let add = self.arg_or_const(args, 3, "add", 0.0, span)?;
@@ -924,13 +944,15 @@ impl<'r> GraphBuilder<'r> {
                 let slope_above = self.arg_or_const(args, 4, "slopeAbove", 0.5, span)?;
                 let clamp_time = self.arg_or_const(args, 5, "clampTime", 0.01, span)?;
                 let relax_time = self.arg_or_const(args, 6, "relaxTime", 0.1, span)?;
+                let mul = self.arg_or_const(args, 7, "mul", 1.0, span)?;
+                let add = self.arg_or_const(args, 8, "add", 0.0, span)?;
                 let ctrl = control.first();
                 let th = thresh.first();
                 let sb = slope_below.first();
                 let sa = slope_above.first();
                 let ct = clamp_time.first();
                 let rt = relax_time.first();
-                self.map_unary_at(&input, rate, span, |i| UgenOp::Compander {
+                let sig = self.map_unary_at(&input, rate, span, |i| UgenOp::Compander {
                     input: i,
                     control: ctrl,
                     thresh: th,
@@ -938,7 +960,8 @@ impl<'r> GraphBuilder<'r> {
                     slope_above: sa,
                     clamp_time: ct,
                     relax_time: rt,
-                })
+                })?;
+                self.apply_mul_add(sig, mul, add, span)
             }
             "CompanderD" => {
                 let input = self.arg_or_const(args, 0, "in", 0.0, span)?;
@@ -947,12 +970,14 @@ impl<'r> GraphBuilder<'r> {
                 let slope_above = self.arg_or_const(args, 3, "slopeAbove", 0.5, span)?;
                 let clamp_time = self.arg_or_const(args, 4, "clampTime", 0.01, span)?;
                 let relax_time = self.arg_or_const(args, 5, "relaxTime", 0.1, span)?;
+                let mul = self.arg_or_const(args, 6, "mul", 1.0, span)?;
+                let add = self.arg_or_const(args, 7, "add", 0.0, span)?;
                 let th = thresh.first();
                 let sb = slope_below.first();
                 let sa = slope_above.first();
                 let ct = clamp_time.first();
                 let rt = relax_time.first();
-                self.map_unary_at(&input, rate, span, |i| UgenOp::Compander {
+                let sig = self.map_unary_at(&input, rate, span, |i| UgenOp::Compander {
                     input: i,
                     control: i,
                     thresh: th,
@@ -960,7 +985,8 @@ impl<'r> GraphBuilder<'r> {
                     slope_above: sa,
                     clamp_time: ct,
                     relax_time: rt,
-                })
+                })?;
+                self.apply_mul_add(sig, mul, add, span)
             }
 
             // --- Delays, Combs, Allpass, Reverbs, Smoothers ---

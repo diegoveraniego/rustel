@@ -434,6 +434,9 @@ impl App {
         &mut self,
         update: DeferredScoreUpdate,
     ) -> PrebakePreparation {
+        if self.origin_for(update.scene) == rustel_runtime::ScoreOrigin::Shared {
+            return PrebakePreparation::Ready(update);
+        }
         let global_source = self.live_prebake_source(PrebakeScope::Global).into_owned();
         let local_source = self.live_prebake_source(PrebakeScope::Local).into_owned();
         for (scope, text) in [

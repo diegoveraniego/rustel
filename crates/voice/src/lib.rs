@@ -2548,16 +2548,19 @@ pub trait SampleLookup {
         Err("this host has no SuperCollider support".into())
     }
 
-    /// Whether `name` matches an active SuperCollider `SynthDef` registered in the score.
-    fn has_supercollider_synth(&self, _name: &str) -> bool {
+    /// Whether `name` matches an active SuperCollider `SynthDef` registered in the score
+    /// at `target_time` (seconds).
+    fn has_supercollider_synth(&self, _name: &str, _target_time: f64) -> bool {
         false
     }
 
     /// Which standard Strudel controls (`pan`, `lpf`/`cutoff`, `hpf`) are already consumed
-    /// by the targeted SuperCollider `SynthDef` so the Rustel voice avoids applying them twice.
+    /// by the targeted SuperCollider `SynthDef` at `target_time` (seconds) so the Rustel
+    /// voice avoids applying them twice.
     fn supercollider_consumed_controls(
         &self,
         _value: &serde_json::Map<String, serde_json::Value>,
+        _target_time: f64,
     ) -> ScConsumedControls {
         ScConsumedControls::default()
     }
@@ -2970,7 +2973,7 @@ fn resolve_voice_at(
                         .get("s")
                         .and_then(serde_json::Value::as_str)
                         .is_some_and(|name| {
-                            if !samples.has_supercollider_synth(name) {
+                            if !samples.has_supercollider_synth(name, target_time) {
                                 return false;
                             }
                             let is_builtin_osc = matches!(
@@ -3006,7 +3009,7 @@ fn resolve_voice_at(
                         || object.contains_key("scsynth")
                         || sc_fallback_from_s);
                 let sc_consumed = if plays_sc {
-                    samples.supercollider_consumed_controls(object)
+                    samples.supercollider_consumed_controls(object, target_time)
                 } else {
                     ScConsumedControls::default()
                 };

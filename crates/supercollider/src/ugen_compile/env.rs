@@ -41,6 +41,25 @@ impl<'r> GraphBuilder<'r> {
         Ok(Signal::Mono(id))
     }
 
+    pub(super) fn eval_optional_signal(
+        &mut self,
+        expr: &Expr,
+    ) -> Result<Option<usize>, Diagnostic> {
+        if matches!(expr.kind, ExprKind::Nil) {
+            return Ok(None);
+        }
+        let val = self.eval_val(expr)?;
+        if matches!(val, GraphVal::Nil) {
+            return Ok(None);
+        }
+        val.into_signal()
+            .map(|s| Some(s.first()))
+            .ok_or_else(|| Diagnostic {
+                message: "supercollider: expected signal expression inside UGen graph".to_owned(),
+                offset: Some(expr.span.start),
+            })
+    }
+
     pub(super) fn emit_env_method_gen(
         &mut self,
         ev: EnvVal,
@@ -48,27 +67,33 @@ impl<'r> GraphBuilder<'r> {
         args: &[Arg],
         span: Span,
     ) -> Result<Signal, Diagnostic> {
-        let done_action = find_arg(args, 0, "doneAction")
-            .and_then(|e| self.eval_const_num_in_graph(e))
-            .unwrap_or(0.0)
-            .clamp(0.0, 14.0) as u8;
-        let gate = find_arg(args, 1, "gate")
-            .map(|e| self.eval_expr(e).map(|s| s.first()))
-            .transpose()?;
+        let done_action = clamp_count(
+            find_arg(args, 0, "doneAction")
+                .and_then(|e| self.eval_const_num_in_graph(e))
+                .unwrap_or(0.0),
+            0,
+            14,
+            0,
+        ) as u8;
+        let gate = match find_arg(args, 1, "gate") {
+            Some(e) => self.eval_optional_signal(e)?,
+            None => None,
+        };
         let rate = if method == "ar" {
             Rate::Audio
         } else {
             Rate::Control
         };
-        let time_scale = find_arg(args, 2, "timeScale")
-            .map(|e| self.eval_expr(e).map(|s| s.first()))
-            .transpose()?;
+        let time_scale = match find_arg(args, 2, "timeScale") {
+            Some(e) => self.eval_optional_signal(e)?,
+            None => None,
+        };
         let level_scale = self.arg_or_const(args, 3, "levelScale", 1.0, span)?;
         let level_bias = self.arg_or_const(args, 4, "levelBias", 0.0, span)?;
         let id = self.push(
             rate,
             UgenOp::EnvGen {
-                shape: Box::new(ev.shape),
+                shape: ev.shape,
                 gate,
                 time_scale,
                 done_action,
@@ -80,10 +105,16 @@ impl<'r> GraphBuilder<'r> {
     }
 
     pub(super) fn eval_env_param_in_graph(&mut self, expr: &Expr) -> EnvParam {
+        if matches!(expr.kind, ExprKind::Nil) {
+            return EnvParam::Const(0.0);
+        }
         if let Some(n) = eval_literal_num(expr) {
             return EnvParam::Const(n);
         }
-        let Ok(sig) = self.eval_expr(expr) else {
+        let Ok(val) = self.eval_val(expr) else {
+            return EnvParam::Const(0.0);
+        };
+        let Some(sig) = val.into_signal() else {
             return EnvParam::Const(0.0);
         };
         let id = sig.first();
@@ -94,13 +125,41 @@ impl<'r> GraphBuilder<'r> {
     }
 
     pub(super) fn extract_env_param_array(&mut self, expr: &Expr) -> Vec<EnvParam> {
+        if matches!(expr.kind, ExprKind::Nil) {
+            return Vec::new();
+        }
         if let ExprKind::Array(items) = &expr.kind {
             return items
                 .iter()
+                .take(MAX_ENV_SEGMENTS + 1)
                 .map(|e| self.eval_env_param_in_graph(e))
                 .collect();
         }
-        vec![self.eval_env_param_in_graph(expr)]
+        match self.eval_val(expr) {
+            Ok(GraphVal::List(items)) => items
+                .into_iter()
+                .take(MAX_ENV_SEGMENTS + 1)
+                .map(|v| {
+                    if let Some(n) = self.try_const_num_val(&v) {
+                        EnvParam::Const(n)
+                    } else if let Some(sig) = v.into_signal() {
+                        EnvParam::Node(sig.first())
+                    } else {
+                        EnvParam::Const(0.0)
+                    }
+                })
+                .collect(),
+            Ok(GraphVal::Sig(sig)) => sig
+                .channels()
+                .into_iter()
+                .take(MAX_ENV_SEGMENTS + 1)
+                .map(|id| match self.const_val(id) {
+                    Some(v) => EnvParam::Const(v),
+                    None => EnvParam::Node(id),
+                })
+                .collect(),
+            _ => vec![EnvParam::Const(0.0)],
+        }
     }
 
     pub(super) fn env_param_add(&mut self, a: EnvParam, b: EnvParam, span: Span) -> EnvParam {
@@ -139,7 +198,7 @@ impl<'r> GraphBuilder<'r> {
     }
 
     pub(super) fn parse_env_segments_args(&mut self, args: &[Arg]) -> EnvShape {
-        let levels = find_arg(args, 0, "levels")
+        let mut levels = find_arg(args, 0, "levels")
             .map(|e| self.extract_env_param_array(e))
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| {
@@ -149,11 +208,12 @@ impl<'r> GraphBuilder<'r> {
                     EnvParam::Const(0.0),
                 ]
             });
+        levels.truncate(MAX_ENV_SEGMENTS + 1);
         let raw_times = find_arg(args, 1, "times")
             .map(|e| self.extract_env_param_array(e))
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec![EnvParam::Const(1.0), EnvParam::Const(1.0)]);
-        let seg_count = levels.len().saturating_sub(1);
+        let seg_count = levels.len().saturating_sub(1).min(MAX_ENV_SEGMENTS);
         let times = wrap_extend_env_param(&raw_times, seg_count);
         let curves = find_arg(args, 2, "curve")
             .or_else(|| find_arg(args, 2, "curves"))
@@ -161,10 +221,14 @@ impl<'r> GraphBuilder<'r> {
             .unwrap_or_default();
         let release_node = find_arg(args, 3, "releaseNode")
             .and_then(|e| self.eval_const_num_in_graph(e))
-            .and_then(|n| (n >= 0.0).then_some(n.round() as usize));
+            .and_then(|n| {
+                (n.is_finite() && n >= 0.0).then_some((n.round() as usize).min(seg_count))
+            });
         let loop_node = find_arg(args, 4, "loopNode")
             .and_then(|e| self.eval_const_num_in_graph(e))
-            .and_then(|n| (n >= 0.0).then_some(n.round() as usize));
+            .and_then(|n| {
+                (n.is_finite() && n >= 0.0).then_some((n.round() as usize).min(seg_count))
+            });
         build_segments_shape(levels, times, curves, release_node, loop_node)
     }
 
@@ -208,7 +272,7 @@ impl<'r> GraphBuilder<'r> {
         match method.as_str() {
             "new" => Ok(self.parse_env_segments_args(args)),
             "newClear" => {
-                let num_segs = num(self, 0, "numSegments", 8.0).clamp(1.0, 64.0) as usize;
+                let num_segs = clamp_count(num(self, 0, "numSegments", 8.0), 1, 64, 8);
                 Ok(EnvShape::Segments {
                     levels: vec![0.0; num_segs + 1],
                     times: vec![1.0; num_segs],
@@ -401,10 +465,11 @@ impl<'r> GraphBuilder<'r> {
                 ))
             }
             "step" => {
-                let raw_levels = find_arg(args, 0, "levels")
+                let mut raw_levels = find_arg(args, 0, "levels")
                     .map(|e| self.extract_const_array(e))
                     .filter(|v| !v.is_empty())
                     .unwrap_or_else(|| vec![0.0, 1.0]);
+                raw_levels.truncate(MAX_ENV_SEGMENTS);
                 let raw_times = find_arg(args, 1, "times")
                     .map(|e| self.extract_const_array(e))
                     .filter(|v| !v.is_empty())
@@ -412,13 +477,18 @@ impl<'r> GraphBuilder<'r> {
                 let mut levels = Vec::with_capacity(raw_levels.len() + 1);
                 levels.push(raw_levels[0]);
                 levels.extend_from_slice(&raw_levels);
-                let times = wrap_extend_f64(&raw_times, raw_levels.len());
+                let seg_count = raw_levels.len();
+                let times = wrap_extend_f64(&raw_times, seg_count);
                 let release_node = find_arg(args, 2, "releaseNode")
                     .and_then(|e| self.eval_const_num_in_graph(e))
-                    .and_then(|n| (n >= 0.0).then_some(n.round() as usize));
+                    .and_then(|n| {
+                        (n.is_finite() && n >= 0.0).then_some((n.round() as usize).min(seg_count))
+                    });
                 let loop_node = find_arg(args, 3, "loopNode")
                     .and_then(|e| self.eval_const_num_in_graph(e))
-                    .and_then(|n| (n >= 0.0).then_some(n.round() as usize));
+                    .and_then(|n| {
+                        (n.is_finite() && n >= 0.0).then_some((n.round() as usize).min(seg_count))
+                    });
                 Ok(EnvShape::Segments {
                     levels,
                     times,
@@ -439,7 +509,7 @@ impl<'r> GraphBuilder<'r> {
                 if let Some(arr_expr) = args.first().map(|a| &a.value)
                     && let ExprKind::Array(items) = &arr_expr.kind
                 {
-                    for item in items {
+                    for item in items.iter().take(MAX_ENV_SEGMENTS + 1) {
                         if let ExprKind::Array(tup) = &item.kind {
                             let x = tup
                                 .first()
@@ -483,10 +553,11 @@ impl<'r> GraphBuilder<'r> {
                 })
             }
             "circle" => {
-                let raw_levels = find_arg(args, 0, "levels")
+                let mut raw_levels = find_arg(args, 0, "levels")
                     .map(|e| self.extract_const_array(e))
                     .filter(|v| !v.is_empty())
                     .unwrap_or_else(|| vec![0.0, 1.0, 0.0]);
+                raw_levels.truncate(MAX_ENV_SEGMENTS);
                 let raw_times = find_arg(args, 1, "times")
                     .map(|e| self.extract_const_array(e))
                     .filter(|v| !v.is_empty())
@@ -669,7 +740,7 @@ pub(super) fn build_segments_shape(
 ) -> EnvShape {
     let all_const = levels.iter().all(|p| p.as_const().is_some())
         && times.iter().all(|p| p.as_const().is_some());
-    if all_const {
+    let shape = if all_const {
         EnvShape::Segments {
             levels: levels
                 .into_iter()
@@ -691,7 +762,15 @@ pub(super) fn build_segments_shape(
             release_node,
             loop_node,
         }
-    }
+    };
+    shape.clamp_segments()
+}
+
+pub(super) fn env_has_dynamic_levels(shape: &EnvShape) -> bool {
+    matches!(
+        shape,
+        EnvShape::DynamicSegments { levels, .. } if levels.iter().any(|p| p.as_const().is_none())
+    )
 }
 
 pub(super) fn rescale_env_shape(shape: EnvShape, lo: f64, hi: f64, exp: bool) -> EnvShape {
@@ -777,6 +856,14 @@ pub(super) fn rescale_env_shape(shape: EnvShape, lo: f64, hi: f64, exp: bool) ->
 }
 
 pub(super) fn delay_env_shape(shape: EnvShape, delay: f64) -> EnvShape {
+    let delay = if delay.is_finite() {
+        delay.max(0.0)
+    } else {
+        0.0
+    };
+    if shape.segment_count() >= MAX_ENV_SEGMENTS {
+        return shape.clamp_segments();
+    }
     if let EnvShape::DynamicSegments {
         levels,
         times,
@@ -785,26 +872,29 @@ pub(super) fn delay_env_shape(shape: EnvShape, delay: f64) -> EnvShape {
         loop_node,
     } = shape
     {
+        let seg_count = levels.len().saturating_sub(1);
         let first = levels.first().copied().unwrap_or(EnvParam::Const(0.0));
         let mut new_levels = Vec::with_capacity(levels.len() + 1);
         new_levels.push(first);
         new_levels.extend(levels);
-        let mut new_times = Vec::with_capacity(times.len() + 1);
+        let mut new_times = Vec::with_capacity(seg_count + 1);
         new_times.push(EnvParam::Const(delay));
-        new_times.extend(times);
-        let mut new_curves = Vec::with_capacity(curves.len() + 1);
+        new_times.extend(wrap_extend_env_param(&times, seg_count));
+        let mut new_curves = Vec::with_capacity(seg_count + 1);
         new_curves.push(EnvCurve::Linear);
-        if curves.is_empty() {
-            new_curves.push(EnvCurve::Linear);
-        } else {
-            new_curves.extend(curves);
+        for i in 0..seg_count {
+            new_curves.push(if curves.is_empty() {
+                EnvCurve::Linear
+            } else {
+                curves[i % curves.len()]
+            });
         }
         return EnvShape::DynamicSegments {
             levels: new_levels,
             times: new_times,
             curves: new_curves,
-            release_node: release_node.map(|n| n + 1),
-            loop_node: loop_node.map(|n| n + 1),
+            release_node: release_node.map(|n| n.min(seg_count).saturating_add(1)),
+            loop_node: loop_node.map(|n| n.min(seg_count).saturating_add(1)),
         };
     }
     let EnvSegments {
@@ -814,30 +904,41 @@ pub(super) fn delay_env_shape(shape: EnvShape, delay: f64) -> EnvShape {
         release_node,
         loop_node,
     } = env_shape_to_segments(shape);
+    let seg_count = levels.len().saturating_sub(1);
     let first = levels.first().copied().unwrap_or(0.0);
     let mut new_levels = Vec::with_capacity(levels.len() + 1);
     new_levels.push(first);
     new_levels.extend(levels);
-    let mut new_times = Vec::with_capacity(times.len() + 1);
+    let mut new_times = Vec::with_capacity(seg_count + 1);
     new_times.push(delay);
-    new_times.extend(times);
-    let mut new_curves = Vec::with_capacity(curves.len() + 1);
+    new_times.extend(wrap_extend_f64(&times, seg_count));
+    let mut new_curves = Vec::with_capacity(seg_count + 1);
     new_curves.push(EnvCurve::Linear);
-    if curves.is_empty() {
-        new_curves.push(EnvCurve::Linear);
-    } else {
-        new_curves.extend(curves);
+    for i in 0..seg_count {
+        new_curves.push(if curves.is_empty() {
+            EnvCurve::Linear
+        } else {
+            curves[i % curves.len()]
+        });
     }
     EnvShape::Segments {
         levels: new_levels,
         times: new_times,
         curves: new_curves,
-        release_node: release_node.map(|n| n + 1),
-        loop_node: loop_node.map(|n| n + 1),
+        release_node: release_node.map(|n| n.min(seg_count).saturating_add(1)),
+        loop_node: loop_node.map(|n| n.min(seg_count).saturating_add(1)),
     }
 }
 
 pub(super) fn circle_env_shape(shape: EnvShape, time_wrap: f64, curve_wrap: EnvCurve) -> EnvShape {
+    let tw = if time_wrap.is_finite() {
+        time_wrap.max(1e-5)
+    } else {
+        1e-5
+    };
+    if shape.segment_count() >= MAX_ENV_SEGMENTS {
+        return shape.clamp_segments();
+    }
     if let EnvShape::DynamicSegments {
         mut levels,
         mut times,
@@ -849,7 +950,7 @@ pub(super) fn circle_env_shape(shape: EnvShape, time_wrap: f64, curve_wrap: EnvC
         if levels.is_empty() {
             return EnvShape::Segments {
                 levels: vec![0.0, 0.0],
-                times: vec![time_wrap.max(1e-4)],
+                times: vec![tw],
                 curves: vec![curve_wrap],
                 release_node: Some(1),
                 loop_node: Some(0),
@@ -857,31 +958,27 @@ pub(super) fn circle_env_shape(shape: EnvShape, time_wrap: f64, curve_wrap: EnvC
         }
         let first = levels[0];
         let seg_count = levels.len().saturating_sub(1);
-        if times.len() < seg_count {
-            times = wrap_extend_env_param(&times, seg_count);
+        times = wrap_extend_env_param(&times, seg_count);
+        curves = if curves.is_empty() {
+            vec![EnvCurve::Linear; seg_count]
         } else {
-            times.truncate(seg_count);
-        }
-        if curves.is_empty() {
-            curves = vec![EnvCurve::Linear; seg_count];
-        } else {
-            curves = (0..seg_count).map(|i| curves[i % curves.len()]).collect();
-        }
+            (0..seg_count).map(|i| curves[i % curves.len()]).collect()
+        };
         return if let Some(rn) = release_node {
             let clamped = rn.min(seg_count);
-            levels.insert(0, first);
-            times.insert(0, EnvParam::Const(time_wrap.max(1e-5)));
-            curves.insert(0, curve_wrap);
+            levels.insert(clamped + 1, first);
+            times.insert(clamped, EnvParam::Const(tw));
+            curves.insert(clamped, curve_wrap);
             EnvShape::DynamicSegments {
                 levels,
                 times,
                 curves,
-                release_node: Some(clamped + 1),
+                release_node: Some(clamped.saturating_add(1)),
                 loop_node: Some(0),
             }
         } else {
             levels.push(first);
-            times.push(EnvParam::Const(time_wrap.max(1e-5)));
+            times.push(EnvParam::Const(tw));
             curves.push(curve_wrap);
             let rn = levels.len() - 1;
             EnvShape::DynamicSegments {
@@ -903,7 +1000,7 @@ pub(super) fn circle_env_shape(shape: EnvShape, time_wrap: f64, curve_wrap: EnvC
     if levels.is_empty() {
         return EnvShape::Segments {
             levels: vec![0.0, 0.0],
-            times: vec![time_wrap.max(1e-4)],
+            times: vec![tw],
             curves: vec![curve_wrap],
             release_node: Some(1),
             loop_node: Some(0),
@@ -911,31 +1008,27 @@ pub(super) fn circle_env_shape(shape: EnvShape, time_wrap: f64, curve_wrap: EnvC
     }
     let first = levels[0];
     let seg_count = levels.len().saturating_sub(1);
-    if times.len() < seg_count {
-        times = wrap_extend_f64(&times, seg_count);
+    times = wrap_extend_f64(&times, seg_count);
+    curves = if curves.is_empty() {
+        vec![EnvCurve::Linear; seg_count]
     } else {
-        times.truncate(seg_count);
-    }
-    if curves.is_empty() {
-        curves = vec![EnvCurve::Linear; seg_count];
-    } else {
-        curves = (0..seg_count).map(|i| curves[i % curves.len()]).collect();
-    }
+        (0..seg_count).map(|i| curves[i % curves.len()]).collect()
+    };
     if let Some(rn) = release_node {
         let clamped = rn.min(seg_count);
-        levels.insert(0, first);
-        times.insert(0, time_wrap.max(1e-5));
-        curves.insert(0, curve_wrap);
+        levels.insert(clamped + 1, first);
+        times.insert(clamped, tw);
+        curves.insert(clamped, curve_wrap);
         EnvShape::Segments {
             levels,
             times,
             curves,
-            release_node: Some(clamped + 1),
+            release_node: Some(clamped.saturating_add(1)),
             loop_node: Some(0),
         }
     } else {
         levels.push(first);
-        times.push(time_wrap.max(1e-5));
+        times.push(tw);
         curves.push(curve_wrap);
         let rn = levels.len() - 1;
         EnvShape::Segments {

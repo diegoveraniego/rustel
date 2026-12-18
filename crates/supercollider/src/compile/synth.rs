@@ -58,7 +58,7 @@ impl ProgramCompiler {
             .server
             .create_synth(synth_name.clone(), def.graph, params, target_id, action);
         self.post(format!("-> Synth('{synth_name}' : {id})"));
-        self.source_spans.push((span.start, span.end));
+        self.push_span(span);
         Ok(TopVal::Synth {
             id,
             name: synth_name,

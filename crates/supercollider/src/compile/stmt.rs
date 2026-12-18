@@ -26,19 +26,45 @@ impl ProgramCompiler {
                 Ok(())
             }
             ExprKind::Assign { target, value } => self.eval_assign(target, value, expr.span),
-            // `Ndef(\a) <>> Ndef(\b)` proxy routing!
+            // `Ndef(\a) <>> Ndef(\b) <>> Ndef(\c)` proxy routing (flatten left-recursive chains).
             ExprKind::Binary {
                 op: BinOp::ProxyChain,
-                left,
-                right,
+                ..
             } => {
-                if let (Some(src), Some(dst)) =
-                    (self.extract_ndef_name(left), self.extract_ndef_name(right))
+                let mut chain = Vec::new();
+                let mut cur = expr;
+                let mut valid = true;
+                while let ExprKind::Binary {
+                    op: BinOp::ProxyChain,
+                    left,
+                    right,
+                } = &cur.kind
                 {
-                    let bus = self.server.alloc_audio_bus(2);
-                    self.jit.route_ndef(&src, &dst, bus.index, expr.span)?;
-                    self.jit.ensure_ndef(&dst, expr.span)?.playing = true;
-                    self.source_spans.push((expr.span.start, expr.span.end));
+                    if let Some(dst) = self.extract_ndef_name(right) {
+                        chain.push(dst);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                    cur = left;
+                }
+                if valid && let Some(first) = self.extract_ndef_name(cur) {
+                    chain.push(first);
+                    chain.reverse();
+                    for pair in chain.windows(2) {
+                        let (src, dst) = (&pair[0], &pair[1]);
+                        let bus_idx = self
+                            .jit
+                            .ndefs
+                            .get(src)
+                            .and_then(|e| e.routed_out_bus)
+                            .unwrap_or_else(|| self.server.alloc_audio_bus(2).index);
+                        self.jit.route_ndef(src, dst, bus_idx, expr.span)?;
+                    }
+                    if let Some(last) = chain.last() {
+                        self.jit.ensure_ndef(last, expr.span)?.playing = true;
+                    }
+                    self.push_span(expr.span);
                 }
                 Ok(())
             }
@@ -96,8 +122,8 @@ impl ProgramCompiler {
                     match &val {
                         TopVal::EventPattern(spec) => {
                             let lane = self.materialize_spec_to_pattern(spec);
-                            self.lanes.push(lane);
-                            self.source_spans.push((value.span.start, value.span.end));
+                            self.push_lane(lane, value.span)?;
+                            self.push_span(value.span);
                         }
                         TopVal::Expr(pe) => {
                             let _ = self.emit_playable(pe, value.span, None);
@@ -112,8 +138,11 @@ impl ProgramCompiler {
             // `Ndef(\fx)[1] = nil`, or array mutation `arr[i] = val`
             AssignTarget::Index { receiver, index } => {
                 if let Some(ndef_name) = self.extract_ndef_name(receiver) {
-                    let slot =
-                        self.eval_top_value(index)?.as_num().unwrap_or(1.0).max(0.0) as usize;
+                    let slot = self
+                        .eval_top_value(index)?
+                        .as_num()
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                        .map_or(1usize, |n| n as usize);
                     if matches!(value.kind, ExprKind::Nil) {
                         self.jit.ensure_ndef(&ndef_name, span)?.clear_filter(slot);
                         return Ok(());
@@ -154,7 +183,11 @@ impl ProgramCompiler {
                                     })
                                 })
                             {
-                                let synth_name = format!("__ndef_{ndef_name}");
+                                // Prefix with `::` so internal proxy synth names cannot collide
+                                // with user `SynthDef(\ident, ...)` declarations.
+                                let synth_name = format!("::ndef::{ndef_name}");
+                                self.program_cache
+                                    .retain(|(name, _, _), _| name != &synth_name);
                                 self.synth_defs.insert(
                                     synth_name.clone(),
                                     SynthDef {
@@ -172,21 +205,15 @@ impl ProgramCompiler {
                                         ValueStream::Const(PatVal::Sym(synth_name.clone())),
                                     ),
                                 );
-                                let prev_prog_len = self.programs.len();
                                 let lane = self.materialize_spec_to_pattern(&spec);
-                                if !ndef_filters.is_empty() {
-                                    for p in &mut self.programs[prev_prog_len..] {
-                                        if p.synth_def
-                                            .as_ref()
-                                            .is_some_and(|d| d.name == synth_name)
-                                        {
-                                            p.post_filters = ndef_filters.clone();
-                                        }
+                                for p in &mut self.programs {
+                                    if p.synth_def.as_ref().is_some_and(|d| d.name == synth_name) {
+                                        p.post_filters = ndef_filters.clone();
                                     }
                                 }
-                                self.lanes.push(lane);
+                                self.push_lane(lane, span)?;
                                 self.jit.ensure_ndef(&ndef_name, span)?.playing = false;
-                                self.source_spans.push((span.start, span.end));
+                                self.push_span(span);
                             }
                             return Ok(());
                         }
@@ -208,44 +235,54 @@ impl ProgramCompiler {
                 }
                 let idx_val = self.eval_top_value(index)?;
                 let new_val = self.eval_top_value(value)?;
-                match &receiver.kind {
-                    ExprKind::Ident(name) => match self.vars.get_mut(name) {
-                        Some(TopVal::Array(items)) => {
-                            if let Some(idx) = idx_val.as_num().map(|n| n.max(0.0) as usize)
-                                && idx < items.len()
-                            {
+                let slot = match &receiver.kind {
+                    ExprKind::Ident(name) => self.vars.get_mut(name),
+                    ExprKind::EnvVar(name) => self.env_vars.get_mut(name),
+                    _ => None,
+                };
+                if let Some(target) = slot {
+                    match target {
+                        TopVal::Array(items) => {
+                            if let Some(idx) = checked_array_index(&idx_val, items.len()) {
+                                Self::ensure_depth(
+                                    top_val_depth(&new_val).saturating_add(1),
+                                    span,
+                                )?;
+                                let new_w = top_val_weight(&new_val);
+                                let mut total = 1usize.saturating_add(new_w);
+                                for (i, it) in items.iter().enumerate() {
+                                    if i != idx {
+                                        total = total.saturating_add(top_val_weight(it));
+                                        Self::ensure_weight(total, 1, span)?;
+                                    }
+                                }
+                                Self::ensure_weight(total, 1, span)?;
                                 items[idx] = new_val;
                             }
                         }
-                        Some(TopVal::Event(map)) => {
-                            if let Some(key) = match &idx_val {
-                                TopVal::Sym(s) | TopVal::Str(s) => Some(s.clone()),
-                                _ => None,
-                            } {
+                        TopVal::Event(map) => {
+                            if let Some(key) = idx_val.as_str_or_sym().map(str::to_owned) {
+                                Self::ensure_depth(
+                                    top_val_depth(&new_val).saturating_add(1),
+                                    span,
+                                )?;
+                                let mut total = 1usize
+                                    .saturating_add(1 + key.len() / 64)
+                                    .saturating_add(top_val_weight(&new_val));
+                                for (k, v) in map.iter() {
+                                    if k != &key {
+                                        total = total
+                                            .saturating_add(1 + k.len() / 64)
+                                            .saturating_add(top_val_weight(v));
+                                        Self::ensure_weight(total, 1, span)?;
+                                    }
+                                }
+                                Self::ensure_weight(total, 1, span)?;
                                 map.insert(key, new_val);
                             }
                         }
                         _ => {}
-                    },
-                    ExprKind::EnvVar(name) => match self.env_vars.get_mut(name) {
-                        Some(TopVal::Array(items)) => {
-                            if let Some(idx) = idx_val.as_num().map(|n| n.max(0.0) as usize)
-                                && idx < items.len()
-                            {
-                                items[idx] = new_val;
-                            }
-                        }
-                        Some(TopVal::Event(map)) => {
-                            if let Some(key) = match &idx_val {
-                                TopVal::Sym(s) | TopVal::Str(s) => Some(s.clone()),
-                                _ => None,
-                            } {
-                                map.insert(key, new_val);
-                            }
-                        }
-                        _ => {}
-                    },
-                    _ => {}
+                    }
                 }
                 Ok(())
             }
@@ -263,7 +300,7 @@ impl ProgramCompiler {
                     && let Some(pdef_name) = self.extract_pdef_name(receiver)
                     && let Some(q) = val.as_num()
                 {
-                    self.jit.pdef_quants.insert(pdef_name, q.max(0.0));
+                    self.insert_pdef_quant(pdef_name, q.max(0.0), span)?;
                     return Ok(());
                 }
                 if prop == "tempo"
@@ -272,18 +309,26 @@ impl ProgramCompiler {
                     self.server.tempo_bps = Some(bps);
                     return Ok(());
                 }
-                match &receiver.kind {
-                    ExprKind::Ident(name) => {
-                        if let Some(TopVal::Event(map)) = self.vars.get_mut(name) {
-                            map.insert(prop.clone(), val);
+                let slot = match &receiver.kind {
+                    ExprKind::Ident(name) => self.vars.get_mut(name),
+                    ExprKind::EnvVar(name) => self.env_vars.get_mut(name),
+                    _ => None,
+                };
+                if let Some(TopVal::Event(map)) = slot {
+                    Self::ensure_depth(top_val_depth(&val).saturating_add(1), span)?;
+                    let mut total = 1usize
+                        .saturating_add(1 + prop.len() / 64)
+                        .saturating_add(top_val_weight(&val));
+                    for (k, v) in map.iter() {
+                        if k != prop {
+                            total = total
+                                .saturating_add(1 + k.len() / 64)
+                                .saturating_add(top_val_weight(v));
+                            Self::ensure_weight(total, 1, span)?;
                         }
                     }
-                    ExprKind::EnvVar(name) => {
-                        if let Some(TopVal::Event(map)) = self.env_vars.get_mut(name) {
-                            map.insert(prop.clone(), val);
-                        }
-                    }
-                    _ => {}
+                    Self::ensure_weight(total, 1, span)?;
+                    map.insert(prop.clone(), val);
                 }
                 Ok(())
             }
@@ -398,15 +443,28 @@ impl ProgramCompiler {
             if let Some(block_arg) = args.get(1)
                 && let ExprKind::Block { body, .. } = &block_arg.value.kind
             {
-                let mut cur_beat = delta;
+                let mut cur_beat = if delta.is_finite() { delta } else { 0.0 };
                 let mut all_evs = Vec::new();
+                let saved_vars = self.snapshot_vars(orig.span)?;
+                let mut loop_err = None;
                 for _ in 0..8 {
                     if cur_beat >= 16.0 || all_evs.len() >= MAX_ROUTINE_STEPS {
                         break;
                     }
                     let mut iter_beat = cur_beat;
-                    let last_val =
-                        self.exec_routine_stmts(body, &mut iter_beat, &mut all_evs, 0, orig.span)?;
+                    let last_val = match self.exec_routine_stmts(
+                        body,
+                        &mut iter_beat,
+                        &mut all_evs,
+                        0,
+                        orig.span,
+                    ) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            loop_err = Some(err);
+                            break;
+                        }
+                    };
                     // If the block returns a positive number, SC reschedules `dt` beats later.
                     let next_dt = last_val.as_num().filter(|dt| dt.is_finite() && *dt >= 0.05);
                     if let Some(dt) = next_dt {
@@ -415,7 +473,14 @@ impl ProgramCompiler {
                         break;
                     }
                 }
-                self.server.scheduled_events.extend(all_evs);
+                self.vars = saved_vars;
+                if let Some(err) = loop_err {
+                    return Err(err);
+                }
+                let room = MAX_SCHEDULED_EVENTS.saturating_sub(self.server.scheduled_events.len());
+                self.server
+                    .scheduled_events
+                    .extend(all_evs.into_iter().take(room));
             }
             return Ok(());
         }
@@ -461,7 +526,7 @@ impl ProgramCompiler {
                 .and_then(|a| self.eval_top_value(&a.value).ok())
                 .and_then(|v| v.as_num())
                 .map(|n| n.clamp(0.0, 15.0) as u8);
-            self.jit.midi_defs.push(MidiDefSpec {
+            let spec = MidiDefSpec {
                 name: name.clone(),
                 kind,
                 channel: chan,
@@ -470,7 +535,13 @@ impl ProgramCompiler {
                 target_param,
                 param_min: 200.0,
                 param_max: 8000.0,
-            });
+            };
+            if is_def && let Some(existing) = self.jit.midi_defs.iter_mut().find(|d| d.name == name)
+            {
+                *existing = spec;
+            } else if self.jit.midi_defs.len() < MAX_BRIDGE_DEFS {
+                self.jit.midi_defs.push(spec);
+            }
             self.post(format!("-> MIDIdef('{name}', {method})"));
             return Ok(());
         }
@@ -489,24 +560,33 @@ impl ProgramCompiler {
         match method {
             "postln" | "post" | "postcs" => {
                 let val = self.eval_top_value(receiver)?;
-                self.post(val.format_post());
+                if !self.post_full() {
+                    self.post(val.format_post());
+                }
                 Ok(())
             }
             "postf" => {
                 if let Some(fmt) = self.eval_sym_or_str(receiver) {
-                    let formatted = self.format_postf(&fmt, args)?;
-                    self.post(formatted);
+                    if self.post_full() {
+                        for a in args {
+                            let _ = self.eval_top_value(&a.value)?;
+                        }
+                    } else {
+                        let formatted = self.format_postf(&fmt, args, orig.span)?;
+                        self.post(formatted);
+                    }
                 }
                 Ok(())
             }
             "add" | "store" | "load" => {
                 if let Some(def) = self.try_compile_synthdef(receiver)? {
                     self.post(format!("-> a SynthDef('{}')", def.name));
-                    self.register_synth_def(def);
+                    self.register_synth_def(def, orig.span)?;
                 } else if method == "add"
                     && let Some(val_arg) = args.first()
                 {
                     let v = self.eval_top_value(&val_arg.value)?;
+                    Self::ensure_depth(top_val_depth(&v).saturating_add(1), orig.span)?;
                     let v_weight = top_val_weight(&v);
                     match &receiver.kind {
                         ExprKind::Ident(n) => {
@@ -562,6 +642,9 @@ impl ProgramCompiler {
                         if method == "clear" {
                             entry.graph = None;
                             entry.filters.clear();
+                            entry.routed_out_bus = None;
+                            entry.routed_in_bus = None;
+                            entry.params.clear();
                         }
                     }
                     self.post(format!("-> Ndef('{ndef_name}') {method}"));
@@ -572,6 +655,7 @@ impl ProgramCompiler {
                     if method == "clear" {
                         self.jit.pdefs.remove(&pdef_name);
                         self.pdef_composites.remove(&pdef_name);
+                        self.pdef_composite_weights.remove(&pdef_name);
                     }
                     self.post(format!("-> Pdef('{pdef_name}') {method}"));
                     return Ok(());
@@ -592,8 +676,8 @@ impl ProgramCompiler {
                             .fold(4.0_f64, f64::max);
                         let lane =
                             self.materialized_events_to_pattern(events, loop_beats, 0.0, false);
-                        self.lanes.push(lane);
-                        self.source_spans.push((orig.span.start, orig.span.end));
+                        self.push_lane(lane, orig.span)?;
+                        self.push_span(orig.span);
                     }
                 }
                 Ok(())
@@ -656,7 +740,10 @@ impl ProgramCompiler {
             "put" => {
                 if let (Some(idx_arg), Some(val_arg)) = (args.first(), args.get(1)) {
                     let idx_val = self.eval_top_value(&idx_arg.value)?;
-                    let key_opt = self.eval_sym_or_str(&idx_arg.value);
+                    let key_opt = idx_val
+                        .as_str_or_sym()
+                        .map(str::to_owned)
+                        .or_else(|| self.eval_sym_or_str(&idx_arg.value));
                     let v = self.eval_top_value(&val_arg.value)?;
                     let slot = match &receiver.kind {
                         ExprKind::Ident(n) => self.vars.get_mut(n),
@@ -666,15 +753,40 @@ impl ProgramCompiler {
                     if let Some(target) = slot {
                         match target {
                             TopVal::Array(arr) => {
-                                if let Some(i) = idx_val.as_num() {
-                                    let idx = i.max(0.0) as usize;
-                                    if idx < arr.len() {
-                                        arr[idx] = v;
+                                if let Some(idx) = checked_array_index(&idx_val, arr.len()) {
+                                    Self::ensure_depth(
+                                        top_val_depth(&v).saturating_add(1),
+                                        orig.span,
+                                    )?;
+                                    let mut total = 1usize.saturating_add(top_val_weight(&v));
+                                    for (i, it) in arr.iter().enumerate() {
+                                        if i != idx {
+                                            total = total.saturating_add(top_val_weight(it));
+                                            Self::ensure_weight(total, 1, orig.span)?;
+                                        }
                                     }
+                                    Self::ensure_weight(total, 1, orig.span)?;
+                                    arr[idx] = v;
                                 }
                             }
                             TopVal::Event(map) => {
                                 if let Some(k) = key_opt {
+                                    Self::ensure_depth(
+                                        top_val_depth(&v).saturating_add(1),
+                                        orig.span,
+                                    )?;
+                                    let mut total = 1usize
+                                        .saturating_add(1 + k.len() / 64)
+                                        .saturating_add(top_val_weight(&v));
+                                    for (ek, ev) in map.iter() {
+                                        if ek != &k {
+                                            total = total
+                                                .saturating_add(1 + ek.len() / 64)
+                                                .saturating_add(top_val_weight(ev));
+                                            Self::ensure_weight(total, 1, orig.span)?;
+                                        }
+                                    }
+                                    Self::ensure_weight(total, 1, orig.span)?;
                                     map.insert(k, v);
                                 }
                             }
@@ -694,6 +806,22 @@ impl ProgramCompiler {
                         _ => None,
                     };
                     if let Some(TopVal::Event(map)) = slot {
+                        let mut total = 1usize;
+                        for (k, v) in map.iter() {
+                            if !other.contains_key(k) {
+                                total = total
+                                    .saturating_add(1 + k.len() / 64)
+                                    .saturating_add(top_val_weight(v));
+                                Self::ensure_weight(total, 1, orig.span)?;
+                            }
+                        }
+                        for (k, v) in &other {
+                            Self::ensure_depth(top_val_depth(v).saturating_add(1), orig.span)?;
+                            total = total
+                                .saturating_add(1 + k.len() / 64)
+                                .saturating_add(top_val_weight(v));
+                            Self::ensure_weight(total, 1, orig.span)?;
+                        }
                         map.extend(other);
                     }
                 }
@@ -701,11 +829,11 @@ impl ProgramCompiler {
             }
             "removeAt" => {
                 if let Some(k_arg) = args.first() {
-                    let key_opt = self.eval_sym_or_str(&k_arg.value);
-                    let idx_opt = self
-                        .eval_top_value(&k_arg.value)
-                        .ok()
-                        .and_then(|v| v.as_num());
+                    let key_val = self.eval_top_value(&k_arg.value).ok();
+                    let key_opt = key_val
+                        .as_ref()
+                        .and_then(|v| v.as_str_or_sym().map(str::to_owned))
+                        .or_else(|| self.eval_sym_or_str(&k_arg.value));
                     let slot = match &receiver.kind {
                         ExprKind::Ident(n) => self.vars.get_mut(n),
                         ExprKind::EnvVar(n) => self.env_vars.get_mut(n),
@@ -719,11 +847,10 @@ impl ProgramCompiler {
                                 }
                             }
                             TopVal::Array(arr) => {
-                                if let Some(i) = idx_opt {
-                                    let idx = i.max(0.0) as usize;
-                                    if idx < arr.len() {
-                                        arr.remove(idx);
-                                    }
+                                if let Some(kv) = &key_val
+                                    && let Some(idx) = checked_array_index(kv, arr.len())
+                                {
+                                    arr.remove(idx);
                                 }
                             }
                             _ => {}
@@ -754,12 +881,16 @@ impl ProgramCompiler {
                         ..MaterializedEvent::default()
                     };
                     for (i, arg) in args.iter().skip(1).enumerate() {
-                        if let Some(n) = self.eval_top_value(&arg.value)?.as_num() {
+                        if let Some(n) = self.eval_top_value(&arg.value)?.as_num()
+                            && n.is_finite()
+                        {
                             ev.extra_params.push((format!("arg{i}"), n));
                         }
                     }
-                    self.server.scheduled_events.push(ev);
-                    self.source_spans.push((orig.span.start, orig.span.end));
+                    if self.server.scheduled_events.len() < MAX_SCHEDULED_EVENTS {
+                        self.server.scheduled_events.push(ev);
+                    }
+                    self.push_span(orig.span);
                 } else if (cmd == "/s_new" || cmd == "s_new")
                     && let Some(synth_name) =
                         args.get(1).and_then(|a| self.eval_sym_or_str(&a.value))
@@ -792,7 +923,7 @@ impl ProgramCompiler {
                     }
                     self.server
                         .create_synth(def.name, def.graph, params, None, action);
-                    self.source_spans.push((orig.span.start, orig.span.end));
+                    self.push_span(orig.span);
                 }
                 Ok(())
             }
@@ -810,24 +941,29 @@ impl ProgramCompiler {
                         .get(1)
                         .and_then(|a| self.eval_top_value(&a.value).ok())
                         .and_then(|v| v.as_num())
-                        .unwrap_or(60.0);
+                        .filter(|n| n.is_finite())
+                        .unwrap_or(60.0)
+                        .clamp(-128.0, 256.0);
                     let vel = args
                         .get(2)
                         .and_then(|a| self.eval_top_value(&a.value).ok())
                         .and_then(|v| v.as_num())
+                        .filter(|n| n.is_finite())
                         .unwrap_or(100.0)
                         / 127.0;
                     let ev = MaterializedEvent {
                         event_type: "midi".to_owned(),
                         midi_note: note,
-                        freq_hz: 440.0 * libm::pow(2.0, (note - 69.0) / 12.0),
+                        freq_hz: crate::units::midi_cps(note).clamp(1.0, 24_000.0),
                         amp: vel.clamp(0.0, 1.0),
                         dur_beats: 0.5,
                         midi_chan: Some(f64::from(ch)),
                         ..MaterializedEvent::default()
                     };
-                    self.server.scheduled_events.push(ev);
-                    self.source_spans.push((orig.span.start, orig.span.end));
+                    if self.server.scheduled_events.len() < MAX_SCHEDULED_EVENTS {
+                        self.server.scheduled_events.push(ev);
+                    }
+                    self.push_span(orig.span);
                 }
                 Ok(())
             }
@@ -849,7 +985,7 @@ impl ProgramCompiler {
                         .and_then(|a| self.eval_top_value(&a.value).ok())
                         .and_then(|v| v.as_num())
                 {
-                    self.jit.pdef_quants.insert(pdef_name, q.max(0.0));
+                    self.insert_pdef_quant(pdef_name, q.max(0.0), orig.span)?;
                 }
                 Ok(())
             }

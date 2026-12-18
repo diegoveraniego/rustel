@@ -46,7 +46,8 @@ impl<'r> GraphBuilder<'r> {
                         )?;
                     }
                 } else {
-                    for (ch_idx, &ch) in chs.iter().take(2).enumerate() {
+                    let max_ch = if is_control { 16 } else { 2 };
+                    for (ch_idx, &ch) in chs.iter().take(max_ch).enumerate() {
                         self.push(
                             rate,
                             UgenOp::OutBus {
@@ -69,10 +70,14 @@ impl<'r> GraphBuilder<'r> {
             "In" | "InFeedback" => {
                 let is_control = rate == Rate::Control;
                 let bus = self.arg_or_const(args, 0, "bus", 0.0, span)?;
-                let num_ch = find_arg(args, 1, "numChannels")
-                    .and_then(|e| self.eval_const_num_in_graph(e))
-                    .unwrap_or(1.0)
-                    .clamp(1.0, 16.0) as usize;
+                let num_ch = clamp_count(
+                    find_arg(args, 1, "numChannels")
+                        .and_then(|e| self.eval_const_num_in_graph(e))
+                        .unwrap_or(1.0),
+                    1,
+                    16,
+                    1,
+                );
                 let b_id = bus.first();
                 let mut chs = Vec::with_capacity(num_ch);
                 for ch in 0..num_ch {
@@ -90,17 +95,20 @@ impl<'r> GraphBuilder<'r> {
                     };
                     chs.push(self.push(rate, op, span)?);
                 }
-                Ok(if chs.len() == 1 {
-                    Signal::Mono(chs[0])
-                } else {
-                    Signal::Multi(chs)
+                Ok(match Signal::from_ids(chs) {
+                    Some(s) => s,
+                    None => Signal::Mono(self.push_const(0.0, span)?),
                 })
             }
             "LocalIn" => {
-                let num_ch = find_arg(args, 0, "numChannels")
-                    .and_then(|e| self.eval_const_num_in_graph(e))
-                    .unwrap_or(1.0)
-                    .clamp(1.0, 8.0) as usize;
+                let num_ch = clamp_count(
+                    find_arg(args, 0, "numChannels")
+                        .and_then(|e| self.eval_const_num_in_graph(e))
+                        .unwrap_or(1.0),
+                    1,
+                    8,
+                    1,
+                );
                 let default = find_arg(args, 1, "default")
                     .and_then(|e| self.eval_const_num_in_graph(e))
                     .unwrap_or(0.0);
@@ -115,10 +123,9 @@ impl<'r> GraphBuilder<'r> {
                         span,
                     )?);
                 }
-                Ok(if chs.len() == 1 {
-                    Signal::Mono(chs[0])
-                } else {
-                    Signal::Multi(chs)
+                Ok(match Signal::from_ids(chs) {
+                    Some(s) => s,
+                    None => Signal::Mono(self.push_const(0.0, span)?),
                 })
             }
             "LocalOut" => {
@@ -204,31 +211,46 @@ impl<'r> GraphBuilder<'r> {
                 Ok(Signal::Multi(vec![left, right]))
             }
             "PanAz" => {
-                // `PanAz.ar(numChans, in, pos, level, width)` -> stereo or multi-channel equal-power ring.
-                let num_ch = find_arg(args, 0, "numChans")
-                    .and_then(|e| self.eval_const_num_in_graph(e))
-                    .unwrap_or(2.0)
-                    .clamp(2.0, 8.0) as usize;
+                // `PanAz.ar(numChans, in, pos, level, width, orientation)` -> circular equal-power ring.
+                let num_ch = clamp_count(
+                    find_arg(args, 0, "numChans")
+                        .and_then(|e| self.eval_const_num_in_graph(e))
+                        .unwrap_or(2.0),
+                    2,
+                    8,
+                    2,
+                );
                 let input = self.arg_or_const(args, 1, "in", 0.0, span)?;
                 let pos = self.arg_or_const(args, 2, "pos", 0.0, span)?;
                 let level = self.arg_or_const(args, 3, "level", 1.0, span)?;
+                let width = self.arg_or_const(args, 4, "width", 2.0, span)?;
+                let orientation = self.arg_or_const(args, 5, "orientation", 0.5, span)?;
                 let inp = input.first();
                 let p = pos.first();
                 let lvl = level.first();
+                let half_n = self.push_const(num_ch as f64 * 0.5, span)?;
+                let scaled_p = self.push_inferred(UgenOp::Mul(p, half_n), span)?;
+                let center =
+                    self.push_inferred(UgenOp::Add(scaled_p, orientation.first()), span)?;
+                let eps = self.push_const(1e-4, span)?;
+                let safe_w = self.push_inferred(UgenOp::Max(width.first(), eps), span)?;
+                let half = self.push_const(0.5, span)?;
+                let half_w = self.push_inferred(UgenOp::Mul(safe_w, half), span)?;
+                let one = self.push_const(1.0, span)?;
+                let zero = self.push_const(0.0, span)?;
+                let half_pi = self.push_const(std::f64::consts::FRAC_PI_2, span)?;
                 let mut chs = Vec::with_capacity(num_ch);
                 for ch in 0..num_ch {
-                    let target = (2.0 * ch as f64) / num_ch as f64;
-                    let tgt_node = self.push_const(target, span)?;
-                    let diff = self.push(Rate::Control, UgenOp::Sub(p, tgt_node), span)?;
-                    let dist = self.push(Rate::Control, UgenOp::Abs(diff), span)?;
-                    let one = self.push_const(1.0, span)?;
-                    let zero = self.push_const(0.0, span)?;
-                    let g_raw = self.push(Rate::Control, UgenOp::Sub(one, dist), span)?;
-                    let g_lin = self.push(Rate::Control, UgenOp::Max(g_raw, zero), span)?;
-                    let half_pi = self.push_const(std::f64::consts::FRAC_PI_2, span)?;
-                    let g_ang = self.push(Rate::Control, UgenOp::Mul(g_lin, half_pi), span)?;
-                    let g = self.push(Rate::Control, UgenOp::Sin(g_ang), span)?;
-                    let g = self.push(Rate::Control, UgenOp::Mul(g, lvl), span)?;
+                    let tgt_node = self.push_const(ch as f64, span)?;
+                    let diff = self.push_inferred(UgenOp::Sub(center, tgt_node), span)?;
+                    let wrapped = self.push_inferred(UgenOp::Wrap(diff, half_n), span)?;
+                    let dist = self.push_inferred(UgenOp::Abs(wrapped), span)?;
+                    let ratio = self.push_inferred(UgenOp::Div(dist, half_w), span)?;
+                    let g_raw = self.push_inferred(UgenOp::Sub(one, ratio), span)?;
+                    let g_lin = self.push_inferred(UgenOp::Max(g_raw, zero), span)?;
+                    let g_ang = self.push_inferred(UgenOp::Mul(g_lin, half_pi), span)?;
+                    let g = self.push_inferred(UgenOp::Sin(g_ang), span)?;
+                    let g = self.push_inferred(UgenOp::Mul(g, lvl), span)?;
                     chs.push(self.push(rate, UgenOp::Mul(inp, g), span)?);
                 }
                 Ok(Signal::Multi(chs))
@@ -267,29 +289,35 @@ impl<'r> GraphBuilder<'r> {
                 let hi = self.arg_or_const(args, 2, "hi", 1.0, span)?;
                 let lo_c = lo.first();
                 let hi_c = hi.first();
-                let limit_node = self.push(rate, UgenOp::Max(lo_c, hi_c), span)?;
                 match class {
                     "Clip" => {
                         let c1 = self.map_unary_at(&input, rate, span, |x| UgenOp::Max(x, lo_c))?;
                         self.map_unary_at(&c1, rate, span, |x| UgenOp::Min(x, hi_c))
                     }
-                    "Fold" => {
-                        self.map_unary_at(&input, rate, span, |x| UgenOp::Fold(x, limit_node))
+                    _ => {
+                        let half = self.push_const(0.5, span)?;
+                        let sum = self.push_inferred(UgenOp::Add(lo_c, hi_c), span)?;
+                        let mid = self.push_inferred(UgenOp::Mul(sum, half), span)?;
+                        let diff = self.push_inferred(UgenOp::Sub(hi_c, lo_c), span)?;
+                        let rad = self.push_inferred(UgenOp::Mul(diff, half), span)?;
+                        let shifted =
+                            self.map_unary_at(&input, rate, span, |x| UgenOp::Sub(x, mid))?;
+                        let folded = if class == "Fold" {
+                            self.map_unary_at(&shifted, rate, span, |x| UgenOp::Fold(x, rad))?
+                        } else {
+                            self.map_unary_at(&shifted, rate, span, |x| UgenOp::Wrap(x, rad))?
+                        };
+                        self.map_unary_at(&folded, rate, span, |x| UgenOp::Add(x, mid))
                     }
-                    _ => self.map_unary_at(&input, rate, span, |x| UgenOp::Wrap(x, limit_node)),
                 }
             }
             "Mix" => {
-                let input = self.arg_or_const(args, 0, "array", 0.0, span)?;
-                let chs = input.channels();
-                let Some(&first) = chs.first() else {
-                    return Ok(Signal::Mono(self.push_const(0.0, span)?));
-                };
-                let mut acc = first;
-                for &ch in &chs[1..] {
-                    acc = self.push(rate, UgenOp::Add(acc, ch), span)?;
+                if let Some(arg0) = find_arg(args, 0, "array") {
+                    let val = self.eval_val(arg0)?;
+                    self.mix_graph_val(val, rate, span)
+                } else {
+                    Ok(Signal::Mono(self.push_const(0.0, span)?))
                 }
-                Ok(Signal::Mono(acc))
             }
             "Splay" | "SplayAz" | "SplayZ" => {
                 let is_az = matches!(class, "SplayAz" | "SplayZ");
@@ -346,16 +374,16 @@ impl<'r> GraphBuilder<'r> {
                 Ok(input)
             }
             "Silent" => {
-                let num_ch = find_arg(args, 0, "numChannels")
-                    .and_then(|e| self.eval_const_num_in_graph(e))
-                    .unwrap_or(1.0)
-                    .clamp(1.0, 2.0) as usize;
+                let num_ch = clamp_count(
+                    find_arg(args, 0, "numChannels")
+                        .and_then(|e| self.eval_const_num_in_graph(e))
+                        .unwrap_or(1.0),
+                    1,
+                    2,
+                    1,
+                );
                 let z = self.push_const(0.0, span)?;
-                if num_ch == 1 {
-                    Ok(Signal::Mono(z))
-                } else {
-                    Ok(Signal::Multi(vec![z; num_ch]))
-                }
+                Ok(Signal::from_ids(vec![z; num_ch]).unwrap_or(Signal::Mono(z)))
             }
             "SelectXFocus" => {
                 let which = self.arg_or_const(args, 0, "which", 0.0, span)?;
@@ -421,10 +449,14 @@ impl<'r> GraphBuilder<'r> {
                 Ok(Signal::Multi(vec![w, x, y]))
             }
             "DecodeB2" => {
-                let num_ch = find_arg(args, 0, "numChans")
-                    .and_then(|e| self.eval_const_num_in_graph(e))
-                    .unwrap_or(2.0)
-                    .clamp(1.0, 8.0) as usize;
+                let num_ch = clamp_count(
+                    find_arg(args, 0, "numChans")
+                        .and_then(|e| self.eval_const_num_in_graph(e))
+                        .unwrap_or(2.0),
+                    1,
+                    8,
+                    2,
+                );
                 let w = self.arg_or_const(args, 1, "w", 0.0, span)?.first();
                 let x = self.arg_or_const(args, 2, "x", 0.0, span)?.first();
                 let y = self.arg_or_const(args, 3, "y", 0.0, span)?.first();
@@ -435,7 +467,7 @@ impl<'r> GraphBuilder<'r> {
                 let w_term = self.push(rate, UgenOp::Mul(w, w_scale), span)?;
                 let mut chs = Vec::with_capacity(num_ch);
                 for i in 0..num_ch {
-                    let theta = (i as f64 + orient) * std::f64::consts::TAU / (num_ch as f64);
+                    let theta = (i as f64 - orient) * std::f64::consts::TAU / (num_ch as f64);
                     let cx = self.push_const(0.5 * theta.cos(), span)?;
                     let sy = self.push_const(0.5 * theta.sin(), span)?;
                     let x_term = self.push(rate, UgenOp::Mul(x, cx), span)?;
@@ -475,7 +507,7 @@ impl<'r> GraphBuilder<'r> {
                     let ramp = self.push(
                         rate,
                         UgenOp::EnvGen {
-                            shape: Box::new(EnvShape::Segments {
+                            shape: Arc::new(EnvShape::Segments {
                                 levels: vec![0.0, 0.0, 1.0],
                                 times: vec![delay, onset.max(1e-4)],
                                 curves: vec![EnvCurve::Linear, EnvCurve::Linear],
@@ -549,10 +581,18 @@ impl<'r> GraphBuilder<'r> {
             "Select" | "SelectX" => {
                 let which = self.arg_or_const(args, 0, "which", 0.0, span)?;
                 let arr = self.arg_or_const(args, 1, "array", 0.0, span)?;
-                let chs = arr.channels().to_vec();
+                let chs = arr.channels();
                 if chs.is_empty() {
                     let z = self.push_const(0.0, span)?;
                     return Ok(Signal::Mono(z));
+                }
+                if chs.len() > MAX_SELECT_INPUTS {
+                    return Err(Diagnostic {
+                        message: format!(
+                            "supercollider: {class} input count exceeds {MAX_SELECT_INPUTS}"
+                        ),
+                        offset: Some(span.start),
+                    });
                 }
                 let crossfade = class == "SelectX";
                 let id = self.push(
@@ -569,10 +609,18 @@ impl<'r> GraphBuilder<'r> {
             "TChoose" => {
                 let trig = self.arg_or_const(args, 0, "trig", 0.0, span)?;
                 let arr = self.arg_or_const(args, 1, "array", 0.0, span)?;
-                let chs = arr.channels().to_vec();
+                let chs = arr.channels();
                 if chs.is_empty() {
                     let z = self.push_const(0.0, span)?;
                     return Ok(Signal::Mono(z));
+                }
+                if chs.len() > MAX_SELECT_INPUTS {
+                    return Err(Diagnostic {
+                        message: format!(
+                            "supercollider: TChoose input count exceeds {MAX_SELECT_INPUTS}"
+                        ),
+                        offset: Some(span.start),
+                    });
                 }
                 let lo = self.push_const(0.0, span)?;
                 let hi = self.push_const((chs.len() - 1) as f64, span)?;
@@ -601,6 +649,15 @@ impl<'r> GraphBuilder<'r> {
             "TWindex" => {
                 let trig = self.arg_or_const(args, 0, "in", 0.0, span)?;
                 let weights = self.arg_or_const(args, 1, "array", 1.0, span)?;
+                let w_chs = weights.channels();
+                if w_chs.len() > MAX_SELECT_INPUTS {
+                    return Err(Diagnostic {
+                        message: format!(
+                            "supercollider: TWindex weight count exceeds {MAX_SELECT_INPUTS}"
+                        ),
+                        offset: Some(span.start),
+                    });
+                }
                 let normalize = find_arg(args, 2, "normalize")
                     .and_then(|e| self.eval_const_num_in_graph(e))
                     .is_some_and(|v| v != 0.0);
@@ -608,7 +665,7 @@ impl<'r> GraphBuilder<'r> {
                     rate,
                     UgenOp::TWindex {
                         trig: trig.first(),
-                        weights: weights.channels().to_vec(),
+                        weights: w_chs,
                         normalize,
                     },
                     span,
@@ -622,16 +679,25 @@ impl<'r> GraphBuilder<'r> {
                 let normalize = find_arg(args, 3, "normalize")
                     .and_then(|e| self.eval_const_num_in_graph(e))
                     .is_none_or(|v| v != 0.0);
-                let chs = arr.channels().to_vec();
+                let chs = arr.channels();
+                let w_chs = weights.channels();
                 if chs.is_empty() {
                     let z = self.push_const(0.0, span)?;
                     return Ok(Signal::Mono(z));
+                }
+                if chs.len() > MAX_SELECT_INPUTS || w_chs.len() > MAX_SELECT_INPUTS {
+                    return Err(Diagnostic {
+                        message: format!(
+                            "supercollider: TWChoose input count exceeds {MAX_SELECT_INPUTS}"
+                        ),
+                        offset: Some(span.start),
+                    });
                 }
                 let which = self.push(
                     rate,
                     UgenOp::TWindex {
                         trig: trig.first(),
-                        weights: weights.channels().to_vec(),
+                        weights: w_chs,
                         normalize,
                     },
                     span,
@@ -750,8 +816,9 @@ impl<'r> GraphBuilder<'r> {
             }
             "LFTri" | "DPW3Tri" => {
                 let freq = self.arg_or_const(args, 0, "freq", 440.0, span)?;
-                let mul = self.arg_or_const(args, 2, "mul", 1.0, span)?;
-                let add = self.arg_or_const(args, 3, "add", 0.0, span)?;
+                let mul_pos = if class == "DPW3Tri" { 1 } else { 2 };
+                let mul = self.arg_or_const(args, mul_pos, "mul", 1.0, span)?;
+                let add = self.arg_or_const(args, mul_pos + 1, "add", 0.0, span)?;
                 let sig = self.map_unary_at(&freq, rate, span, |f| UgenOp::LfTri { freq: f })?;
                 self.apply_mul_add(sig, mul, add, span)
             }
@@ -994,13 +1061,14 @@ impl<'r> GraphBuilder<'r> {
                 )?;
                 self.apply_mul_add(Signal::Mono(id), mul, add, span)
             }
-            "Gendy1" | "Gendy2" | "Gendy3" => {
+            "Gendy1" | "Gendy2" => {
                 let minfreq = self.arg_or_const(args, 4, "minfreq", 440.0, span)?;
                 let maxfreq = self.arg_or_const(args, 5, "maxfreq", 660.0, span)?;
                 let ampscale = self.arg_or_const(args, 6, "ampscale", 0.5, span)?;
                 let durscale = self.arg_or_const(args, 7, "durscale", 0.5, span)?;
-                let mul = self.arg_or_const(args, 10, "mul", 1.0, span)?;
-                let add = self.arg_or_const(args, 11, "add", 0.0, span)?;
+                let mul_pos = if class == "Gendy2" { 12 } else { 10 };
+                let mul = self.arg_or_const(args, mul_pos, "mul", 1.0, span)?;
+                let add = self.arg_or_const(args, mul_pos + 1, "add", 0.0, span)?;
                 let id = self.push(
                     rate,
                     UgenOp::Chaos {
@@ -1010,6 +1078,27 @@ impl<'r> GraphBuilder<'r> {
                         p2: ampscale.first(),
                         p3: durscale.first(),
                         p4: minfreq.first(),
+                    },
+                    span,
+                )?;
+                self.apply_mul_add(Signal::Mono(id), mul, add, span)
+            }
+            "Gendy3" => {
+                let freq = self.arg_or_const(args, 4, "freq", 440.0, span)?;
+                let ampscale = self.arg_or_const(args, 5, "ampscale", 0.5, span)?;
+                let durscale = self.arg_or_const(args, 6, "durscale", 0.5, span)?;
+                let mul = self.arg_or_const(args, 9, "mul", 1.0, span)?;
+                let add = self.arg_or_const(args, 10, "add", 0.0, span)?;
+                let f = freq.first();
+                let id = self.push(
+                    rate,
+                    UgenOp::Chaos {
+                        kind: ChaosKind::Gendy1,
+                        freq: f,
+                        p1: f,
+                        p2: ampscale.first(),
+                        p3: durscale.first(),
+                        p4: f,
                     },
                     span,
                 )?;
@@ -1232,9 +1321,18 @@ impl<'r> GraphBuilder<'r> {
                 })?;
                 self.apply_mul_add(sig, mul, add, span)
             }
-            "K2A" | "A2K" | "T2A" | "T2K" => {
+            "T2K" => {
                 let input = self.arg_or_const(args, 0, "in", 0.0, span)?;
-                let target_rate = if matches!(class, "K2A" | "T2A") {
+                // Runs at audio rate internally to latch any single-sample trigger into the control block.
+                self.map_unary_at(&input, Rate::Audio, span, |i| UgenOp::T2K { input: i })
+            }
+            "T2A" => {
+                let input = self.arg_or_const(args, 0, "in", 0.0, span)?;
+                self.map_unary_at(&input, Rate::Audio, span, |i| UgenOp::T2A { input: i })
+            }
+            "K2A" | "A2K" => {
+                let input = self.arg_or_const(args, 0, "in", 0.0, span)?;
+                let target_rate = if class == "K2A" {
                     Rate::Audio
                 } else {
                     Rate::Control

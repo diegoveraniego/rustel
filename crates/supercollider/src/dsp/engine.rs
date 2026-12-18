@@ -1,5 +1,8 @@
 use super::*;
 
+/// Maximum total bytes deep-copied across writable buffers in a single [`ScVoiceEngine`].
+const MAX_ENGINE_COPIED_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
 /// Voice lifecycle stage inside [`ScVoiceEngine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VoiceStage {
@@ -10,9 +13,11 @@ enum VoiceStage {
 }
 
 /// One preallocated polyphonic voice slot inside [`ScVoiceEngine`].
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct VoiceSlot {
     dsp: DspGraph,
+    /// Optional per-voice buffer table isolating `LocalBuf` writes across polyphonic voices.
+    buffers: Vec<ScBuffer>,
     stage: VoiceStage,
     freq_hz: f64,
     gain: f64,
@@ -45,6 +50,8 @@ struct PersistentNode {
     filters: Vec<DspGraph>,
     gain: f64,
     active: bool,
+    uses_explicit_bus: bool,
+    uses_replace_bus: bool,
 }
 
 /// One node entry in a [`ScProgramSpec`] built off the audio thread.
@@ -94,13 +101,19 @@ impl Default for ScProgramSpec {
 }
 
 /// Polyphonic, node-tree-ordered SuperCollider audio engine.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ScVoiceEngine {
     voices: Vec<VoiceSlot>,
     post_filters: Vec<DspGraph>,
     persistent: Vec<PersistentNode>,
     buses: BusMatrix,
     buffers: Vec<ScBuffer>,
+    /// Indices where `self.buffers[i]` is uniquely owned by this engine instance.
+    writable_mask: Vec<bool>,
+    /// Indices where each `VoiceSlot::buffers[i]` holds an isolated writable copy.
+    per_voice_writable_mask: Vec<bool>,
+    /// Initial immutable buffer contents used by `reset()` without allocating.
+    writable_snapshots: Vec<Option<Arc<[f32]>>>,
     mono: bool,
     external_amp: bool,
     next_age: u64,
@@ -110,12 +123,143 @@ pub struct ScVoiceEngine {
     scratch_bufs: Vec<[f64; CONTROL_BLOCK_SIZE]>,
     /// True when every voice & persistent graph can run on the fast 64-sample block path.
     engine_block_eligible: bool,
+    /// Sample counter tracking control-block boundaries for `BusMatrix::begin_control_block`.
+    kr_sample_counter: usize,
+}
+
+fn clone_buffer_table(buffers: &[ScBuffer], mask: &[bool]) -> Vec<ScBuffer> {
+    buffers
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if mask.get(i).copied().unwrap_or(false) {
+                b.deep_clone()
+            } else {
+                // Read-only buffers remain shared via `Arc`.
+                b.clone()
+            }
+        })
+        .collect()
+}
+
+impl Clone for ScVoiceEngine {
+    fn clone(&self) -> Self {
+        let voices = self
+            .voices
+            .iter()
+            .map(|v| VoiceSlot {
+                dsp: v.dsp.clone(),
+                buffers: if v.buffers.is_empty() {
+                    Vec::new()
+                } else {
+                    clone_buffer_table(&v.buffers, &self.per_voice_writable_mask)
+                },
+                stage: v.stage,
+                freq_hz: v.freq_hz,
+                gain: v.gain,
+                release_fade_total: v.release_fade_total,
+                age: v.age,
+            })
+            .collect();
+        Self {
+            voices,
+            post_filters: self.post_filters.clone(),
+            persistent: self.persistent.clone(),
+            buses: self.buses.clone(),
+            buffers: clone_buffer_table(&self.buffers, &self.writable_mask),
+            writable_mask: self.writable_mask.clone(),
+            per_voice_writable_mask: self.per_voice_writable_mask.clone(),
+            writable_snapshots: self.writable_snapshots.clone(),
+            mono: self.mono,
+            external_amp: self.external_amp,
+            next_age: self.next_age,
+            pending_params: self.pending_params,
+            pending_param_count: self.pending_param_count,
+            scratch_bufs: self.scratch_bufs.clone(),
+            engine_block_eligible: self.engine_block_eligible,
+            kr_sample_counter: self.kr_sample_counter,
+        }
+    }
+}
+
+fn mark_buf_index(graph: &SynthGraph, id: usize, mask: &mut [bool]) {
+    if mask.is_empty() {
+        return;
+    }
+    if let Some(node) = graph.nodes.get(id)
+        && let UgenOp::Const(v) = node.op
+    {
+        if v.is_finite() && v >= 0.0 {
+            let idx = v as usize;
+            if let Some(slot) = mask.get_mut(idx) {
+                *slot = true;
+            }
+        }
+    } else {
+        // Dynamic buffer index may target any slot.
+        mask.fill(true);
+    }
+}
+
+fn collect_buffer_access(graph: &SynthGraph, reads: &mut [bool], writes: &mut [bool]) {
+    for node in &graph.nodes {
+        match &node.op {
+            UgenOp::RecordBuf { bufnum, .. } | UgenOp::BufWr { bufnum, .. } => {
+                mark_buf_index(graph, *bufnum, writes);
+                mark_buf_index(graph, *bufnum, reads);
+            }
+            UgenOp::PlayBuf { bufnum, .. }
+            | UgenOp::BufRd { bufnum, .. }
+            | UgenOp::Osc { bufnum, .. }
+            | UgenOp::Shaper { bufnum, .. }
+            | UgenOp::GrainBuf { bufnum, .. }
+            | UgenOp::DegreeToKey { bufnum, .. }
+            | UgenOp::BufFrames { bufnum }
+            | UgenOp::BufRateScale { bufnum }
+            | UgenOp::BufDur { bufnum }
+            | UgenOp::BufSampleRate { bufnum } => {
+                mark_buf_index(graph, *bufnum, reads);
+            }
+            UgenOp::VOsc { bufpos, .. } => {
+                if let Some(n) = graph.nodes.get(*bufpos)
+                    && let UgenOp::Const(v) = n.op
+                    && v.is_finite()
+                    && v >= 0.0
+                {
+                    let b0 = v.floor() as usize;
+                    if let Some(slot) = reads.get_mut(b0) {
+                        *slot = true;
+                    }
+                    if let Some(b1) = b0.checked_add(1)
+                        && let Some(slot) = reads.get_mut(b1)
+                    {
+                        *slot = true;
+                    }
+                } else {
+                    reads.fill(true);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn restore_writable_buffers(
+    buffers: &mut [ScBuffer],
+    mask: &[bool],
+    snapshots: &[Option<Arc<[f32]>>],
+) {
+    for ((buf, &is_writable), snap) in buffers.iter_mut().zip(mask.iter()).zip(snapshots.iter()) {
+        if is_writable && let Some(orig) = snap {
+            buf.restore_from(orig);
+        }
+    }
 }
 
 impl ScVoiceEngine {
     /// Preallocate voices, persistent nodes, bus storage, and delay rings off the audio thread.
     pub fn new(spec: &ScProgramSpec, sample_rate: f64) -> Self {
-        let sr = sample_rate.clamp(8_000.0, MAX_SAMPLE_RATE);
+        let sr = finite_or(sample_rate, 48_000.0).clamp(8_000.0, MAX_SAMPLE_RATE);
         let voice_count = if spec.synth_def.is_some() {
             if spec.mono { 1 } else { MAX_POLY_VOICES }
         } else {
@@ -123,15 +267,14 @@ impl ScVoiceEngine {
         };
         let mut voices = Vec::with_capacity(voice_count);
         let release_fade_total = ((sr * 0.015).round() as u32).max(1);
-        let persistent_budget_share = if spec.persistent_nodes.is_empty() {
-            0
-        } else {
-            MAX_ENGINE_DELAY_SAMPLES / 4
-        };
+        let persistent_budget_share =
+            if spec.persistent_nodes.is_empty() && spec.post_filters.is_empty() {
+                0
+            } else {
+                MAX_ENGINE_DELAY_SAMPLES / 4
+            };
         let total_voice_budget = MAX_ENGINE_DELAY_SAMPLES - persistent_budget_share;
-        let per_voice_budget = total_voice_budget
-            .checked_div(voice_count)
-            .map_or(0, |q| q.max(4));
+        let per_voice_budget = total_voice_budget.checked_div(voice_count).unwrap_or(0);
         let mut delay_budget = if voice_count > 0 {
             persistent_budget_share
         } else {
@@ -146,6 +289,7 @@ impl ScVoiceEngine {
                 }
                 voices.push(VoiceSlot {
                     dsp,
+                    buffers: Vec::new(),
                     stage: VoiceStage::Idle,
                     freq_hz: 440.0,
                     gain: 1.0,
@@ -158,35 +302,45 @@ impl ScVoiceEngine {
         let mut sorted_indices: Vec<usize> = (0..spec.persistent_nodes.len()).collect();
         sorted_indices.sort_by_key(|&i| spec.persistent_nodes[i].order);
         let mut persistent = Vec::with_capacity(sorted_indices.len());
+        let apply_persistent_defaults_and_params =
+            |dsp: &mut DspGraph, params: &[(String, f64)]| {
+                if let Some(f) = dsp.graph.default_freq {
+                    dsp.set_param_by_name("freq", f);
+                }
+                if let Some(g) = dsp.graph.default_gate {
+                    dsp.set_param_by_name("gate", g);
+                }
+                for (k, v) in params {
+                    dsp.set_param_by_name(k, *v);
+                    if k == "out" && *v != 0.0 {
+                        dsp.block_eligible = false;
+                    }
+                }
+            };
         for idx in sorted_indices {
             let node_spec = &spec.persistent_nodes[idx];
             let mut dsp = DspGraph::new_with_budget(node_spec.graph.clone(), sr, &mut delay_budget);
-            for (k, v) in &node_spec.params {
-                dsp.set_param_by_name(k, *v);
-                if k == "out" && *v != 0.0 {
-                    dsp.block_eligible = false;
-                }
-            }
+            apply_persistent_defaults_and_params(&mut dsp, &node_spec.params);
             let filters = node_spec
                 .filters
                 .iter()
                 .map(|fg| DspGraph::new_with_budget(fg.clone(), sr, &mut delay_budget))
                 .collect();
-            let fade_total = (node_spec.fade_time_secs.max(0.0) * sr) as u32;
+            let fade_secs = finite_or(node_spec.fade_time_secs, 0.0).max(0.0);
+            let fade_total = (fade_secs * sr) as u32;
             let (fading_out, fading_out_active) = if fade_total > 0
                 && let Some(prev) = &node_spec.previous_graph
             {
-                (
-                    Some(DspGraph::new_with_budget(
-                        prev.clone(),
-                        sr,
-                        &mut delay_budget,
-                    )),
-                    true,
-                )
+                let mut old = DspGraph::new_with_budget(prev.clone(), sr, &mut delay_budget);
+                apply_persistent_defaults_and_params(&mut old, &node_spec.params);
+                (Some(old), true)
             } else {
                 (None, false)
             };
+            let uses_explicit_bus = dsp.uses_explicit_bus()
+                || fading_out.as_ref().is_some_and(DspGraph::uses_explicit_bus);
+            let uses_replace_bus = dsp.uses_replace_bus()
+                || fading_out.as_ref().is_some_and(DspGraph::uses_replace_bus);
             persistent.push(PersistentNode {
                 dsp,
                 fading_out,
@@ -194,8 +348,10 @@ impl ScVoiceEngine {
                 fade_pos: 0,
                 fade_total,
                 filters,
-                gain: node_spec.gain,
+                gain: sanitize(node_spec.gain),
                 active: true,
+                uses_explicit_bus,
+                uses_replace_bus,
             });
         }
 
@@ -218,33 +374,93 @@ impl ScVoiceEngine {
                 .iter()
                 .all(|p| p.dsp.block_eligible && p.filters.is_empty() && p.fading_out.is_none());
 
-        let graph_writes_buf = |g: &DspGraph| {
-            g.graph
-                .nodes
-                .iter()
-                .any(|n| matches!(n.op, UgenOp::RecordBuf { .. } | UgenOp::BufWr { .. }))
-        };
-        let has_buf_writer = voices.iter().any(|v| graph_writes_buf(&v.dsp))
-            || post_filters.iter().any(graph_writes_buf)
-            || persistent.iter().any(|p| {
-                graph_writes_buf(&p.dsp)
-                    || p.fading_out.as_ref().is_some_and(graph_writes_buf)
-                    || p.filters.iter().any(graph_writes_buf)
+        let buf_len = spec.buffers.len();
+        let mut voice_reads = vec![false; buf_len];
+        let mut voice_writes = vec![false; buf_len];
+        if let Some(first_v) = voices.first() {
+            collect_buffer_access(&first_v.dsp.graph, &mut voice_reads, &mut voice_writes);
+        }
+        let mut other_reads = vec![false; buf_len];
+        let mut other_writes = vec![false; buf_len];
+        for fg in &post_filters {
+            collect_buffer_access(&fg.graph, &mut other_reads, &mut other_writes);
+        }
+        for p in &persistent {
+            collect_buffer_access(&p.dsp.graph, &mut other_reads, &mut other_writes);
+            if let Some(old) = &p.fading_out {
+                collect_buffer_access(&old.graph, &mut other_reads, &mut other_writes);
+            }
+            for fg in &p.filters {
+                collect_buffer_access(&fg.graph, &mut other_reads, &mut other_writes);
+            }
+        }
+
+        // Determine whether polyphonic voices can hold isolated per-voice copies of `LocalBuf`s
+        // without breaking shared cross-node buffers or exceeding the copy-byte budget.
+        let mut per_voice_writable_mask = vec![false; buf_len];
+        let has_overlap = (0..buf_len)
+            .any(|i| (voice_writes[i] && other_reads[i]) || (other_writes[i] && voice_reads[i]));
+        let voice_only_bytes: usize = (0..buf_len)
+            .filter(|&i| voice_writes[i] && !other_reads[i])
+            .fold(0usize, |acc, i| {
+                acc.saturating_add(spec.buffers[i].samples.len().saturating_mul(4))
             });
-        // Deep-copy buffers when any graph writes to them (`RecordBuf`/`BufWr`) so each
-        // engine instance has exclusive mutable sample storage without mutating shared `Arc`s.
-        let buffers: Vec<ScBuffer> = if has_buf_writer {
-            spec.buffers
-                .iter()
-                .map(|b| ScBuffer {
-                    sample_rate: b.sample_rate,
-                    channels: b.channels,
-                    samples: Arc::from(b.samples.to_vec()),
-                })
-                .collect()
-        } else {
-            spec.buffers.iter().cloned().collect()
-        };
+        let shared_writable_bytes: usize = (0..buf_len)
+            .filter(|&i| other_writes[i] || (voice_writes[i] && other_reads[i]))
+            .fold(0usize, |acc, i| {
+                acc.saturating_add(spec.buffers[i].samples.len().saturating_mul(4))
+            });
+        let use_per_voice_bufs = voice_count > 1
+            && !has_overlap
+            && voice_writes.iter().any(|&w| w)
+            && voice_only_bytes
+                .saturating_mul(voice_count)
+                .saturating_add(shared_writable_bytes)
+                <= MAX_ENGINE_COPIED_BUFFER_BYTES;
+
+        let mut copied_bytes = 0usize;
+        let mut writable_mask = vec![false; buf_len];
+        let mut writable_snapshots = vec![None; buf_len];
+        let mut buffers = Vec::with_capacity(buf_len);
+        for (i, b) in spec.buffers.iter().enumerate() {
+            let bytes = b.samples.len().saturating_mul(4);
+            let is_voice_only = voice_writes[i] && !other_reads[i];
+            if use_per_voice_bufs && is_voice_only {
+                per_voice_writable_mask[i] = true;
+                writable_snapshots[i] = Some(Arc::clone(&b.samples));
+                buffers.push(b.clone());
+                copied_bytes = copied_bytes.saturating_add(bytes.saturating_mul(voice_count));
+            } else if (voice_writes[i] || other_writes[i])
+                && copied_bytes.saturating_add(bytes) <= MAX_ENGINE_COPIED_BUFFER_BYTES
+            {
+                writable_mask[i] = true;
+                writable_snapshots[i] = Some(Arc::clone(&b.samples));
+                buffers.push(b.deep_clone());
+                copied_bytes = copied_bytes.saturating_add(bytes);
+            } else {
+                // Read-only (or over copy budget) buffers remain shared via `Arc`.
+                buffers.push(b.clone());
+            }
+        }
+        if use_per_voice_bufs {
+            for v in &mut voices {
+                v.buffers = spec
+                    .buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        if per_voice_writable_mask[i] {
+                            b.deep_clone()
+                        } else if writable_mask[i] {
+                            // Unreferenced by voices; avoid incrementing the unique `Arc` count.
+                            ScBuffer::empty(sr)
+                        } else {
+                            b.clone()
+                        }
+                    })
+                    .collect();
+            }
+        }
 
         Self {
             voices,
@@ -252,6 +468,9 @@ impl ScVoiceEngine {
             persistent,
             buses: BusMatrix::default(),
             buffers,
+            writable_mask,
+            per_voice_writable_mask,
+            writable_snapshots,
             mono: spec.mono,
             external_amp: spec.external_amp,
             next_age: 1,
@@ -263,6 +482,7 @@ impl ScVoiceEngine {
                 Vec::new()
             },
             engine_block_eligible,
+            kr_sample_counter: 0,
         }
     }
 
@@ -301,7 +521,9 @@ impl ScVoiceEngine {
             self.pending_param_count = 0;
             return;
         }
-        let freq_hz = 440.0 * 2.0_f64.powf((midi_pitch - 69.0) / 12.0);
+        let pitch = finite_or(midi_pitch, 69.0).clamp(-24.0, 140.0);
+        let freq_hz = 440.0 * libm::pow(2.0, (pitch - 69.0) / 12.0);
+        let gain = sanitize(gain);
         let slot_idx = if self.mono {
             0
         } else {
@@ -326,6 +548,13 @@ impl ScVoiceEngine {
             voice.dsp.restore_default_params();
             if self.external_amp {
                 voice.dsp.set_param_by_name("amp", 1.0);
+            }
+            if !voice.buffers.is_empty() {
+                restore_writable_buffers(
+                    &mut voice.buffers,
+                    &self.per_voice_writable_mask,
+                    &self.writable_snapshots,
+                );
             }
         }
         for &(p_idx, p_val) in self.pending_params.iter().take(self.pending_param_count) {
@@ -379,9 +608,22 @@ impl ScVoiceEngine {
     pub fn reset(&mut self) {
         self.buses.reset();
         self.pending_param_count = 0;
+        self.kr_sample_counter = 0;
+        restore_writable_buffers(
+            &mut self.buffers,
+            &self.writable_mask,
+            &self.writable_snapshots,
+        );
         for v in &mut self.voices {
             v.stage = VoiceStage::Idle;
             v.dsp.reset();
+            if !v.buffers.is_empty() {
+                restore_writable_buffers(
+                    &mut v.buffers,
+                    &self.per_voice_writable_mask,
+                    &self.writable_snapshots,
+                );
+            }
         }
         for f in &mut self.post_filters {
             f.reset();
@@ -418,7 +660,12 @@ impl ScVoiceEngine {
         }
         let buffers = &mut self.buffers;
 
-        if self.engine_block_eligible {
+        if self.engine_block_eligible
+            && self
+                .voices
+                .iter()
+                .all(|v| !v.is_active() || v.dsp.out_is_zero())
+        {
             let mut offset = 0usize;
             while offset < frames {
                 let chunk = (frames - offset).min(CONTROL_BLOCK_SIZE);
@@ -534,6 +781,10 @@ impl ScVoiceEngine {
 
         for i in 0..frames {
             self.buses.begin_sample();
+            if self.kr_sample_counter == 0 {
+                self.buses.begin_control_block();
+            }
+            self.kr_sample_counter = (self.kr_sample_counter + 1) % CONTROL_BLOCK_SIZE;
             let mut sum_l = 0.0_f64;
             let mut sum_r = 0.0_f64;
 
@@ -557,22 +808,12 @@ impl ScVoiceEngine {
                     VoiceStage::Releasing | VoiceStage::FadingOut { .. } => 0.0,
                     VoiceStage::Idle => continue,
                 };
-                let [mut vl, mut vr] = v.dsp.tick_with_context(
-                    v.freq_hz,
-                    gate,
-                    v.gain,
-                    [0.0, 0.0],
-                    &mut self.buses,
-                    buffers,
-                );
-                if gate == 0.0 && !v.dsp.has_done_action() {
+                let scale = if gate == 0.0 && !v.dsp.has_done_action() {
                     let fade_left = match v.stage {
                         VoiceStage::FadingOut { frames_left } => frames_left,
                         _ => v.release_fade_total,
                     };
-                    let scale = fade_left as f64 / v.release_fade_total.max(1) as f64;
-                    vl *= scale;
-                    vr *= scale;
+                    let s = fade_left as f64 / v.release_fade_total.max(1) as f64;
                     let next_left = fade_left.saturating_sub(1);
                     v.stage = if next_left == 0 {
                         VoiceStage::Idle
@@ -581,9 +822,26 @@ impl ScVoiceEngine {
                             frames_left: next_left,
                         }
                     };
-                }
-                sum_l += vl;
-                sum_r += vr;
+                    s
+                } else {
+                    1.0
+                };
+                let v_buffers: &mut [ScBuffer] = if v.buffers.is_empty() {
+                    buffers
+                } else {
+                    &mut v.buffers
+                };
+                let [vl, vr] = v.dsp.tick_with_context(
+                    v.freq_hz,
+                    gate,
+                    v.gain * scale,
+                    [0.0, 0.0],
+                    &mut self.buses,
+                    v_buffers,
+                );
+                // Route implicit voice outputs through main bus 0 so attached master FX process them.
+                self.buses.audio[0][0] += vl;
+                self.buses.audio[0][1] += vr;
                 if v.dsp.is_done() {
                     v.stage = VoiceStage::Idle;
                 }
@@ -594,18 +852,85 @@ impl ScVoiceEngine {
                 if !p.active {
                     continue;
                 }
-                let [mut nl, mut nr] = p.dsp.tick_with_context(
-                    440.0,
-                    1.0,
-                    p.gain,
-                    [0.0, 0.0],
-                    &mut self.buses,
-                    buffers,
-                );
-                if p.fading_out_active
-                    && let Some(old) = &mut p.fading_out
-                {
-                    let [ol, or] = old.tick_with_context(
+                if p.uses_explicit_bus && (p.fading_out_active || !p.filters.is_empty()) {
+                    let base_audio = self.buses.audio;
+                    let mut new_buses = self.buses.clone();
+                    let [mut nl, mut nr] = p.dsp.tick_with_context(
+                        440.0,
+                        1.0,
+                        p.gain,
+                        [0.0, 0.0],
+                        &mut new_buses,
+                        buffers,
+                    );
+                    if p.fading_out_active
+                        && let Some(old) = &mut p.fading_out
+                    {
+                        let mut old_buses = self.buses.clone();
+                        let [ol, or] = old.tick_with_context(
+                            440.0,
+                            1.0,
+                            p.gain,
+                            [0.0, 0.0],
+                            &mut old_buses,
+                            buffers,
+                        );
+                        let t = if p.fade_total == 0 {
+                            1.0
+                        } else {
+                            (p.fade_pos as f64 / p.fade_total as f64).clamp(0.0, 1.0)
+                        };
+                        let angle = t * FRAC_PI_2;
+                        let c = angle.cos();
+                        let s = angle.sin();
+                        for b in 0..MAX_AUDIO_BUSES {
+                            for ch in 0..2 {
+                                let base = base_audio[b][ch];
+                                let ov = old_buses.audio[b][ch];
+                                let nv = new_buses.audio[b][ch];
+                                if ov != base || nv != base {
+                                    new_buses.audio[b][ch] = if p.uses_replace_bus {
+                                        ov * c + nv * s
+                                    } else {
+                                        base + (ov - base) * c + (nv - base) * s
+                                    };
+                                }
+                            }
+                        }
+                        nl = ol * c + nl * s;
+                        nr = or * c + nr * s;
+                        p.fade_pos = p.fade_pos.saturating_add(1);
+                        if p.fade_pos >= p.fade_total {
+                            p.fading_out_active = false;
+                        }
+                    }
+                    if !p.filters.is_empty() {
+                        let [base_l, base_r] = if p.uses_replace_bus {
+                            [0.0, 0.0]
+                        } else {
+                            base_audio[0]
+                        };
+                        let mut fl = (new_buses.audio[0][0] - base_l) + nl;
+                        let mut fr = (new_buses.audio[0][1] - base_r) + nr;
+                        for flt in &mut p.filters {
+                            [fl, fr] = flt.tick_with_context(
+                                440.0,
+                                1.0,
+                                1.0,
+                                [fl, fr],
+                                &mut new_buses,
+                                buffers,
+                            );
+                        }
+                        new_buses.audio[0][0] = base_l + fl;
+                        new_buses.audio[0][1] = base_r + fr;
+                    } else {
+                        new_buses.audio[0][0] += nl;
+                        new_buses.audio[0][1] += nr;
+                    }
+                    self.buses = new_buses;
+                } else {
+                    let [mut nl, mut nr] = p.dsp.tick_with_context(
                         440.0,
                         1.0,
                         p.gain,
@@ -613,33 +938,51 @@ impl ScVoiceEngine {
                         &mut self.buses,
                         buffers,
                     );
-                    let t = if p.fade_total == 0 {
-                        1.0
-                    } else {
-                        (p.fade_pos as f64 / p.fade_total as f64).clamp(0.0, 1.0)
-                    };
-                    let angle = t * FRAC_PI_2;
-                    nl = ol * angle.cos() + nl * angle.sin();
-                    nr = or * angle.cos() + nr * angle.sin();
-                    p.fade_pos = p.fade_pos.saturating_add(1);
-                    if p.fade_pos >= p.fade_total {
-                        p.fading_out_active = false;
+                    if p.fading_out_active
+                        && let Some(old) = &mut p.fading_out
+                    {
+                        let [ol, or] = old.tick_with_context(
+                            440.0,
+                            1.0,
+                            p.gain,
+                            [0.0, 0.0],
+                            &mut self.buses,
+                            buffers,
+                        );
+                        let t = if p.fade_total == 0 {
+                            1.0
+                        } else {
+                            (p.fade_pos as f64 / p.fade_total as f64).clamp(0.0, 1.0)
+                        };
+                        let angle = t * FRAC_PI_2;
+                        nl = ol * angle.cos() + nl * angle.sin();
+                        nr = or * angle.cos() + nr * angle.sin();
+                        p.fade_pos = p.fade_pos.saturating_add(1);
+                        if p.fade_pos >= p.fade_total {
+                            p.fading_out_active = false;
+                        }
                     }
-                }
-                for flt in &mut p.filters {
-                    let [fl, fr] =
-                        flt.tick_with_context(440.0, 1.0, 1.0, [nl, nr], &mut self.buses, buffers);
-                    nl = fl;
-                    nr = fr;
-                }
-                // Route implicit outputs through main audio bus 0 so downstream master
-                // `ReplaceOut.ar(0, fx(In.ar(0, 2)))` nodes process `{}.play` and `Ndef` audio too.
-                if !p.dsp.graph.writes_explicit_bus {
-                    self.buses.audio[0][0] += nl;
-                    self.buses.audio[0][1] += nr;
-                } else {
-                    sum_l += nl;
-                    sum_r += nr;
+                    for flt in &mut p.filters {
+                        let [fl, fr] = flt.tick_with_context(
+                            440.0,
+                            1.0,
+                            1.0,
+                            [nl, nr],
+                            &mut self.buses,
+                            buffers,
+                        );
+                        nl = fl;
+                        nr = fr;
+                    }
+                    // Route implicit outputs through main audio bus 0 so downstream master
+                    // `ReplaceOut.ar(0, fx(In.ar(0, 2)))` nodes process `{}.play` and `Ndef` audio too.
+                    if !p.dsp.graph.writes_explicit_bus {
+                        self.buses.audio[0][0] += nl;
+                        self.buses.audio[0][1] += nr;
+                    } else {
+                        sum_l += nl;
+                        sum_r += nr;
+                    }
                 }
                 if p.dsp.is_done() {
                     p.active = false;

@@ -921,6 +921,11 @@ enum PendingHydra {
 /// One-process headless runtime: one QuickJS heap, one scheduler transport.
 pub struct Session {
     js: JsRuntime,
+    /// The performer's own runtime while `self.js` is swapped to a disposable
+    /// shared-session runtime. `None` whenever an own score is active.
+    parked_own_js: Option<JsRuntime>,
+    own_core_settings_owned: bool,
+    own_core_settings_initialized: bool,
     panic_guard_active: bool,
     panic_poisoned: bool,
     panic_is_query: std::cell::Cell<bool>,
@@ -1354,6 +1359,9 @@ impl Session {
         let scheduler = Scheduler::new(transport.clone(), config.cps, config.horizon);
         let session = Self {
             js,
+            parked_own_js: None,
+            own_core_settings_owned: false,
+            own_core_settings_initialized: false,
             panic_guard_active: false,
             panic_poisoned: false,
             panic_is_query: std::cell::Cell::new(false),
@@ -2195,6 +2203,9 @@ impl Session {
     #[doc(hidden)]
     pub fn set_native_tier(&self, enabled: bool) {
         self.js.set_native_tier(enabled);
+        if let Some(own) = self.parked_own_js.as_ref() {
+            own.set_native_tier(enabled);
+        }
     }
 
     /// Whether the last evaluated score ran on the native tier.
@@ -2376,11 +2387,15 @@ impl Session {
                 rustel_jsruntime::SHARED_SCORE_POLICY.into(),
             ));
         }
-        let lookup = crate::csound::Lookup {
-            samples,
-            state: self.csound(),
-        };
-        crate::render::live_audio_event(onset, sample_rate, cps, &lookup, |_| None)
+        if self.onset_reaches_host(onset) {
+            let lookup = crate::csound::Lookup {
+                samples,
+                state: self.csound(),
+            };
+            crate::render::live_audio_event(onset, sample_rate, cps, &lookup, |_| None)
+        } else {
+            crate::render::live_audio_event(onset, sample_rate, cps, samples, |_| None)
+        }
     }
 
     /// Gives each event of a live window the plugin chain of its note, in

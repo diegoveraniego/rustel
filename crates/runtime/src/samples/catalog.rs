@@ -1192,9 +1192,24 @@ impl SampleLibrary {
                 }
             }
             if !revoked_keys.is_empty() {
-                let mut fonts = self.shared.fonts.write().expect("font table");
-                for key in revoked_keys {
-                    fonts.remove(&key);
+                let mut revoked_ids: Vec<SampleId> = Vec::new();
+                {
+                    let mut fonts = self.shared.fonts.write().expect("font table");
+                    for key in revoked_keys {
+                        if let Some(FontState::Ready(zones)) = fonts.remove(&key) {
+                            revoked_ids.extend(zones.iter().map(|zone| zone.id));
+                        }
+                    }
+                }
+                if !revoked_ids.is_empty() {
+                    let revoked_set: HashSet<SampleId> = revoked_ids.into_iter().collect();
+                    let mut ready = self.shared.ready.lock().expect("ready samples");
+                    for id in &revoked_set {
+                        if let Some(slot) = ready.identities.get_mut(id.0 as usize) {
+                            *slot = DecodedIdentity::Forgotten;
+                        }
+                    }
+                    ready.samples.retain(|(id, _)| !revoked_set.contains(id));
                 }
             }
         }

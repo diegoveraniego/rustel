@@ -359,6 +359,13 @@ impl StudioEngine {
     /// again: each ask copies its notes past the takeover, and typing in the
     /// editor would copy them at each key.
     pub(super) fn hear_held_keys_now(&mut self) {
+        if self
+            .live
+            .as_ref()
+            .is_none_or(|live| live.initial_start_generation.is_some())
+        {
+            return;
+        }
         let Some(keys) = self.session.held_keys() else {
             return;
         };

@@ -334,10 +334,7 @@ impl ManifestContext {
                 .source_tables
                 .lock()
                 .expect("samples source tables");
-            if let Ok(quoted) = serde_json::to_string(spec) {
-                tables.brought.insert(quoted, names.clone());
-            }
-            tables.brought.insert(spec.to_owned(), names);
+            tables.record_brought(spec, names);
         }
         custom.extend(staged);
         *self

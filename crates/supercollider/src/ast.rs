@@ -45,6 +45,7 @@ pub enum BinOp {
     ProxyChain,
     Range,
     Coalesce,
+    CoalesceCall,
     At,
     Eq,
     Neq,

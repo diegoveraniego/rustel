@@ -141,13 +141,16 @@ impl EffectPolicy {
     pub(super) const SUPERCOLLIDER: u16 = 1 << 8;
     #[cfg(not(feature = "supercollider"))]
     const SUPERCOLLIDER: u16 = 0;
+    pub(super) const WEBSOCKET: u16 = 1 << 9;
+    pub(super) const SOUNDFONT: u16 = 1 << 10;
     #[cfg(feature = "hydra")]
     const HYDRA_BIT: u16 = Self::HYDRA;
     #[cfg(not(feature = "hydra"))]
     const HYDRA_BIT: u16 = 0;
     /// Marks the policy of text from a shared session, so a refusal says why.
     const SHARED_MARK: u16 = 1 << 15;
-    const SETUP_BITS: u16 = Self::SAMPLES | Self::PRELOAD | Self::CSOUND | Self::SUPERCOLLIDER;
+    const SETUP_BITS: u16 =
+        Self::SAMPLES | Self::PRELOAD | Self::CSOUND | Self::SUPERCOLLIDER | Self::SOUNDFONT;
     const SCORE_BITS: u16 = Self::SAMPLES
         | Self::PRELOAD
         | Self::TEMPO
@@ -156,7 +159,9 @@ impl EffectPolicy {
         | Self::CSOUND
         | Self::THEME
         | Self::HYDRA_BIT
-        | Self::SUPERCOLLIDER;
+        | Self::SUPERCOLLIDER
+        | Self::WEBSOCKET
+        | Self::SOUNDFONT;
     pub(super) const SETUP: Self = Self(Self::SETUP_BITS);
     pub(super) const SCORE: Self = Self(Self::SCORE_BITS);
     /// A score from a shared session, which anyone in it can write: it

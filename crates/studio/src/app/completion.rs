@@ -388,20 +388,63 @@ impl App {
         // string holds several names and only the one under the caret is
         // the question.
         if role.is_some_and(StringRole::whole_string) {
-            let mut close = inside;
             let bytes = source.as_bytes();
-            while close < bytes.len() && bytes[close] != b'\n' {
-                if bytes[close] == quote && bytes[close - 1] != b'\\' {
-                    break;
+            let (start, close, typed) = if language == Language::Mondo {
+                let mut start = inside;
+                while start < bytes.len() && matches!(bytes[start], b' ' | b'\t') {
+                    start += 1;
                 }
-                close += 1;
-            }
+                if let Some(&open) = bytes.get(start).filter(|byte| matches!(byte, b'"' | b'\'')) {
+                    let inner = start + 1;
+                    let mut close = inner;
+                    while close < bytes.len() && bytes[close] != b'\n' && bytes[close] != open {
+                        close += 1;
+                    }
+                    if start < caret.0 {
+                        if caret.0 > close {
+                            return None;
+                        }
+                        (inner, close, source[inner..close].trim().to_owned())
+                    } else {
+                        let end = if bytes.get(close) == Some(&open) {
+                            close + 1
+                        } else {
+                            close
+                        };
+                        (start, end, source[inner..close].trim().to_owned())
+                    }
+                } else {
+                    let mut close = start;
+                    while close < bytes.len()
+                        && !matches!(bytes[close], b'#' | b'$' | b')' | b']' | b'}' | b'\n')
+                    {
+                        close += 1;
+                    }
+                    while close > start && matches!(bytes[close - 1], b' ' | b'\t') {
+                        close -= 1;
+                    }
+                    if start == close {
+                        let at = start.min(caret.0);
+                        (at, at, String::new())
+                    } else {
+                        (start, close, source[start..close].trim().to_owned())
+                    }
+                }
+            } else {
+                let mut close = inside;
+                while close < bytes.len() && bytes[close] != b'\n' {
+                    if bytes[close] == quote && bytes[close - 1] != b'\\' {
+                        break;
+                    }
+                    close += 1;
+                }
+                (inside, close, source[inside..close].trim().to_owned())
+            };
             // And the query is the whole name too, not the word the caret
             // happens to be in: searching a port list for `MIDI` because
             // that was the middle word of the old name is not the question
             // anyone was asking.
-            let typed = source[inside..close].trim().to_owned();
-            return Some((callee, typed, ByteOffset(inside)..ByteOffset(close)));
+            return Some((callee, typed, ByteOffset(start)..ByteOffset(close)));
         }
         let range = ByteOffset(inside + from)..ByteOffset(to);
         Some((callee, prefix, range))
@@ -617,7 +660,20 @@ impl App {
         };
         let panel = self.list_panel_for(&callee, query)?;
         self.reference_anchor = None;
+        let quote_mondo = self.scenes.current().language() == Language::Mondo
+            && self
+                .string_role(&callee)
+                .is_some_and(StringRole::whole_string)
+            && !range.start.0.checked_sub(1).is_some_and(|at| {
+                matches!(
+                    self.editor().source().as_bytes().get(at),
+                    Some(b'"' | b'\'')
+                )
+            });
         self.anchor_reference(&word, range);
+        if quote_mondo && let Some(anchor) = self.reference_anchor.as_mut() {
+            anchor.landing = Landing::Quoted;
+        }
         // A plugin name or preset written as a bare word takes its quotes
         // with the pick: a name may have a space, and Tidal reads a bare
         // word as a variable.
@@ -1150,10 +1206,12 @@ fn mondo_argument(source: &str, caret: usize) -> Option<(String, usize)> {
 fn word_ending(text: &str) -> Option<String> {
     let text = text.trim_end();
     let start = text
-        .rfind(|character: char| {
+        .char_indices()
+        .rev()
+        .find(|&(_, character)| {
             !(character.is_ascii_alphanumeric() || matches!(character, '_' | '\''))
         })
-        .map_or(0, |at| at + 1);
+        .map_or(0, |(at, character)| at + character.len_utf8());
     let name = &text[start..];
     name.starts_with(|character: char| character.is_ascii_alphabetic())
         .then(|| name.to_owned())
@@ -3198,6 +3256,86 @@ mod tests {
                 assert_eq!(callee, "lfo", "the completion falls back to the callee");
                 assert_eq!(prefix, "si", "the token under the caret survives");
             }
+        }
+
+        #[test]
+        fn word_ending_respects_utf8_boundaries() {
+            use super::super::word_ending;
+
+            assert_eq!(word_ending("λ "), None);
+            assert_eq!(word_ending("-- café "), None);
+            assert_eq!(word_ending("🎵"), None);
+            assert_eq!(word_ending("λs"), Some("s".to_owned()));
+            assert_eq!(word_ending("  d1' "), Some("d1'".to_owned()));
+        }
+
+        #[test]
+        fn mondo_whole_string_completion_keeps_spaces_and_stops_at_delimiters() {
+            use super::super::Landing;
+            use crate::devices::{DeviceEntry, DeviceInventory};
+
+            let directory = tempfile::tempdir().expect("temp dir");
+            let mut app = app_over(directory.path());
+            app.set_scene_language(Language::Mondo);
+            app.devices.install_for_tests(DeviceInventory {
+                midi_outputs: vec![DeviceEntry {
+                    name: "IAC Driver".to_owned(),
+                    id: String::new(),
+                    detail: String::new(),
+                    is_default: false,
+                }],
+                ..DeviceInventory::default()
+            });
+
+            let probe = |app: &mut App, marked: &str| {
+                let caret = marked.find('|').expect("caret");
+                app.dispatch_editor(Command::SelectAll).expect("select all");
+                app.dispatch_editor(Command::InsertText(marked.replace('|', "")))
+                    .expect("seed");
+                app.editor_mut()
+                    .set_selection(Selection::caret(ByteOffset(caret)))
+                    .expect("caret");
+                app.string_completion_at_caret()
+                    .map(|(callee, query, range)| {
+                        let source = app.editor().source();
+                        (callee, query, source[range.start.0..range.end.0].to_owned())
+                    })
+            };
+
+            assert_eq!(
+                probe(&mut app, "note c3 # midi IAC| # gain 0.5"),
+                Some(("midi".into(), "IAC".into(), "IAC".into()))
+            );
+            assert!(app.open_string_completion());
+            assert_eq!(
+                app.reference_anchor.as_ref().map(|anchor| anchor.landing),
+                Some(Landing::Quoted)
+            );
+            app.insert_reference_name("IAC Driver".into())
+                .expect("insert port");
+            assert_eq!(
+                app.editor().source(),
+                "note c3 # midi \"IAC Driver\" # gain 0.5"
+            );
+
+            assert_eq!(
+                probe(&mut app, "note c3 # midi | # gain 0.5"),
+                Some(("midi".into(), String::new(), String::new()))
+            );
+            assert_eq!(
+                probe(&mut app, "(note c3 # midi IAC Driver|)"),
+                Some(("midi".into(), "IAC Driver".into(), "IAC Driver".into()))
+            );
+            assert_eq!(
+                probe(&mut app, "note c3 # midi \"IAC |Driver\" # gain 0.5"),
+                Some(("midi".into(), "IAC Driver".into(), "IAC Driver".into()))
+            );
+            assert!(app.open_string_completion());
+            assert_eq!(
+                app.reference_anchor.as_ref().map(|anchor| anchor.landing),
+                Some(Landing::Bare)
+            );
+            assert_eq!(probe(&mut app, "note c3 # midi \"IAC Driver\" |"), None);
         }
     }
 }

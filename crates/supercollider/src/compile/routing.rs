@@ -79,12 +79,23 @@ impl ProgramCompiler {
             };
             let (ch_str, src_name) = rest.split_once('_')?;
             let ch = ch_str.parse::<usize>().ok()?;
+            if ch >= 16 {
+                return None;
+            }
             Some((is_control, ch, src_name.to_owned()))
         };
 
-        let mut allocated_buses: HashMap<(String, bool), usize> = HashMap::new();
+        let mut allocated_buses: HashMap<(String, bool), (usize, usize)> = HashMap::new();
         let mut bus_channels_needed: BTreeMap<(String, bool), usize> = BTreeMap::new();
         let mut consumer_deps: Vec<(Option<String>, String)> = Vec::new();
+        let mut inline_deps: Vec<(usize, String)> = Vec::new();
+        let mut active_ndefs: BTreeSet<String> = self
+            .jit
+            .ndefs
+            .values()
+            .filter(|e| e.playing)
+            .map(|e| e.name.clone())
+            .collect();
 
         // Pass 1: discover every `(src_name, is_control)` referenced and max channel count
         // in deterministic sorted order.
@@ -104,13 +115,13 @@ impl ProgramCompiler {
                         let entry = bus_channels_needed
                             .entry((src_name.clone(), is_ctrl))
                             .or_insert(1);
-                        *entry = (*entry).max(ch + 1);
+                        *entry = (*entry).max(ch.saturating_add(1));
                         consumer_deps.push((Some(consumer_name.clone()), src_name));
                     }
                 }
             }
         }
-        for spec in &self.inline_persistent {
+        for (idx, spec) in self.inline_persistent.iter().enumerate() {
             for node in &spec.graph.nodes {
                 if let UgenOp::Param { name, .. } = &node.op
                     && let Some((is_ctrl, ch, src_name)) = parse_ndef_marker(name)
@@ -118,31 +129,48 @@ impl ProgramCompiler {
                     let entry = bus_channels_needed
                         .entry((src_name.clone(), is_ctrl))
                         .or_insert(1);
-                    *entry = (*entry).max(ch + 1);
+                    *entry = (*entry).max(ch.saturating_add(1));
+                    active_ndefs.insert(src_name.clone());
+                    inline_deps.push((idx, src_name.clone()));
                     consumer_deps.push((None, src_name));
+                }
+            }
+        }
+        // Only activate referenced source `Ndef`s that feed a playing consumer.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (consumer_opt, src_name) in &consumer_deps {
+                if let Some(consumer_name) = consumer_opt
+                    && active_ndefs.contains(consumer_name)
+                    && active_ndefs.insert(src_name.clone())
+                {
+                    changed = true;
                 }
             }
         }
 
         // Pass 2: allocate buses deterministically and attach `OutBus` writers to each source `Ndef`.
         for ((src_name, is_ctrl), ch_count) in bus_channels_needed {
-            let bus_idx = if is_ctrl {
-                self.server.alloc_control_bus(ch_count.clamp(1, 16)).index
+            let bus = if is_ctrl {
+                self.server.alloc_control_bus(ch_count.clamp(1, 16))
             } else {
-                self.server.alloc_audio_bus(ch_count.clamp(1, 2)).index
+                self.server.alloc_audio_bus(ch_count.clamp(1, 2))
             };
-            allocated_buses.insert((src_name.clone(), is_ctrl), bus_idx);
+            allocated_buses.insert((src_name.clone(), is_ctrl), (bus.index, bus.channels));
 
             if let Some(entry) = self.jit.ndefs.get_mut(&src_name)
                 && let Some(graph) = &mut entry.graph
                 && !graph.outputs.is_empty()
             {
                 let was_playing = entry.playing;
-                entry.playing = true;
+                if active_ndefs.contains(&src_name) {
+                    entry.playing = true;
+                }
                 let outs = graph.outputs.clone();
-                if let Ok(b_node) = graph.push(Rate::Scalar, UgenOp::Const(bus_idx as f64)) {
+                if let Ok(b_node) = graph.push(Rate::Scalar, UgenOp::Const(bus.index as f64)) {
                     let rate = if is_ctrl { Rate::Control } else { Rate::Audio };
-                    for ch in 0..ch_count.min(16) {
+                    for ch in 0..bus.channels {
                         let out_id = outs[ch % outs.len()];
                         let _ = graph.push(
                             rate,
@@ -207,6 +235,29 @@ impl ProgramCompiler {
                 *indegree.entry(consumer_name.clone()).or_insert(0) += 1;
             }
         }
+        // Include `<>>` bus-routing edges so multi-hop and fan-out/fan-in chains order transitively.
+        for src_name in &ndef_names {
+            let Some(out_bus) = self.jit.ndefs.get(src_name).and_then(|e| e.routed_out_bus) else {
+                continue;
+            };
+            for dst_name in &ndef_names {
+                if dst_name == src_name {
+                    continue;
+                }
+                if self
+                    .jit
+                    .ndefs
+                    .get(dst_name)
+                    .is_some_and(|e| e.routed_in_bus == Some(out_bus))
+                    && adj
+                        .entry(src_name.clone())
+                        .or_default()
+                        .insert(dst_name.clone())
+                {
+                    *indegree.entry(dst_name.clone()).or_insert(0) += 1;
+                }
+            }
+        }
         if !adj.is_empty() {
             let mut ready: VecDeque<String> = indegree
                 .iter()
@@ -243,17 +294,33 @@ impl ProgramCompiler {
             }
         }
 
+        // Raise inline `{ ... }.play` consumers above every `Ndef` they read so `Ndef.ar/kr`
+        // runs before the inline node in the same audio sample.
+        for (idx, src_name) in inline_deps {
+            if let Some(src) = self.jit.ndefs.get(&src_name) {
+                let min_order = NDEF_ORDER_BASE
+                    .saturating_add(src.order)
+                    .saturating_add(10)
+                    .saturating_add(idx as i32);
+                if let Some(spec) = self.inline_persistent.get_mut(idx)
+                    && spec.order < min_order
+                {
+                    spec.order = min_order;
+                }
+            }
+        }
+
         // Pass 3: rewrite all `__ndef_kr_*` / `__ndef_ar_*` placeholder params to `UgenOp::InBus`.
         let rewrite_graph = |graph: &mut SynthGraph| {
             for node in &mut graph.nodes {
                 if let UgenOp::Param { name, .. } = &node.op
                     && let Some((is_ctrl, ch, src_name)) = parse_ndef_marker(name)
-                    && let Some(&bus_idx) = allocated_buses.get(&(src_name, is_ctrl))
+                    && let Some(&(bus_idx, bus_ch)) = allocated_buses.get(&(src_name, is_ctrl))
                 {
                     node.rate = if is_ctrl { Rate::Control } else { Rate::Audio };
                     node.op = UgenOp::InBus {
                         bus: bus_idx,
-                        channel: ch,
+                        channel: ch.min(bus_ch.saturating_sub(1)),
                         is_control: is_ctrl,
                     };
                 }

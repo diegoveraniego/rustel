@@ -192,6 +192,8 @@ impl<'r> GraphBuilder<'r> {
             }
             "Hilbert" => {
                 let input = self.arg_or_const(args, 0, "in", 0.0, span)?;
+                let mul = self.arg_or_const(args, 1, "mul", 1.0, span)?;
+                let add = self.arg_or_const(args, 2, "add", 0.0, span)?;
                 let src = input.first();
                 let real = self.push(
                     rate,
@@ -209,19 +211,22 @@ impl<'r> GraphBuilder<'r> {
                     },
                     span,
                 )?;
-                Ok(Signal::Multi(vec![real, imag]))
+                self.apply_mul_add(Signal::Multi(vec![real, imag]), mul, add, span)
             }
             "Slew" => {
                 let input = self.arg_or_const(args, 0, "in", 0.0, span)?;
                 let up = self.arg_or_const(args, 1, "up", 1.0, span)?;
                 let dn = self.arg_or_const(args, 2, "dn", 1.0, span)?;
+                let mul = self.arg_or_const(args, 3, "mul", 1.0, span)?;
+                let add = self.arg_or_const(args, 4, "add", 0.0, span)?;
                 let u = up.first();
                 let d = dn.first();
-                self.map_unary_at(&input, rate, span, |i| UgenOp::Slew {
+                let sig = self.map_unary_at(&input, rate, span, |i| UgenOp::Slew {
                     input: i,
                     up: u,
                     down: d,
-                })
+                })?;
+                self.apply_mul_add(sig, mul, add, span)
             }
 
             // --- Triggers, Envelopes, Clocks, Demand ---
@@ -394,12 +399,14 @@ impl<'r> GraphBuilder<'r> {
             }
             "RunningSum" => {
                 let input = self.arg_or_const(args, 0, "in", 0.0, span)?;
-                let numsamp = args
-                    .get(1)
-                    .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                    .unwrap_or(40.0)
-                    .round()
-                    .clamp(1.0, 65_536.0) as usize;
+                let numsamp = clamp_count(
+                    args.get(1)
+                        .and_then(|a| self.eval_const_num_in_graph(&a.value))
+                        .unwrap_or(40.0),
+                    1,
+                    65_536,
+                    40,
+                );
                 self.map_unary_at(&input, rate, span, |i| UgenOp::RunningSum {
                     input: i,
                     num_samples: numsamp,
@@ -462,43 +469,58 @@ impl<'r> GraphBuilder<'r> {
             "Decay" => {
                 let input = self.arg_or_const(args, 0, "in", 0.0, span)?;
                 let decay = self.arg_or_const(args, 1, "decayTime", 1.0, span)?;
-                self.map_binary_at(&input, &decay, rate, span, |i, d| UgenOp::Decay {
+                let mul = self.arg_or_const(args, 2, "mul", 1.0, span)?;
+                let add = self.arg_or_const(args, 3, "add", 0.0, span)?;
+                let sig = self.map_binary_at(&input, &decay, rate, span, |i, d| UgenOp::Decay {
                     input: i,
                     decay: d,
-                })
+                })?;
+                self.apply_mul_add(sig, mul, add, span)
             }
             "Decay2" => {
                 let input = self.arg_or_const(args, 0, "in", 0.0, span)?;
                 let attack = self.arg_or_const(args, 1, "attackTime", 0.01, span)?;
                 let decay = self.arg_or_const(args, 2, "decayTime", 1.0, span)?;
+                let mul = self.arg_or_const(args, 3, "mul", 1.0, span)?;
+                let add = self.arg_or_const(args, 4, "add", 0.0, span)?;
                 let a = attack.first();
                 let d = decay.first();
-                self.map_unary_at(&input, rate, span, |i| UgenOp::Decay2 {
+                let sig = self.map_unary_at(&input, rate, span, |i| UgenOp::Decay2 {
                     input: i,
                     attack: a,
                     decay: d,
-                })
+                })?;
+                self.apply_mul_add(sig, mul, add, span)
             }
             "Line" | "XLine" => {
-                let start = self.arg_or_const(args, 0, "start", 0.0, span)?;
-                let end = self.arg_or_const(args, 1, "end", 1.0, span)?;
+                let is_exp = class == "XLine";
+                let start =
+                    self.arg_or_const(args, 0, "start", if is_exp { 1.0 } else { 0.0 }, span)?;
+                let end =
+                    self.arg_or_const(args, 1, "end", if is_exp { 2.0 } else { 1.0 }, span)?;
                 let dur = self.arg_or_const(args, 2, "dur", 1.0, span)?;
-                let done_action = find_arg(args, 5, "doneAction")
-                    .and_then(|e| self.eval_const_num_in_graph(e))
-                    .unwrap_or(0.0)
-                    .clamp(0.0, 14.0) as u8;
+                let mul = self.arg_or_const(args, 3, "mul", 1.0, span)?;
+                let add = self.arg_or_const(args, 4, "add", 0.0, span)?;
+                let done_action = clamp_count(
+                    find_arg(args, 5, "doneAction")
+                        .and_then(|e| self.eval_const_num_in_graph(e))
+                        .unwrap_or(0.0),
+                    0,
+                    14,
+                    0,
+                ) as u8;
                 let id = self.push(
                     rate,
                     UgenOp::Line {
                         start: start.first(),
                         end: end.first(),
                         dur: dur.first(),
-                        exp: class == "XLine",
+                        exp: is_exp,
                         done_action,
                     },
                     span,
                 )?;
-                Ok(Signal::Mono(id))
+                self.apply_mul_add(Signal::Mono(id), mul, add, span)
             }
             "LinExp" | "LinLin" => {
                 let input = self.arg_or_const(args, 0, "in", 0.0, span)?;
@@ -553,7 +575,7 @@ impl<'r> GraphBuilder<'r> {
                     let id = self.push(rate, make_op(inp[0], dl[0], dh[0]), span)?;
                     Ok(Signal::Mono(id))
                 } else {
-                    let mut out = Vec::with_capacity(n);
+                    let mut out = Vec::with_capacity(n.min(crate::ugen::MAX_GRAPH_NODES));
                     for i in 0..n {
                         out.push(self.push(
                             rate,
@@ -567,9 +589,15 @@ impl<'r> GraphBuilder<'r> {
             "EnvGen" => {
                 let ev = if let Some(env_arg) = args.first() {
                     if let Some(name) = ident_name(&env_arg.value)
-                        && let Some(GraphVal::Env(s)) = self.locals.get(name)
+                        && let Some(GraphVal::Env(s)) = self.lookup_var(name, env_arg.span)?
                     {
-                        (**s).clone()
+                        *s
+                    } else if let ExprKind::EnvVar(name) = &env_arg.value.kind
+                        && let Some(GraphVal::Env(s)) = self
+                            .lookup_var(&format!("~{name}"), env_arg.span)?
+                            .or(self.lookup_var(name, env_arg.span)?)
+                    {
+                        *s
                     } else if is_env_expr(&env_arg.value) {
                         *EnvVal::new(self.parse_env_shape_in_graph(&env_arg.value)?)
                     } else if let Ok(GraphVal::Env(s)) = self.eval_val(&env_arg.value) {
@@ -585,22 +613,28 @@ impl<'r> GraphBuilder<'r> {
                         curve: EnvCurve::Numeric(-4.0),
                     })
                 };
-                let gate = find_arg(args, 1, "gate")
-                    .map(|e| self.eval_expr(e).map(|s| s.first()))
-                    .transpose()?;
+                let gate = match find_arg(args, 1, "gate") {
+                    Some(e) => self.eval_optional_signal(e)?,
+                    None => None,
+                };
                 let level_scale = self.arg_or_const(args, 2, "levelScale", 1.0, span)?;
                 let level_bias = self.arg_or_const(args, 3, "levelBias", 0.0, span)?;
-                let time_scale = find_arg(args, 4, "timeScale")
-                    .map(|e| self.eval_expr(e).map(|s| s.first()))
-                    .transpose()?;
-                let done_action = find_arg(args, 5, "doneAction")
-                    .and_then(|e| self.eval_const_num_in_graph(e))
-                    .unwrap_or(0.0)
-                    .clamp(0.0, 14.0) as u8;
+                let time_scale = match find_arg(args, 4, "timeScale") {
+                    Some(e) => self.eval_optional_signal(e)?,
+                    None => None,
+                };
+                let done_action = clamp_count(
+                    find_arg(args, 5, "doneAction")
+                        .and_then(|e| self.eval_const_num_in_graph(e))
+                        .unwrap_or(0.0),
+                    0,
+                    14,
+                    0,
+                ) as u8;
                 let id = self.push(
                     rate,
                     UgenOp::EnvGen {
-                        shape: Box::new(ev.shape),
+                        shape: ev.shape,
                         gate,
                         time_scale,
                         done_action,
@@ -657,9 +691,11 @@ impl<'r> GraphBuilder<'r> {
             "Trig" | "Trig1" => {
                 let input = self.arg_or_const(args, 0, "in", 0.0, span)?;
                 let dur = self.arg_or_const(args, 1, "dur", 0.1, span)?;
+                let latch_amp = class == "Trig";
                 self.map_binary_at(&input, &dur, rate, span, |i, d| UgenOp::Trig {
                     input: i,
                     dur: d,
+                    latch_amp,
                 })
             }
             "Stepper" => {
@@ -668,7 +704,10 @@ impl<'r> GraphBuilder<'r> {
                 let min = self.arg_or_const(args, 2, "min", 0.0, span)?;
                 let max = self.arg_or_const(args, 3, "max", 7.0, span)?;
                 let step = self.arg_or_const(args, 4, "step", 1.0, span)?;
-                let resetval = self.arg_or_const(args, 5, "resetval", 0.0, span)?;
+                let resetval = match find_arg(args, 5, "resetval") {
+                    Some(e) => self.eval_optional_signal(e)?.unwrap_or_else(|| min.first()),
+                    None => min.first(),
+                };
                 let id = self.push(
                     rate,
                     UgenOp::Stepper {
@@ -677,7 +716,7 @@ impl<'r> GraphBuilder<'r> {
                         min: min.first(),
                         max: max.first(),
                         step: step.first(),
-                        resetval: resetval.first(),
+                        resetval,
                     },
                     span,
                 )?;
@@ -702,13 +741,34 @@ impl<'r> GraphBuilder<'r> {
             "Demand" => {
                 let trig = self.arg_or_const(args, 0, "trig", 0.0, span)?;
                 let reset = self.arg_or_const(args, 1, "reset", 0.0, span)?;
-                let spec = args
-                    .get(2)
-                    .map(|a| self.extract_demand_spec(&a.value))
-                    .unwrap_or(DemandSpec::Seq {
+                if let Some(a) = args.get(2)
+                    && let ExprKind::Array(items) = &a.value.kind
+                {
+                    let mut chs = Vec::with_capacity(items.len().min(MAX_DUP_VOICES));
+                    for item in items.iter().take(MAX_DUP_VOICES) {
+                        let spec = checked_demand(self.extract_demand_spec(item, 0)?, item.span)?;
+                        chs.push(self.push(
+                            rate,
+                            UgenOp::Demand {
+                                trig: trig.first(),
+                                reset: reset.first(),
+                                spec,
+                            },
+                            span,
+                        )?);
+                    }
+                    return Ok(match Signal::from_ids(chs) {
+                        Some(s) => s,
+                        None => Signal::Mono(self.push_const(0.0, span)?),
+                    });
+                }
+                let spec = match args.get(2) {
+                    Some(a) => checked_demand(self.extract_demand_spec(&a.value, 0)?, span)?,
+                    None => Arc::new(DemandSpec::Seq {
                         values: vec![0.0],
                         repeats: usize::MAX,
-                    });
+                    }),
+                };
                 let id = self.push(
                     rate,
                     UgenOp::Demand {
@@ -721,21 +781,29 @@ impl<'r> GraphBuilder<'r> {
                 Ok(Signal::Mono(id))
             }
             "Duty" | "TDuty" => {
-                let dur_spec = args
-                    .first()
-                    .map(|a| self.extract_demand_spec(&a.value))
-                    .unwrap_or(DemandSpec::Seq {
+                let dur_spec = match args.first() {
+                    Some(a) => checked_demand(self.extract_demand_spec(&a.value, 0)?, span)?,
+                    None => Arc::new(DemandSpec::Seq {
                         values: vec![1.0],
                         repeats: usize::MAX,
-                    });
+                    }),
+                };
                 let reset = self.arg_or_const(args, 1, "reset", 0.0, span)?;
-                let level_spec = args
-                    .get(2)
-                    .map(|a| self.extract_demand_spec(&a.value))
-                    .unwrap_or(DemandSpec::Seq {
+                let level_spec = match args.get(2) {
+                    Some(a) => checked_demand(self.extract_demand_spec(&a.value, 0)?, span)?,
+                    None => Arc::new(DemandSpec::Seq {
                         values: vec![1.0],
                         repeats: usize::MAX,
-                    });
+                    }),
+                };
+                let done_action = clamp_count(
+                    find_arg(args, 3, "doneAction")
+                        .and_then(|e| self.eval_const_num_in_graph(e))
+                        .unwrap_or(0.0),
+                    0,
+                    14,
+                    0,
+                ) as u8;
                 let id = self.push(
                     rate,
                     UgenOp::Duty {
@@ -743,6 +811,7 @@ impl<'r> GraphBuilder<'r> {
                         level_spec,
                         reset: reset.first(),
                         trigger_mode: class == "TDuty",
+                        done_action,
                     },
                     span,
                 )?;
@@ -805,10 +874,14 @@ impl<'r> GraphBuilder<'r> {
             // --- Buffer UGens ---
             "PlayBuf" => {
                 // `PlayBuf.ar(numChannels, bufnum, rate, trigger, startPos, loop, doneAction)`
-                let num_ch = find_arg(args, 0, "numChannels")
-                    .and_then(|e| self.eval_const_num_in_graph(e))
-                    .unwrap_or(1.0)
-                    .clamp(1.0, 2.0) as usize;
+                let num_ch = clamp_count(
+                    find_arg(args, 0, "numChannels")
+                        .and_then(|e| self.eval_const_num_in_graph(e))
+                        .unwrap_or(1.0),
+                    1,
+                    2,
+                    1,
+                );
                 let bufnum = self.arg_or_const(args, 1, "bufnum", 0.0, span)?;
                 let p_rate = self.arg_or_const(args, 2, "rate", 1.0, span)?;
                 let trig = self.arg_or_const(args, 3, "trigger", 1.0, span)?;
@@ -838,10 +911,14 @@ impl<'r> GraphBuilder<'r> {
             }
             "BufRd" => {
                 // `BufRd.ar(numChannels, bufnum, phase, loop, interpolation)`
-                let num_ch = find_arg(args, 0, "numChannels")
-                    .and_then(|e| self.eval_const_num_in_graph(e))
-                    .unwrap_or(1.0)
-                    .clamp(1.0, 2.0) as usize;
+                let num_ch = clamp_count(
+                    find_arg(args, 0, "numChannels")
+                        .and_then(|e| self.eval_const_num_in_graph(e))
+                        .unwrap_or(1.0),
+                    1,
+                    2,
+                    1,
+                );
                 let bufnum = self.arg_or_const(args, 1, "bufnum", 0.0, span)?;
                 let phase = self.arg_or_const(args, 2, "phase", 0.0, span)?;
                 let loop_flag = self.arg_or_const(args, 3, "loop", 1.0, span)?;
@@ -911,7 +988,7 @@ impl<'r> GraphBuilder<'r> {
             "BufFrames" => {
                 let bufnum = self.arg_or_const(args, 0, "bufnum", 0.0, span)?;
                 let id = self.push(
-                    Rate::Scalar,
+                    rate,
                     UgenOp::BufFrames {
                         bufnum: bufnum.first(),
                     },
@@ -922,7 +999,7 @@ impl<'r> GraphBuilder<'r> {
             "BufRateScale" => {
                 let bufnum = self.arg_or_const(args, 0, "bufnum", 0.0, span)?;
                 let id = self.push(
-                    Rate::Scalar,
+                    rate,
                     UgenOp::BufRateScale {
                         bufnum: bufnum.first(),
                     },
@@ -933,7 +1010,7 @@ impl<'r> GraphBuilder<'r> {
             "BufDur" => {
                 let bufnum = self.arg_or_const(args, 0, "bufnum", 0.0, span)?;
                 let id = self.push(
-                    Rate::Scalar,
+                    rate,
                     UgenOp::BufDur {
                         bufnum: bufnum.first(),
                     },
@@ -944,7 +1021,7 @@ impl<'r> GraphBuilder<'r> {
             "BufSampleRate" => {
                 let bufnum = self.arg_or_const(args, 0, "bufnum", 0.0, span)?;
                 let id = self.push(
-                    Rate::Scalar,
+                    rate,
                     UgenOp::BufSampleRate {
                         bufnum: bufnum.first(),
                     },
@@ -1034,16 +1111,22 @@ impl<'r> GraphBuilder<'r> {
                 self.apply_mul_add(out, mul, add, span)
             }
             "LocalBuf" => {
-                let frames = args
-                    .first()
-                    .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                    .unwrap_or(2048.0)
-                    .clamp(16.0, 480_000.0) as usize;
-                let channels = args
-                    .get(1)
-                    .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                    .unwrap_or(1.0)
-                    .clamp(1.0, 2.0) as usize;
+                let frames = clamp_count(
+                    args.first()
+                        .and_then(|a| self.eval_const_num_in_graph(&a.value))
+                        .unwrap_or(2048.0),
+                    16,
+                    480_000,
+                    2048,
+                );
+                let channels = clamp_count(
+                    args.get(1)
+                        .and_then(|a| self.eval_const_num_in_graph(&a.value))
+                        .unwrap_or(1.0),
+                    1,
+                    2,
+                    1,
+                );
                 let bufnum = self.server.alloc_buffer(|id| BufferRequest::Alloc {
                     bufnum: id,
                     frames,

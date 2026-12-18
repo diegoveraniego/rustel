@@ -114,6 +114,35 @@ impl ScoreSampleAccess {
         self.local_root.is_none() && self.sources.is_empty()
     }
 
+    /// Narrow this policy for a score from a shared session: drop local disk
+    /// access, keep only HTTPS rules on [`BUILTIN_SOURCES`], and detach the
+    /// refused-source list so remote text cannot prompt the host for grants.
+    pub fn for_shared(&self) -> Self {
+        let sources: Arc<[SourceRule]> = self
+            .sources
+            .iter()
+            .filter(|rule| match rule {
+                SourceRule::Domain(domain) => BUILTIN_SOURCES.contains(&domain.as_str()),
+                SourceRule::Address { .. } => rule.url().is_some_and(|url| {
+                    url.scheme() == "https"
+                        && url.port().is_none()
+                        && !crate::sample_fetch::url_names_loopback(&url)
+                        && matches!(
+                            url.host(),
+                            Some(url::Host::Domain(host))
+                                if BUILTIN_SOURCES.contains(&host)
+                        )
+                }),
+            })
+            .cloned()
+            .collect();
+        Self {
+            local_root: None,
+            sources,
+            refused: RefusedSources::default(),
+        }
+    }
+
     pub(super) fn approve_remote(&self, raw: &str) -> Result<(Arc<str>, ScoreFetchAccess), String> {
         let parsed = sample_fetch::wire_url(raw)
             .map_err(|error| format!("samples() URL is invalid: {error}"))?;
@@ -566,6 +595,7 @@ pub fn is_local_folder_spec(spec: &str) -> bool {
     trimmed.to_ascii_lowercase().starts_with("file:")
         || matches!(read_source(trimmed, ""), SampleSource::LocalFolder(_))
         || source_is_local(trimmed)
+        || Url::parse(trimmed).is_ok_and(|url| crate::sample_fetch::url_names_loopback(&url))
 }
 
 /// Read a source string the way every caller needs it: spellings resolved

@@ -420,6 +420,7 @@ impl SampleLibrary {
                         None => (SoundOrigin::Score, None),
                     }
                 }
+                LookupLayer::CustomFont => (SoundOrigin::Score, None),
                 LookupLayer::Global(key) => {
                     let source_of = self.shared.global_source_of.read().expect("global sources");
                     (SoundOrigin::Global, source_of.get(key).cloned())
@@ -580,16 +581,40 @@ impl SampleLibrary {
     }
 
     fn visit_library_keys(&self, mut visit: impl FnMut(&str)) {
-        for key in self.custom.read().expect("custom banks").keys() {
+        // Snapshot keys and drop each read guard before invoking `visit` so
+        // callers such as `provenance_of` never re-acquire these locks
+        // recursively (which deadlocks on writer-preferring RwLocks).
+        let custom: Vec<String> = self
+            .custom
+            .read()
+            .expect("custom banks")
+            .keys()
+            .cloned()
+            .collect();
+        let global: Vec<String> = self
+            .global
+            .read()
+            .expect("global banks")
+            .keys()
+            .cloned()
+            .collect();
+        let defaults: Vec<String> = self
+            .banks
+            .read()
+            .expect("default banks")
+            .keys()
+            .cloned()
+            .collect();
+        for key in &custom {
             visit(key);
         }
-        for key in self.global.read().expect("global banks").keys() {
+        for key in &global {
             visit(key);
         }
         for key in self.gm.keys() {
             visit(key);
         }
-        for key in self.banks.read().expect("default banks").keys() {
+        for key in &defaults {
             visit(key);
         }
     }

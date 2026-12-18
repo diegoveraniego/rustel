@@ -613,11 +613,12 @@ fn call_load_soundfont<'js>(
     refusal: &RefCell<Option<String>>,
     loader: &RefCell<Option<Rc<SoundfontLoader>>>,
 ) -> rquickjs::Result<rquickjs::Value<'js>> {
-    if !policy.get().allows(EffectPolicy::SAMPLES) {
+    let current = policy.get();
+    if !current.allows(EffectPolicy::SOUNDFONT) {
         return Err(throw_effect_policy(
             ctx,
             refusal,
-            "loadSoundfont() is not allowed outside score or setup evaluation",
+            current.refusal("loadSoundfont() is not allowed outside score or setup evaluation"),
         ));
     }
     let Some(raw) = args.first() else {

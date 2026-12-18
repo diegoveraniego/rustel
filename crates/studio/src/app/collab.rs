@@ -908,7 +908,7 @@ impl App {
         if let Some(panel) = self.reference_panel.as_mut() {
             let mut changed = false;
             if panel.web_strudel_compat != caps.web_strudel_subset {
-                panel.web_strudel_compat = caps.web_strudel_subset;
+                panel.set_web_strudel_compat(caps.web_strudel_subset);
                 changed = true;
             }
             if panel.room_imports != room_imports {
@@ -1485,7 +1485,7 @@ impl App {
                 language,
                 subset,
             } => self.bind_room(id, &link, &text, language, subset),
-            CollabEvent::Subset(subset) => self.apply_room_subset(id, subset),
+            CollabEvent::Subset(subset) => self.apply_room_subset(id, subset, false),
             CollabEvent::Edits(edits) => self.apply_room_edits(id, edits),
             CollabEvent::Refused(reason) => {
                 self.log
@@ -1540,6 +1540,8 @@ impl App {
             return;
         }
         shared.sync = SceneSync::Bound { pushed: None };
+        shared.last_room_source = None;
+        shared.caret = None;
         if !scene.editor.history_is_shared() {
             scene.editor.share_history(true);
         }
@@ -1548,10 +1550,10 @@ impl App {
         }
         if edited {
             self.send_local(id);
-        } else {
-            self.take_room_text(id, text);
+        } else if !self.take_room_text(id, text) {
+            return;
         }
-        self.apply_room_subset(id, subset);
+        self.apply_room_subset(id, subset, true);
         let name = self
             .collab_sessions
             .get(&id)
@@ -1571,10 +1573,19 @@ impl App {
         }
     }
 
-    fn apply_room_subset(&mut self, id: SceneId, subset: CollabDialect) {
+    fn apply_room_subset(&mut self, id: SceneId, subset: CollabDialect, initial: bool) {
         if let Some(shared) = self.collab_sessions.get_mut(&id)
             && shared.dialect != subset
         {
+            // Never let a remote document write widen a strict Strudel room into Rustel after join.
+            if !initial
+                && matches!(
+                    (shared.dialect, subset),
+                    (CollabDialect::Strudel, CollabDialect::Rustel)
+                )
+            {
+                return;
+            }
             shared.dialect = subset;
             if id == self.scenes.current().id {
                 self.sync_reference_compat();
@@ -1633,10 +1644,11 @@ impl App {
 
     /// Replace the scene's text with the room's. The caret stays where it
     /// was when that is still a place in the text, else goes to the start.
-    fn take_room_text(&mut self, id: SceneId, text: &str) {
+    /// Returns `false` after leaving the session if the text could not load.
+    fn take_room_text(&mut self, id: SceneId, text: &str) -> bool {
         let moment = self.moment();
         let Some(scene) = self.scenes.get_mut(id) else {
-            return;
+            return false;
         };
         let length = scene.editor.document().len_bytes();
         let caret = scene.editor.primary_selection().head.0;
@@ -1660,14 +1672,14 @@ impl App {
             .is_err()
             && let Err(error) = scene.editor.apply_transaction(replace(0), moment)
         {
-            self.log.push(
-                LogLevel::Error,
-                "session",
-                format!("the session's text did not load: {error}"),
-            );
-            return;
+            let reason = format!("left the session because its text did not load: {error}");
+            self.log.push(LogLevel::Error, "session", reason.clone());
+            self.leave_collab_scene(id);
+            self.status = reason;
+            return false;
         }
         self.after_room_text(id);
+        true
     }
 
     /// The bookkeeping after the room changed the scene's text.
@@ -1679,11 +1691,13 @@ impl App {
         let _ = scene.editor.normalize_after_input();
         scene.dirty = true;
         let revision = scene.editor.revision();
-        // The room has this text: it came from there.
-        if let Some(shared) = self.collab_sessions.get_mut(&id)
-            && let SceneSync::Bound { pushed } = &mut shared.sync
-        {
-            *pushed = Some(revision);
+        // The room has this text: it came from there. Invalidate the cached
+        // caret because an equal-UTF-8 edit can still shift UTF-16 offsets.
+        if let Some(shared) = self.collab_sessions.get_mut(&id) {
+            shared.caret = None;
+            if let SceneSync::Bound { pushed } = &mut shared.sync {
+                *pushed = Some(revision);
+            }
         }
         self.invalidate_maps();
         self.rebuild_slider_spans();
@@ -1715,9 +1729,7 @@ impl App {
         };
         let text = scene.editor.source();
         let arrived = text.trim_end() == body.trim_end();
-        let shown = arrived
-            || body.trim() == PANIC
-            || (!body.trim().is_empty() && text.contains(body.as_str()));
+        let shown = arrived || body.trim() == PANIC || is_whole_line_slice(&text, body);
         if !shown {
             if heard_at.elapsed() >= TEXT_WAIT
                 && let Some((user, _, _)) = shared.heard.take()
@@ -1759,14 +1771,12 @@ impl App {
             request: LaunchRequest::default(),
             explicit: true,
             is_replay: false,
-            // Only the scene's own text is its file's: a panic's `silence`
-            // or a block someone played is not.
-            write_scene: arrived,
+            // A remote peer's evaluation never writes, renames, or switches the
+            // language of a local scene file.
+            write_scene: false,
             source_kind: FROM_THE_ROOM,
         };
-        if let PrebakePreparation::Ready(update) = self.prepare_prebakes_for_score(update) {
-            self.finish_score_update(update, false);
-        }
+        self.finish_score_update(update, false);
     }
 
     /// An evaluation this person made in a session's scene plays for
@@ -1785,6 +1795,9 @@ impl App {
             {
                 return;
             }
+            if !shared.session.publish_evaluation(source) {
+                return;
+            }
             shared.last_room_source = Some(source.to_owned());
             let (name, colour) = shared.session.me();
             let entry = ActivityEntry {
@@ -1794,9 +1807,24 @@ impl App {
                 text: format!("{name} ran the score"),
             };
             shared.push_activity(entry);
-            shared.session.publish_evaluation(source);
         }
     }
+}
+
+/// Whether `body` (trimmed of leading/trailing blank lines) matches a contiguous
+/// slice of whole lines in `text`, preventing interior-substring execution such
+/// as stripping a leading `//` comment marker.
+fn is_whole_line_slice(text: &str, body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let body_lines: Vec<&str> = trimmed.lines().collect();
+    let text_lines: Vec<&str> = text.lines().collect();
+    body_lines.len() <= text_lines.len()
+        && text_lines
+            .windows(body_lines.len())
+            .any(|window| window == body_lines.as_slice())
 }
 
 /// A person's colour as the room gives it, such as `#30bced`.
@@ -1900,8 +1928,12 @@ mod tests {
         fn redo(&mut self) -> Option<Vec<crate::collab::ByteEdit>> {
             None
         }
-        fn publish_evaluation(&mut self, body: &str) {
+        fn publish_evaluation(&mut self, body: &str) -> bool {
+            if !self.joined {
+                return false;
+            }
             self.published_evals.borrow_mut().push(body.to_owned());
+            true
         }
         fn leave(self: Box<Self>) {
             self.left.set(true);
@@ -3142,18 +3174,13 @@ mod tests {
             },
         });
         app.pump_collab();
-        assert!(app.deferred_score_update.is_some());
+        assert!(app.deferred_score_update.is_none());
         app.leave_current_collab_session();
         settle(&mut app);
 
         assert_eq!(
             app.prebake_rows()[PrebakeScope::Local.index()].verdict,
-            PrebakeVerdict::Applied
-        );
-        assert!(
-            app.evaluation_revisions
-                .get(&super::source_revision(score))
-                .is_none()
+            PrebakeVerdict::Unchecked
         );
         assert_eq!(app.scenes.current().editor.source(), score);
     }

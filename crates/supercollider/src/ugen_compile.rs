@@ -8,8 +8,9 @@ use crate::ast::{Arg, AssignTarget, BinOp, CompClause, Expr, ExprKind, Param, St
 use crate::lexer::{Diagnostic, Span};
 use crate::server::{BufferRequest, BusHandle, ServerState};
 use crate::ugen::{
-    BusOutMode, ChaosKind, DemandSpec, EnvCurve, EnvParam, EnvShape, KlankMode, Rate, SynthGraph,
-    UgenOp,
+    BusOutMode, ChaosKind, DemandSpec, EnvCurve, EnvParam, EnvShape, KlankMode, MAX_DEMAND_DEPTH,
+    MAX_DEMAND_NODES, MAX_DEMAND_TABLE_LEN, MAX_ENV_SEGMENTS, MAX_KLANK_MODES, MAX_SELECT_INPUTS,
+    Rate, SynthGraph, UgenOp,
 };
 
 use crate::compile::MAX_EVAL_VALUES;
@@ -20,8 +21,14 @@ pub(crate) const MAX_DUP_VOICES: usize = 256;
 const MAX_COMPOSE_DEPTH: usize = 6;
 /// Cap on recursive closure calls inside a UGen graph.
 const MAX_CLOSURE_CALL_DEPTH: usize = 32;
+/// Cap on recursive `eval_val` / literal-eval depth inside a UGen graph.
+const MAX_EVAL_DEPTH: usize = 64;
+/// Cap on structural nesting depth of a [`GraphVal`].
+const MAX_GRAPH_VAL_DEPTH: usize = 32;
 /// Cap on total list-comprehension iterations inside a single UGen graph.
 const MAX_LIST_COMP_ITERS: usize = 16_384;
+/// Cap on cumulative list-comprehension / value copies across a single UGen graph compile.
+const MAX_GRAPH_EVAL_BUDGET: usize = 262_144;
 
 /// Deterministic PRNG for compile-time `Rand`/`ExpRand`/`IRand`/`.coin`/`.choose`.
 #[derive(Clone, Debug)]
@@ -37,7 +44,7 @@ mod methods;
 mod processors;
 mod sources;
 
-use env::{circle_env_shape, delay_env_shape, rescale_env_shape};
+use env::{circle_env_shape, delay_env_shape, env_has_dynamic_levels, rescale_env_shape};
 
 impl DetRng {
     pub(crate) fn new() -> Self {
@@ -183,6 +190,8 @@ fn compile_ugen_block_inner(
             ctx.graph.outputs.push(zero);
         }
     }
+    let node_len = ctx.graph.nodes.len();
+    ctx.graph.outputs.retain(|&id| id < node_len);
 
     Ok(ctx.graph)
 }
@@ -219,14 +228,14 @@ impl Signal {
 
 #[derive(Clone, Debug)]
 struct EnvVal {
-    shape: EnvShape,
+    shape: Arc<EnvShape>,
     dyn_range: Option<(Signal, Signal, bool)>,
 }
 
 impl EnvVal {
     fn new(shape: EnvShape) -> Box<Self> {
         Box::new(Self {
-            shape,
+            shape: Arc::new(shape.clamp_segments()),
             dyn_range: None,
         })
     }
@@ -234,11 +243,12 @@ impl EnvVal {
 
 #[derive(Clone, Debug)]
 enum GraphVal {
+    Nil,
     Sig(Signal),
     Bool(bool),
     Str(String),
     Env(Box<EnvVal>),
-    Demand(Box<DemandSpec>),
+    Demand(Arc<DemandSpec>),
     List(Vec<GraphVal>),
     Closure {
         params: Arc<[Param]>,
@@ -248,49 +258,175 @@ enum GraphVal {
     Composed(Box<GraphVal>, Box<GraphVal>),
 }
 
+fn value_limit_err(span: Span) -> Diagnostic {
+    Diagnostic {
+        message: "supercollider: expression value limit exceeded".to_owned(),
+        offset: Some(span.start),
+    }
+}
+
+fn clamp_count(raw: f64, lo: usize, hi: usize, default: usize) -> usize {
+    if !raw.is_finite() {
+        default.clamp(lo, hi)
+    } else {
+        (raw.round().max(0.0).min(hi as f64) as usize).clamp(lo, hi)
+    }
+}
+
 fn graph_val_weight(val: &GraphVal) -> usize {
+    graph_val_weight_capped(val, MAX_EVAL_VALUES + 1, 0)
+}
+
+fn graph_val_weight_capped(val: &GraphVal, limit: usize, depth: usize) -> usize {
+    if limit == 0 || depth > MAX_GRAPH_VAL_DEPTH {
+        return limit.max(1);
+    }
     match val {
-        GraphVal::List(items) => items.iter().fold(1usize, |acc, item| {
-            acc.saturating_add(graph_val_weight(item))
-        }),
-        GraphVal::Composed(a, b) => 1usize
-            .saturating_add(graph_val_weight(a))
-            .saturating_add(graph_val_weight(b)),
+        GraphVal::Str(s) => (1usize.saturating_add(s.len() / 64)).min(limit),
+        GraphVal::Sig(Signal::Multi(ids)) => ids.len().max(1).min(limit),
+        GraphVal::Demand(spec) => spec.node_count_capped(limit.min(MAX_DEMAND_NODES + 1)),
+        GraphVal::Env(ev) => (1usize.saturating_add(ev.shape.segment_count())).min(limit),
+        GraphVal::Closure { env, .. } => (1usize.saturating_add(env.len().min(64))).min(limit),
+        GraphVal::List(items) => {
+            let mut total = 1usize;
+            for item in items {
+                if total >= limit {
+                    return limit;
+                }
+                total =
+                    total.saturating_add(graph_val_weight_capped(item, limit - total, depth + 1));
+            }
+            total.min(limit)
+        }
+        GraphVal::Composed(a, b) => {
+            let mut total = 1usize;
+            if total < limit {
+                total = total.saturating_add(graph_val_weight_capped(a, limit - total, depth + 1));
+            }
+            if total < limit {
+                total = total.saturating_add(graph_val_weight_capped(b, limit - total, depth + 1));
+            }
+            total.min(limit)
+        }
         _ => 1,
     }
 }
 
+fn graph_val_depth(val: &GraphVal) -> usize {
+    graph_val_depth_capped(val, MAX_GRAPH_VAL_DEPTH + 1)
+}
+
+fn graph_val_depth_capped(val: &GraphVal, limit: usize) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let sub = limit - 1;
+    let child = match val {
+        GraphVal::List(items) => {
+            let mut m = 0usize;
+            for item in items {
+                m = m.max(graph_val_depth_capped(item, sub));
+                if m >= sub {
+                    break;
+                }
+            }
+            m
+        }
+        GraphVal::Composed(a, b) => {
+            graph_val_depth_capped(a, sub).max(graph_val_depth_capped(b, sub))
+        }
+        GraphVal::Closure { env, .. } => {
+            let mut m = 0usize;
+            for v in env.values() {
+                m = m.max(graph_val_depth_capped(v, sub));
+                if m >= sub {
+                    break;
+                }
+            }
+            m
+        }
+        _ => 0,
+    };
+    (1 + child).min(limit)
+}
+
 fn checked_list(items: Vec<GraphVal>, span: Span) -> Result<GraphVal, Diagnostic> {
-    let total = items.iter().fold(1usize, |acc, item| {
-        acc.saturating_add(graph_val_weight(item))
-    });
-    if total > MAX_EVAL_VALUES {
-        return Err(Diagnostic {
-            message: "supercollider: expression value limit exceeded".to_owned(),
-            offset: Some(span.start),
-        });
+    let mut total = 1usize;
+    for item in &items {
+        total = total.saturating_add(graph_val_weight(item));
+        if total > MAX_EVAL_VALUES {
+            return Err(value_limit_err(span));
+        }
+        if graph_val_depth(item) >= MAX_GRAPH_VAL_DEPTH {
+            return Err(Diagnostic {
+                message: "supercollider: value nesting depth limit exceeded".to_owned(),
+                offset: Some(span.start),
+            });
+        }
     }
     Ok(GraphVal::List(items))
 }
 
+fn checked_composed(a: GraphVal, b: GraphVal, span: Span) -> Result<GraphVal, Diagnostic> {
+    let total = 1usize
+        .saturating_add(graph_val_weight(&a))
+        .saturating_add(graph_val_weight(&b));
+    if total > MAX_EVAL_VALUES {
+        return Err(value_limit_err(span));
+    }
+    if graph_val_depth(&a).max(graph_val_depth(&b)) >= MAX_GRAPH_VAL_DEPTH {
+        return Err(Diagnostic {
+            message: "supercollider: value nesting depth limit exceeded".to_owned(),
+            offset: Some(span.start),
+        });
+    }
+    Ok(GraphVal::Composed(Box::new(a), Box::new(b)))
+}
+
+fn checked_demand(spec: DemandSpec, span: Span) -> Result<Arc<DemandSpec>, Diagnostic> {
+    if spec.depth_capped(MAX_DEMAND_DEPTH + 1) > MAX_DEMAND_DEPTH {
+        return Err(Diagnostic {
+            message: "supercollider: Demand nesting depth limit exceeded".to_owned(),
+            offset: Some(span.start),
+        });
+    }
+    if spec.node_count_capped(MAX_DEMAND_NODES + 1) > MAX_DEMAND_NODES {
+        return Err(Diagnostic {
+            message: "supercollider: Demand graph exceeds size limit".to_owned(),
+            offset: Some(span.start),
+        });
+    }
+    Ok(Arc::new(spec))
+}
+
 impl GraphVal {
     fn into_signal(self) -> Option<Signal> {
+        self.into_signal_depth(0)
+    }
+
+    fn into_signal_depth(self, depth: usize) -> Option<Signal> {
+        if depth > MAX_GRAPH_VAL_DEPTH {
+            return None;
+        }
         match self {
-            GraphVal::Sig(s) => Some(s),
+            GraphVal::Sig(Signal::Mono(id)) => Some(Signal::Mono(id)),
+            GraphVal::Sig(Signal::Multi(ids)) => Signal::from_ids(ids),
             GraphVal::List(items) => {
                 let mut chs = Vec::new();
                 for item in items {
-                    if let Some(s) = item.into_signal() {
-                        chs.extend(s.channels());
+                    if let Some(s) = item.into_signal_depth(depth + 1) {
+                        for id in s.channels() {
+                            if chs.len() >= MAX_EVAL_VALUES {
+                                break;
+                            }
+                            chs.push(id);
+                        }
+                    }
+                    if chs.len() >= MAX_EVAL_VALUES {
+                        break;
                     }
                 }
-                if chs.is_empty() {
-                    None
-                } else if chs.len() == 1 {
-                    Some(Signal::Mono(chs[0]))
-                } else {
-                    Some(Signal::Multi(chs))
-                }
+                Signal::from_ids(chs)
             }
             _ => None,
         }
@@ -307,18 +443,21 @@ impl GraphVal {
 struct GraphBuilder<'r> {
     graph: SynthGraph,
     locals: HashMap<String, GraphVal>,
+    outer_vars: &'r HashMap<String, ImportedVal>,
     server: &'r mut ServerState,
     rng: &'r mut DetRng,
     compose_depth: usize,
     call_depth: usize,
+    eval_depth: usize,
     list_comp_iters: usize,
+    eval_budget: usize,
     imported_envs: HashMap<usize, Arc<HashMap<String, GraphVal>>>,
 }
 
 impl<'r> GraphBuilder<'r> {
     fn new(
         params: &[Param],
-        outer_vars: &HashMap<String, ImportedVal>,
+        outer_vars: &'r HashMap<String, ImportedVal>,
         server: &'r mut ServerState,
         rng: &'r mut DetRng,
         is_filter: bool,
@@ -326,18 +465,16 @@ impl<'r> GraphBuilder<'r> {
         let mut builder = Self {
             graph: SynthGraph::new(),
             locals: HashMap::new(),
+            outer_vars,
             server,
             rng,
             compose_depth: 0,
             call_depth: 0,
+            eval_depth: 0,
             list_comp_iters: 0,
+            eval_budget: 0,
             imported_envs: HashMap::new(),
         };
-        for (name, val) in outer_vars {
-            if let Some(gv) = builder.import_val(val)? {
-                builder.locals.insert(name.clone(), gv);
-            }
-        }
         for (idx, p) in params.iter().enumerate() {
             if is_filter && idx == 0 {
                 let in_l = builder.push(Rate::Audio, UgenOp::FilterInput { channel: 0 }, p.span)?;
@@ -348,18 +485,22 @@ impl<'r> GraphBuilder<'r> {
                 );
                 continue;
             }
-            let default =
-                p.default
-                    .as_ref()
-                    .and_then(eval_literal_num)
-                    .unwrap_or(match p.name.as_str() {
-                        "freq" => 440.0,
-                        "amp" => 0.25,
-                        "gate" => 1.0,
-                        "rq" => 0.3,
-                        "cutoff" => 1200.0,
-                        _ => 0.0,
-                    });
+            let explicit_default = p.default.as_ref().and_then(eval_literal_num);
+            let default = explicit_default.unwrap_or(match p.name.as_str() {
+                "freq" => 440.0,
+                "amp" => 0.25,
+                "gate" => 1.0,
+                "rq" => 0.3,
+                "cutoff" => 1200.0,
+                _ => 0.0,
+            });
+            if let Some(d) = explicit_default {
+                if p.name == "freq" {
+                    builder.graph.default_freq = Some(d);
+                } else if p.name == "gate" {
+                    builder.graph.default_gate = Some(d);
+                }
+            }
             let op = match p.name.as_str() {
                 "freq" => UgenOp::Freq,
                 "gate" => UgenOp::Gate,
@@ -376,8 +517,44 @@ impl<'r> GraphBuilder<'r> {
         Ok(builder)
     }
 
-    fn import_val(&mut self, val: &ImportedVal) -> Result<Option<GraphVal>, Diagnostic> {
+    fn charge_budget(&mut self, weight: usize, span: Span) -> Result<(), Diagnostic> {
+        self.eval_budget = self.eval_budget.saturating_add(weight);
+        if self.eval_budget > MAX_GRAPH_EVAL_BUDGET {
+            return Err(value_limit_err(span));
+        }
+        Ok(())
+    }
+
+    fn lookup_var(&mut self, name: &str, span: Span) -> Result<Option<GraphVal>, Diagnostic> {
+        if let Some(val) = self.locals.get(name) {
+            let w = graph_val_weight(val);
+            // Explicit clone to return an owned value handle from `locals`.
+            let cloned = val.clone();
+            self.charge_budget(w, span)?;
+            return Ok(Some(cloned));
+        }
+        if let Some(outer) = self.outer_vars.get(name)
+            && let Some(gv) = self.import_val(outer, 0)?
+        {
+            self.charge_budget(graph_val_weight(&gv), span)?;
+            self.locals.insert(name.to_owned(), gv.clone());
+            return Ok(Some(gv));
+        }
+        Ok(None)
+    }
+
+    fn import_val(
+        &mut self,
+        val: &ImportedVal,
+        depth: usize,
+    ) -> Result<Option<GraphVal>, Diagnostic> {
         let span = Span { start: 0, end: 0 };
+        if depth > MAX_GRAPH_VAL_DEPTH {
+            return Err(Diagnostic {
+                message: "supercollider: value nesting depth limit exceeded".to_owned(),
+                offset: Some(span.start),
+            });
+        }
         Ok(match val {
             ImportedVal::Num(n) => Some(GraphVal::Sig(Signal::Mono(self.push_const(*n, span)?))),
             ImportedVal::Bool(b) => Some(GraphVal::Bool(*b)),
@@ -389,22 +566,26 @@ impl<'r> GraphBuilder<'r> {
                 self.push_const(*bufnum as f64, span)?,
             ))),
             ImportedVal::Array(items) => {
-                let mut out = Vec::new();
-                for item in items {
-                    if let Some(gv) = self.import_val(item)? {
+                let mut out = Vec::with_capacity(items.len().min(MAX_EVAL_VALUES));
+                for item in items.iter().take(MAX_EVAL_VALUES) {
+                    if let Some(gv) = self.import_val(item, depth + 1)? {
                         out.push(gv);
                     }
                 }
-                Some(GraphVal::List(out))
+                Some(checked_list(out, span)?)
             }
             ImportedVal::Closure { params, body, env } => {
                 let ptr = Arc::as_ptr(env) as usize;
                 let captured = if let Some(cached) = self.imported_envs.get(&ptr) {
                     Arc::clone(cached)
                 } else {
-                    let mut map = HashMap::with_capacity(env.len());
-                    for (k, v) in env.as_ref() {
-                        if let Some(gv) = self.import_val(v)? {
+                    let mut keys: Vec<&String> = env.keys().collect();
+                    keys.sort();
+                    let mut map = HashMap::with_capacity(keys.len());
+                    for k in keys {
+                        if let Some(v) = env.get(k)
+                            && let Some(gv) = self.import_val(v, depth + 1)?
+                        {
                             map.insert(k.clone(), gv);
                         }
                     }
@@ -419,8 +600,11 @@ impl<'r> GraphBuilder<'r> {
                 })
             }
             ImportedVal::Composed(a, b) => {
-                if let (Some(ga), Some(gb)) = (self.import_val(a)?, self.import_val(b)?) {
-                    Some(GraphVal::Composed(Box::new(ga), Box::new(gb)))
+                if let (Some(ga), Some(gb)) = (
+                    self.import_val(a, depth + 1)?,
+                    self.import_val(b, depth + 1)?,
+                ) {
+                    Some(checked_composed(ga, gb, span)?)
                 } else {
                     None
                 }
@@ -436,7 +620,8 @@ impl<'r> GraphBuilder<'r> {
     }
 
     fn push_const(&mut self, value: f64, span: Span) -> Result<usize, Diagnostic> {
-        self.push(Rate::Scalar, UgenOp::Const(value), span)
+        let safe = if value.is_finite() { value } else { 0.0 };
+        self.push(Rate::Scalar, UgenOp::Const(safe), span)
     }
 
     fn eval_stmt_list(&mut self, stmts: &[Stmt], span: Span) -> Result<GraphVal, Diagnostic> {
@@ -468,19 +653,25 @@ impl<'r> GraphBuilder<'r> {
         })
     }
 
+    fn try_const_num_val(&self, val: &GraphVal) -> Option<f64> {
+        let GraphVal::Sig(Signal::Mono(id)) = val else {
+            return None;
+        };
+        match self.graph.nodes.get(*id).map(|n| &n.op) {
+            Some(UgenOp::Const(v)) if v.is_finite() => Some(*v),
+            _ => None,
+        }
+    }
+
     fn eval_const_num_in_graph(&mut self, expr: &Expr) -> Option<f64> {
+        if matches!(expr.kind, ExprKind::Nil) {
+            return None;
+        }
         if let Some(n) = eval_literal_num(expr) {
             return Some(n);
         }
-        let sig = self.eval_expr(expr).ok()?;
-        let Signal::Mono(id) = sig else {
-            return None;
-        };
-        match self.graph.nodes.get(id).map(|n| &n.op) {
-            Some(UgenOp::Const(v)) => Some(*v),
-            Some(UgenOp::Param { default, .. }) => Some(*default),
-            _ => None,
-        }
+        let val = self.eval_val(expr).ok()?;
+        self.try_const_num_val(&val)
     }
 }
 
@@ -507,38 +698,47 @@ fn is_env_expr(expr: &Expr) -> bool {
 }
 
 fn eval_literal_num(expr: &Expr) -> Option<f64> {
+    eval_literal_num_depth(expr, 0).filter(|v| v.is_finite())
+}
+
+fn eval_literal_num_depth(expr: &Expr, depth: usize) -> Option<f64> {
+    if depth > MAX_EVAL_DEPTH {
+        return None;
+    }
     match &expr.kind {
-        ExprKind::Number(n) => Some(*n),
+        ExprKind::Number(n) => n.is_finite().then_some(*n),
         ExprKind::Group(stmts) if stmts.len() == 1 => match &stmts[0] {
-            Stmt::Expr(inner) => eval_literal_num(inner),
+            Stmt::Expr(inner) => eval_literal_num_depth(inner, depth + 1),
             _ => None,
         },
         ExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
-        } => eval_literal_num(expr).map(|v| -v),
+        } => eval_literal_num_depth(expr, depth + 1).map(|v| -v),
         ExprKind::Binary { op, left, right } => {
-            let a = eval_literal_num(left)?;
-            let b = eval_literal_num(right)?;
-            Some(match op {
+            let a = eval_literal_num_depth(left, depth + 1)?;
+            let b = eval_literal_num_depth(right, depth + 1)?;
+            let res = match op {
                 BinOp::Add => a + b,
                 BinOp::Sub => a - b,
                 BinOp::Mul => a * b,
                 BinOp::Div if b != 0.0 => a / b,
                 BinOp::Pow => libm::pow(a, b),
                 _ => return None,
-            })
+            };
+            res.is_finite().then_some(res)
         }
         ExprKind::MethodCall {
             receiver, method, ..
         } => {
-            let v = eval_literal_num(receiver)?;
-            match method.as_str() {
-                "dbamp" => Some(libm::pow(10.0, v / 20.0)),
-                "midicps" => Some(440.0 * libm::pow(2.0, (v - 69.0) / 12.0)),
-                "midiratio" => Some(libm::pow(2.0, v / 12.0)),
-                _ => None,
-            }
+            let v = eval_literal_num_depth(receiver, depth + 1)?;
+            let res = match method.as_str() {
+                "dbamp" => libm::pow(10.0, v / 20.0),
+                "midicps" => 440.0 * libm::pow(2.0, (v - 69.0) / 12.0),
+                "midiratio" => libm::pow(2.0, v / 12.0),
+                _ => return None,
+            };
+            res.is_finite().then_some(res)
         }
         _ => None,
     }

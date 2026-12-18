@@ -1190,6 +1190,44 @@ struct SourceTables {
 }
 
 impl SourceTables {
+    fn brought_bytes(&self) -> usize {
+        self.brought.iter().fold(0usize, |acc, (key, names)| {
+            let names_len = names
+                .iter()
+                .fold(0usize, |n, name| n.saturating_add(name.len()));
+            acc.saturating_add(key.len()).saturating_add(names_len)
+        })
+    }
+
+    fn recompute_bytes(&mut self) {
+        let order_bytes: usize = self
+            .order
+            .iter()
+            .fold(0usize, |acc, map| acc.saturating_add(map.len()));
+        self.bytes = order_bytes.saturating_add(self.brought_bytes());
+    }
+
+    fn evict_over_budget(&mut self) {
+        while self.bytes > MAX_SOURCE_TABLE_BYTES && self.order.len() > 1 {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.states.remove(&oldest);
+            self.sources.remove(&oldest);
+            self.withdrawn.remove(&oldest);
+            self.held_back.remove(&oldest);
+            self.brought.remove(&oldest);
+            self.recompute_bytes();
+        }
+    }
+
+    fn record_brought(&mut self, spec: &str, names: Box<[Arc<str>]>) {
+        let key = serde_json::to_string(spec).unwrap_or_else(|_| spec.to_owned());
+        self.brought.insert(key, names);
+        self.recompute_bytes();
+        self.evict_over_budget();
+    }
+
     fn note(&mut self, map: &str, state: SourceState) -> Option<Standing> {
         // Failed lookups may reach history after map validation refuses them.
         if map.len() > MAX_SCORE_SAMPLE_MAP_BYTES {
@@ -1212,17 +1250,7 @@ impl SourceTables {
             self.sources.insert(map.to_owned());
         }
         let previous = self.states.insert(map.to_owned(), standing);
-        while self.bytes > MAX_SOURCE_TABLE_BYTES && self.order.len() > 1 {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.bytes = self.bytes.saturating_sub(oldest.len());
-            self.states.remove(&oldest);
-            self.sources.remove(&oldest);
-            self.withdrawn.remove(&oldest);
-            self.held_back.remove(&oldest);
-            self.brought.remove(&oldest);
-        }
+        self.evict_over_budget();
         previous
     }
 
@@ -1234,14 +1262,15 @@ impl SourceTables {
         self.withdrawn.retain(|map| !gone(map));
         self.brought.retain(|map, _| !gone(map));
         self.order.retain(|map| !gone(map));
-        self.bytes = self.order.iter().map(String::len).sum();
+        self.recompute_bytes();
     }
 
     fn forget_state(&mut self, map: &str) {
         self.states.remove(map);
         if !self.sources.contains(map) {
+            self.brought.remove(map);
             self.order.retain(|known| known != map);
-            self.bytes = self.order.iter().map(String::len).sum();
+            self.recompute_bytes();
         }
     }
 }
@@ -1693,6 +1722,7 @@ fn copy_preload_specs(names: &[String]) -> Result<Vec<String>, String> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LookupLayer<'a> {
     Custom(&'a str),
+    CustomFont,
     Global(&'a str),
     Font,
     Default,
@@ -1819,7 +1849,7 @@ fn look_up_named_layered<T>(
         let custom_sf2 = shared.custom_soundfonts.read().expect("custom soundfonts");
         if let Some(entry) = custom_sf2.get(name) {
             return Some((take.take().expect("take once"))(
-                LookupLayer::Font,
+                LookupLayer::CustomFont,
                 Named::Font(&entry.preset_keys),
             ));
         }

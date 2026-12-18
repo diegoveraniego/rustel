@@ -30,7 +30,7 @@ impl DelayRing {
     pub(super) fn read_linear(&self, delay_samples: f64) -> f64 {
         let len = self.buf.len();
         let max_d = (len - 2) as f64;
-        let d = delay_samples.clamp(1.0, max_d);
+        let d = finite_or(delay_samples, 1.0).clamp(1.0, max_d);
         let d_int = d.floor() as usize;
         let frac = d - d_int as f64;
         let idx0 = (self.write + len - d_int) % len;
@@ -78,28 +78,34 @@ pub(super) struct SchroederReverb {
 }
 
 impl SchroederReverb {
+    const BASE_COMBS: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
+    const BASE_APS: [usize; 4] = [556, 441, 341, 225];
+
+    fn scaled_len(base: usize, spread_offset: usize, scale: f64) -> usize {
+        let max_cap = (MAX_DELAY_SECS * MAX_SAMPLE_RATE) as usize;
+        (((base + spread_offset) as f64 * scale).round() as usize).clamp(8, max_cap)
+    }
+
+    pub(super) fn required_samples(sample_rate: f64, spread_offset: usize) -> usize {
+        let scale = (finite_or(sample_rate, 48_000.0) / 44_100.0).clamp(0.25, 4.5);
+        let comb_sum: usize = Self::BASE_COMBS
+            .iter()
+            .map(|&n| Self::scaled_len(n, spread_offset, scale))
+            .sum();
+        let ap_sum: usize = Self::BASE_APS
+            .iter()
+            .map(|&n| Self::scaled_len(n, spread_offset, scale))
+            .sum();
+        comb_sum.saturating_add(ap_sum)
+    }
+
     pub(super) fn new(sample_rate: f64, spread_offset: usize) -> Self {
-        let scale = (sample_rate / 44_100.0).clamp(0.25, 4.5);
-        let base_combs = [
-            1116 + spread_offset,
-            1188 + spread_offset,
-            1277 + spread_offset,
-            1356 + spread_offset,
-            1422 + spread_offset,
-            1491 + spread_offset,
-            1557 + spread_offset,
-            1617 + spread_offset,
-        ];
-        let base_aps = [
-            556 + spread_offset,
-            441 + spread_offset,
-            341 + spread_offset,
-            225 + spread_offset,
-        ];
+        let scale = (finite_or(sample_rate, 48_000.0) / 44_100.0).clamp(0.25, 4.5);
         Self {
-            combs: base_combs.map(|n| DelayRing::new(((n as f64 * scale).round() as usize).max(8))),
-            allpasses: base_aps
-                .map(|n| DelayRing::new(((n as f64 * scale).round() as usize).max(8))),
+            combs: Self::BASE_COMBS
+                .map(|n| DelayRing::new(Self::scaled_len(n, spread_offset, scale))),
+            allpasses: Self::BASE_APS
+                .map(|n| DelayRing::new(Self::scaled_len(n, spread_offset, scale))),
         }
     }
 
@@ -114,14 +120,14 @@ impl SchroederReverb {
 
     #[inline]
     pub(super) fn process(&mut self, input: f64, room: f64, damp: f64) -> f64 {
-        let fb = (room.clamp(0.0, 1.0) * 0.28 + 0.70).clamp(0.0, 0.99);
-        let d = damp.clamp(0.0, 1.0) * 0.4;
+        let fb = (finite_or(room, 0.5).clamp(0.0, 1.0) * 0.28 + 0.70).clamp(0.0, 0.99);
+        let d = finite_or(damp, 0.5).clamp(0.0, 1.0) * 0.4;
         let d1 = 1.0 - d;
-        let in_scaled = input * 0.015;
+        let in_scaled = finite_or(input, 0.0) * 0.015;
         let mut sum = 0.0;
         for comb in &mut self.combs {
             let y = comb.read_head();
-            comb.lp = y * d1 + comb.lp * d;
+            comb.lp = sanitize(y * d1 + comb.lp * d);
             comb.push(in_scaled + comb.lp * fb);
             sum += y;
         }
@@ -143,6 +149,7 @@ pub(super) struct ResonatorState {
     pub(super) y2: f64,
     pub(super) last_freq: f64,
     pub(super) last_decay: f64,
+    pub(super) last_sr: f64,
     pub(super) b1: f64,
     pub(super) b2: f64,
 }
@@ -154,8 +161,27 @@ impl Default for ResonatorState {
             y2: 0.0,
             last_freq: f64::NAN,
             last_decay: f64::NAN,
+            last_sr: f64::NAN,
             b1: 0.0,
             b2: 0.0,
+        }
+    }
+}
+
+/// Per-node demand stream slot preallocated for `Demand` and `Duty`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DemandSlot {
+    pub(super) val: f64,
+    pub(super) last_idx: usize,
+    pub(super) exhausted: bool,
+}
+
+impl Default for DemandSlot {
+    fn default() -> Self {
+        Self {
+            val: 0.0,
+            last_idx: usize::MAX,
+            exhausted: false,
         }
     }
 }
@@ -172,13 +198,13 @@ pub(super) struct HilbertState {
 }
 
 impl HilbertState {
-    const I_COEF: [f64; 4] = [0.6923878, 0.9360654322959, 0.9882295226860, 0.9987488452737];
-    const Q_COEF: [f64; 4] = [
+    const I_COEF: [f64; 4] = [
         0.4021921162426,
         0.8561710882420,
         0.9722909545651,
         0.9952884791278,
     ];
+    const Q_COEF: [f64; 4] = [0.6923878, 0.9360654322959, 0.9882295226860, 0.9987488452737];
 
     pub(super) fn reset(&mut self) {
         self.i_stages = [[0.0; 4]; 4];
@@ -229,6 +255,7 @@ pub(super) struct NodeState {
     pub(super) bq_freq: f64,
     pub(super) bq_q: f64,
     pub(super) bq_db: f64,
+    pub(super) bq_sr: f64,
     pub(super) bq_b0: f64,
     pub(super) bq_b1: f64,
     pub(super) bq_b2: f64,
@@ -253,6 +280,8 @@ pub(super) struct NodeState {
     pub(super) resonators: Vec<ResonatorState>,
     /// Optional preallocated Hilbert allpass state (only allocated for FreqShift nodes).
     pub(super) hilbert: Option<Box<HilbertState>>,
+    /// Preallocated per-subnode demand stream slots (only for `Demand` / `Duty` nodes).
+    pub(super) demand_slots: Vec<DemandSlot>,
 }
 
 impl NodeState {
@@ -274,6 +303,7 @@ impl NodeState {
             bq_freq: f64::NAN,
             bq_q: f64::NAN,
             bq_db: f64::NAN,
+            bq_sr: f64::NAN,
             bq_b0: 1.0,
             bq_b1: 0.0,
             bq_b2: 0.0,
@@ -294,45 +324,89 @@ impl NodeState {
             reverb: None,
             resonators: Vec::new(),
             hilbert: None,
+            demand_slots: Vec::new(),
         };
         match op {
             UgenOp::Delay { maxdelay, .. }
             | UgenOp::Comb { maxdelay, .. }
             | UgenOp::Allpass { maxdelay, .. }
             | UgenOp::Pluck { maxdelay, .. } => {
-                let secs = maxdelay.clamp(0.005, MAX_DELAY_SECS);
-                let wanted = (secs * sample_rate).ceil() as usize + 8;
-                let granted = wanted.min(*delay_budget).max(4);
-                *delay_budget = delay_budget.saturating_sub(granted);
-                s.delay = Some(DelayRing::new(granted));
+                let secs = finite_or(*maxdelay, 0.2).clamp(0.005, MAX_DELAY_SECS);
+                let wanted = ((secs * sample_rate).ceil() as usize + 8)
+                    .min((MAX_DELAY_SECS * MAX_SAMPLE_RATE) as usize);
+                if *delay_budget >= 4 {
+                    let granted = wanted.min(*delay_budget);
+                    *delay_budget -= granted;
+                    s.delay = Some(DelayRing::new(granted));
+                }
             }
             UgenOp::FreeVerb { .. } => {
-                s.reverb = Some(Box::new(SchroederReverb::new(
-                    sample_rate,
-                    (seed * 23) % 79,
-                )));
+                let spread = (seed * 23) % 79;
+                let needed = SchroederReverb::required_samples(sample_rate, spread);
+                if *delay_budget >= needed {
+                    *delay_budget -= needed;
+                    s.reverb = Some(Box::new(SchroederReverb::new(sample_rate, spread)));
+                }
             }
             UgenOp::GVerb { channel, .. } => {
                 let spread = (seed * 23 + if *channel == 1 { 37 } else { 0 }) % 79;
-                s.reverb = Some(Box::new(SchroederReverb::new(sample_rate, spread)));
+                let needed = SchroederReverb::required_samples(sample_rate, spread);
+                if *delay_budget >= needed {
+                    *delay_budget -= needed;
+                    s.reverb = Some(Box::new(SchroederReverb::new(sample_rate, spread)));
+                }
             }
             UgenOp::Klank { modes, .. } => {
-                s.resonators = vec![ResonatorState::default(); modes.len()];
+                // Each `ResonatorState` occupies ~7 `f64` slots.
+                const COST_PER_MODE: usize = 7;
+                let wanted = modes.len().min(crate::ugen::MAX_KLANK_MODES);
+                let granted = wanted.min(*delay_budget / COST_PER_MODE);
+                *delay_budget -= granted * COST_PER_MODE;
+                s.resonators = vec![ResonatorState::default(); granted];
             }
             UgenOp::FreqShift { .. } | UgenOp::Hilbert { .. } => {
-                s.hilbert = Some(Box::default());
+                // `HilbertState` holds 33 `f64`s (264 bytes).
+                const HILBERT_COST: usize = 33;
+                if *delay_budget >= HILBERT_COST {
+                    *delay_budget -= HILBERT_COST;
+                    s.hilbert = Some(Box::default());
+                }
             }
             UgenOp::PitchShift { .. } => {
                 let wanted = ((sample_rate * 1.0).ceil() as usize + 8).min(65_536);
-                let granted = wanted.min(*delay_budget).max(256);
-                *delay_budget = delay_budget.saturating_sub(granted);
-                s.delay = Some(DelayRing::new(granted));
+                if *delay_budget >= 256 {
+                    let granted = wanted.min(*delay_budget);
+                    *delay_budget -= granted;
+                    s.delay = Some(DelayRing::new(granted));
+                }
             }
             UgenOp::RunningSum { num_samples, .. } => {
-                let wanted = (*num_samples).clamp(1, 65_536);
-                let granted = wanted.min(*delay_budget).max(4);
-                *delay_budget = delay_budget.saturating_sub(granted);
-                s.delay = Some(DelayRing::new(granted));
+                let wanted = (*num_samples).clamp(4, 65_536);
+                if *delay_budget >= 4 {
+                    let granted = wanted.min(*delay_budget);
+                    *delay_budget -= granted;
+                    s.delay = Some(DelayRing::new(granted));
+                }
+            }
+            UgenOp::Demand { spec, .. } => {
+                const COST_PER_SLOT: usize = 3;
+                let wanted = spec.state_slot_count();
+                let granted = wanted.min(*delay_budget / COST_PER_SLOT);
+                *delay_budget -= granted * COST_PER_SLOT;
+                s.demand_slots = vec![DemandSlot::default(); granted];
+            }
+            UgenOp::Duty {
+                dur_spec,
+                level_spec,
+                ..
+            } => {
+                const COST_PER_SLOT: usize = 3;
+                let wanted = dur_spec
+                    .state_slot_count()
+                    .saturating_add(level_spec.state_slot_count());
+                let granted = wanted.min(*delay_budget / COST_PER_SLOT);
+                *delay_budget -= granted * COST_PER_SLOT;
+                s.demand_slots = vec![DemandSlot::default(); granted];
             }
             UgenOp::Crackle { .. } => {
                 s.z1 = 0.3;
@@ -355,6 +429,7 @@ impl NodeState {
         self.bq_freq = f64::NAN;
         self.bq_q = f64::NAN;
         self.bq_db = f64::NAN;
+        self.bq_sr = f64::NAN;
         self.env_time = 0.0;
         self.env_release_time = 0.0;
         self.env_release_level = 0.0;
@@ -378,6 +453,7 @@ impl NodeState {
         if let Some(h) = &mut self.hilbert {
             h.reset();
         }
+        self.demand_slots.fill(DemandSlot::default());
         if matches!(op, UgenOp::Crackle { .. }) {
             self.z1 = 0.3;
         }

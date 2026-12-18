@@ -1,11 +1,67 @@
 use super::*;
 
+fn default_demand_zero() -> DemandSpec {
+    DemandSpec::Seq {
+        values: vec![0.0],
+        repeats: usize::MAX,
+    }
+}
+
+fn ensure_demand_bounds(spec: DemandSpec, span: Span) -> Result<DemandSpec, Diagnostic> {
+    if spec.depth_capped(MAX_DEMAND_DEPTH + 1) > MAX_DEMAND_DEPTH {
+        return Err(Diagnostic {
+            message: "supercollider: Demand nesting depth limit exceeded".to_owned(),
+            offset: Some(span.start),
+        });
+    }
+    if spec.node_count_capped(MAX_DEMAND_NODES + 1) > MAX_DEMAND_NODES {
+        return Err(Diagnostic {
+            message: "supercollider: Demand graph exceeds size limit".to_owned(),
+            offset: Some(span.start),
+        });
+    }
+    Ok(spec)
+}
+
 impl<'r> GraphBuilder<'r> {
-    pub(super) fn extract_demand_spec(&mut self, expr: &Expr) -> DemandSpec {
+    fn parse_demand_count(&mut self, arg: Option<&Arg>, default: usize) -> usize {
+        let Some(a) = arg else {
+            return default;
+        };
+        if matches!(a.value.kind, ExprKind::Inf) {
+            return usize::MAX;
+        }
+        match self.eval_const_num_in_graph(&a.value) {
+            Some(n) if !n.is_finite() => default,
+            Some(n) => clamp_count(n, 1, 10_000, default),
+            None => default,
+        }
+    }
+
+    pub(super) fn extract_demand_spec(
+        &mut self,
+        expr: &Expr,
+        depth: usize,
+    ) -> Result<DemandSpec, Diagnostic> {
+        if depth > MAX_DEMAND_DEPTH {
+            return Err(Diagnostic {
+                message: "supercollider: Demand nesting depth limit exceeded".to_owned(),
+                offset: Some(expr.span.start),
+            });
+        }
         if let ExprKind::Ident(name) = &expr.kind
-            && let Some(GraphVal::Demand(spec)) = self.locals.get(name)
+            && let Some(GraphVal::Demand(spec)) = self.lookup_var(name, expr.span)?
         {
-            return (**spec).clone();
+            return ensure_demand_bounds((*spec).clone(), expr.span);
+        }
+        if let ExprKind::EnvVar(name) = &expr.kind {
+            let key = format!("~{name}");
+            if let Some(GraphVal::Demand(spec)) = self
+                .lookup_var(&key, expr.span)?
+                .or(self.lookup_var(name, expr.span)?)
+            {
+                return ensure_demand_bounds((*spec).clone(), expr.span);
+            }
         }
         // Support arithmetic and method transforms directly on Demand UGens:
         // e.g. `Dseq([0, 2, 4], inf) + 60`, `Diwhite(0, 1, inf) * 12`, `(Dseq(...) + 60).midicps`.
@@ -13,67 +69,33 @@ impl<'r> GraphBuilder<'r> {
             && stmts.len() == 1
             && let Stmt::Expr(inner) = &stmts[0]
         {
-            return self.extract_demand_spec(inner);
+            return self.extract_demand_spec(inner, depth + 1);
         }
         if let ExprKind::Binary { op, left, right } = &expr.kind {
             if let Some(c) = self.eval_const_num_in_graph(right) {
-                let inner = Box::new(self.extract_demand_spec(left));
-                match op {
-                    BinOp::Add => {
-                        return DemandSpec::Affine {
-                            inner,
-                            mul: 1.0,
-                            add: c,
-                        };
-                    }
-                    BinOp::Sub => {
-                        return DemandSpec::Affine {
-                            inner,
-                            mul: 1.0,
-                            add: -c,
-                        };
-                    }
-                    BinOp::Mul => {
-                        return DemandSpec::Affine {
-                            inner,
-                            mul: c,
-                            add: 0.0,
-                        };
-                    }
+                let inner = self.extract_demand_spec(left, depth + 1)?;
+                let wrapped = match op {
+                    BinOp::Add => Some(DemandSpec::with_affine(inner, 1.0, c)),
+                    BinOp::Sub => Some(DemandSpec::with_affine(inner, 1.0, -c)),
+                    BinOp::Mul => Some(DemandSpec::with_affine(inner, c, 0.0)),
                     BinOp::Div if c.abs() > 1e-12 => {
-                        return DemandSpec::Affine {
-                            inner,
-                            mul: 1.0 / c,
-                            add: 0.0,
-                        };
+                        Some(DemandSpec::with_affine(inner, 1.0 / c, 0.0))
                     }
-                    _ => {}
+                    _ => None,
+                };
+                if let Some(spec) = wrapped {
+                    return ensure_demand_bounds(spec, expr.span);
                 }
             } else if let Some(c) = self.eval_const_num_in_graph(left) {
-                let inner = Box::new(self.extract_demand_spec(right));
-                match op {
-                    BinOp::Add => {
-                        return DemandSpec::Affine {
-                            inner,
-                            mul: 1.0,
-                            add: c,
-                        };
-                    }
-                    BinOp::Sub => {
-                        return DemandSpec::Affine {
-                            inner,
-                            mul: -1.0,
-                            add: c,
-                        };
-                    }
-                    BinOp::Mul => {
-                        return DemandSpec::Affine {
-                            inner,
-                            mul: c,
-                            add: 0.0,
-                        };
-                    }
-                    _ => {}
+                let inner = self.extract_demand_spec(right, depth + 1)?;
+                let wrapped = match op {
+                    BinOp::Add => Some(DemandSpec::with_affine(inner, 1.0, c)),
+                    BinOp::Sub => Some(DemandSpec::with_affine(inner, -1.0, c)),
+                    BinOp::Mul => Some(DemandSpec::with_affine(inner, c, 0.0)),
+                    _ => None,
+                };
+                if let Some(spec) = wrapped {
+                    return ensure_demand_bounds(spec, expr.span);
                 }
             }
         }
@@ -84,20 +106,23 @@ impl<'r> GraphBuilder<'r> {
         {
             match method.as_str() {
                 "midicps" => {
-                    return DemandSpec::MidiCps(Box::new(self.extract_demand_spec(receiver)));
+                    let inner = self.extract_demand_spec(receiver, depth + 1)?;
+                    return ensure_demand_bounds(DemandSpec::MidiCps(Box::new(inner)), expr.span);
                 }
                 "midiratio" => {
-                    return DemandSpec::MidiRatio(Box::new(self.extract_demand_spec(receiver)));
+                    let inner = self.extract_demand_spec(receiver, depth + 1)?;
+                    return ensure_demand_bounds(DemandSpec::MidiRatio(Box::new(inner)), expr.span);
                 }
                 "dbamp" => {
-                    return DemandSpec::DbAmp(Box::new(self.extract_demand_spec(receiver)));
+                    let inner = self.extract_demand_spec(receiver, depth + 1)?;
+                    return ensure_demand_bounds(DemandSpec::DbAmp(Box::new(inner)), expr.span);
                 }
                 "neg" => {
-                    return DemandSpec::Affine {
-                        inner: Box::new(self.extract_demand_spec(receiver)),
-                        mul: -1.0,
-                        add: 0.0,
-                    };
+                    let inner = self.extract_demand_spec(receiver, depth + 1)?;
+                    return ensure_demand_bounds(
+                        DemandSpec::with_affine(inner, -1.0, 0.0),
+                        expr.span,
+                    );
                 }
                 _ => {}
             }
@@ -111,7 +136,7 @@ impl<'r> GraphBuilder<'r> {
             } if method == "new" => (ident_name(receiver).unwrap_or(""), args.as_slice()),
             _ => ("", &[][..]),
         };
-        match class {
+        let spec = match class {
             "Dbufrd" => {
                 let bufnum = args
                     .first()
@@ -127,22 +152,24 @@ impl<'r> GraphBuilder<'r> {
                             bufnum: id,
                             samples,
                             ..
-                        } if *id == bufnum => Some(samples.iter().map(|&s| f64::from(s)).collect()),
+                        } if *id == bufnum => Some(
+                            samples
+                                .iter()
+                                .take(MAX_DEMAND_TABLE_LEN)
+                                .map(|&s| {
+                                    let v = f64::from(s);
+                                    if v.is_finite() { v } else { 0.0 }
+                                })
+                                .collect(),
+                        ),
                         _ => None,
                     })
                     .unwrap_or_else(|| vec![0.0]);
                 if let Some(phase_arg) = args.get(1) {
-                    let phase_spec = self.extract_demand_spec(&phase_arg.value);
-                    let choices: Vec<DemandSpec> = values
-                        .into_iter()
-                        .map(|v| DemandSpec::Seq {
-                            values: vec![v],
-                            repeats: usize::MAX,
-                        })
-                        .collect();
-                    DemandSpec::Switch {
+                    let phase_spec = self.extract_demand_spec(&phase_arg.value, depth + 1)?;
+                    DemandSpec::Table {
+                        values: Arc::from(values),
                         index: Box::new(phase_spec),
-                        choices,
                     }
                 } else {
                     DemandSpec::Seq {
@@ -152,64 +179,31 @@ impl<'r> GraphBuilder<'r> {
                 }
             }
             "Dseq" => {
-                let values = args
-                    .first()
-                    .map(|a| self.extract_demand_array(&a.value))
-                    .unwrap_or_else(|| vec![0.0]);
-                let repeats = args
-                    .get(1)
-                    .map(|a| {
-                        if matches!(a.value.kind, ExprKind::Inf) {
-                            usize::MAX
-                        } else {
-                            self.eval_const_num_in_graph(&a.value)
-                                .unwrap_or(1.0)
-                                .clamp(1.0, 10_000.0) as usize
-                        }
-                    })
-                    .unwrap_or(1);
+                let values = match args.first() {
+                    Some(a) => self.extract_demand_array(&a.value, depth + 1)?,
+                    None => vec![0.0],
+                };
+                let repeats = self.parse_demand_count(args.get(1), 1);
                 DemandSpec::Seq { values, repeats }
             }
             "Dser" => {
-                let values = args
-                    .first()
-                    .map(|a| self.extract_demand_array(&a.value))
-                    .unwrap_or_else(|| vec![0.0]);
-                let length = args
-                    .get(1)
-                    .map(|a| {
-                        if matches!(a.value.kind, ExprKind::Inf) {
-                            usize::MAX
-                        } else {
-                            self.eval_const_num_in_graph(&a.value)
-                                .unwrap_or(values.len() as f64)
-                                .clamp(1.0, 10_000.0) as usize
-                        }
-                    })
-                    .unwrap_or(values.len().max(1));
+                let values = match args.first() {
+                    Some(a) => self.extract_demand_array(&a.value, depth + 1)?,
+                    None => vec![0.0],
+                };
+                let length = self.parse_demand_count(args.get(1), values.len().max(1));
                 DemandSpec::Ser { values, length }
             }
             "Dwrand" => {
-                let values = args
-                    .first()
-                    .map(|a| self.extract_demand_array(&a.value))
-                    .unwrap_or_else(|| vec![0.0]);
+                let values = match args.first() {
+                    Some(a) => self.extract_demand_array(&a.value, depth + 1)?,
+                    None => vec![0.0],
+                };
                 let weights = args
                     .get(1)
                     .map(|a| self.extract_const_array(&a.value))
                     .unwrap_or_else(|| vec![1.0; values.len()]);
-                let repeats = args
-                    .get(2)
-                    .map(|a| {
-                        if matches!(a.value.kind, ExprKind::Inf) {
-                            usize::MAX
-                        } else {
-                            self.eval_const_num_in_graph(&a.value)
-                                .unwrap_or(1.0)
-                                .clamp(1.0, 10_000.0) as usize
-                        }
-                    })
-                    .unwrap_or(1);
+                let repeats = self.parse_demand_count(args.get(2), 1);
                 DemandSpec::Wrand {
                     values,
                     weights,
@@ -234,18 +228,7 @@ impl<'r> GraphBuilder<'r> {
                     .abs()
                     .round()
                     .max(1.0) as i64;
-                let length = args
-                    .get(3)
-                    .map(|a| {
-                        if matches!(a.value.kind, ExprKind::Inf) {
-                            usize::MAX
-                        } else {
-                            self.eval_const_num_in_graph(&a.value)
-                                .unwrap_or(8.0)
-                                .clamp(1.0, 10_000.0) as usize
-                        }
-                    })
-                    .unwrap_or(usize::MAX);
+                let length = self.parse_demand_count(args.get(3), usize::MAX);
                 DemandSpec::IBrown {
                     lo,
                     hi,
@@ -254,75 +237,77 @@ impl<'r> GraphBuilder<'r> {
                 }
             }
             "Dstutter" => {
-                let n = args
-                    .first()
-                    .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                    .unwrap_or(2.0)
-                    .clamp(1.0, 128.0) as usize;
-                let inner = args
-                    .get(1)
-                    .map(|a| self.extract_demand_spec(&a.value))
-                    .unwrap_or(DemandSpec::Seq {
-                        values: vec![0.0],
-                        repeats: usize::MAX,
-                    });
+                let n = clamp_count(
+                    args.first()
+                        .and_then(|a| self.eval_const_num_in_graph(&a.value))
+                        .unwrap_or(2.0),
+                    1,
+                    128,
+                    2,
+                );
+                let inner = match args.get(1) {
+                    Some(a) => self.extract_demand_spec(&a.value, depth + 1)?,
+                    None => default_demand_zero(),
+                };
                 DemandSpec::Stutter {
                     n,
                     inner: Box::new(inner),
                 }
             }
             "Dswitch" | "Dswitch1" => {
-                let choices = args
-                    .first()
-                    .map(|a| match &a.value.kind {
-                        ExprKind::Array(items) => items
-                            .iter()
-                            .map(|it| self.extract_demand_spec(it))
-                            .collect(),
-                        _ => vec![self.extract_demand_spec(&a.value)],
-                    })
-                    .unwrap_or_else(|| {
-                        vec![DemandSpec::Seq {
-                            values: vec![0.0],
-                            repeats: usize::MAX,
-                        }]
-                    });
-                let index = args
-                    .get(1)
-                    .map(|a| self.extract_demand_spec(&a.value))
-                    .unwrap_or(DemandSpec::Seq {
-                        values: vec![0.0],
-                        repeats: usize::MAX,
-                    });
+                let index = match args.get(1) {
+                    Some(a) => self.extract_demand_spec(&a.value, depth + 1)?,
+                    None => default_demand_zero(),
+                };
+                let mut total_nodes =
+                    1usize.saturating_add(index.node_count_capped(MAX_DEMAND_NODES + 1));
+                let mut choices = Vec::new();
+                if let Some(a) = args.first() {
+                    if let ExprKind::Array(items) = &a.value.kind {
+                        for it in items {
+                            let c = self.extract_demand_spec(it, depth + 1)?;
+                            total_nodes = total_nodes
+                                .saturating_add(c.node_count_capped(MAX_DEMAND_NODES + 1));
+                            if total_nodes > MAX_DEMAND_NODES {
+                                return Err(Diagnostic {
+                                    message: "supercollider: Demand graph exceeds size limit"
+                                        .to_owned(),
+                                    offset: Some(expr.span.start),
+                                });
+                            }
+                            choices.push(c);
+                        }
+                    } else {
+                        let c = self.extract_demand_spec(&a.value, depth + 1)?;
+                        total_nodes =
+                            total_nodes.saturating_add(c.node_count_capped(MAX_DEMAND_NODES + 1));
+                        if total_nodes > MAX_DEMAND_NODES {
+                            return Err(Diagnostic {
+                                message: "supercollider: Demand graph exceeds size limit"
+                                    .to_owned(),
+                                offset: Some(expr.span.start),
+                            });
+                        }
+                        choices.push(c);
+                    }
+                } else {
+                    choices.push(default_demand_zero());
+                }
                 DemandSpec::Switch {
                     index: Box::new(index),
                     choices,
                 }
             }
-            "Dpoll" => args
-                .first()
-                .map(|a| self.extract_demand_spec(&a.value))
-                .unwrap_or(DemandSpec::Seq {
-                    values: vec![0.0],
-                    repeats: usize::MAX,
-                }),
+            "Dpoll" => match args.first() {
+                Some(a) => self.extract_demand_spec(&a.value, depth + 1)?,
+                None => default_demand_zero(),
+            },
             "Drand" => {
-                let values = args
-                    .first()
-                    .map(|a| self.extract_demand_array(&a.value))
-                    .unwrap_or_else(|| vec![0.0]);
-                let repeats = args
-                    .get(1)
-                    .map(|a| {
-                        if matches!(a.value.kind, ExprKind::Inf) {
-                            usize::MAX
-                        } else {
-                            self.eval_const_num_in_graph(&a.value)
-                                .unwrap_or(1.0)
-                                .clamp(1.0, 10_000.0) as usize
-                        }
-                    })
-                    .unwrap_or(1);
+                let values = match args.first() {
+                    Some(a) => self.extract_demand_array(&a.value, depth + 1)?,
+                    None => vec![0.0],
+                };
+                let repeats = self.parse_demand_count(args.get(1), 1);
                 DemandSpec::Rand { values, repeats }
             }
             "Dwhite" => {
@@ -334,18 +319,7 @@ impl<'r> GraphBuilder<'r> {
                     .get(1)
                     .and_then(|a| self.eval_const_num_in_graph(&a.value))
                     .unwrap_or(1.0);
-                let length = args
-                    .get(2)
-                    .map(|a| {
-                        if matches!(a.value.kind, ExprKind::Inf) {
-                            usize::MAX
-                        } else {
-                            self.eval_const_num_in_graph(&a.value)
-                                .unwrap_or(8.0)
-                                .clamp(1.0, 10_000.0) as usize
-                        }
-                    })
-                    .unwrap_or(usize::MAX);
+                let length = self.parse_demand_count(args.get(2), usize::MAX);
                 DemandSpec::White { lo, hi, length }
             }
             "Diwhite" => {
@@ -359,18 +333,7 @@ impl<'r> GraphBuilder<'r> {
                     .and_then(|a| self.eval_const_num_in_graph(&a.value))
                     .unwrap_or(1.0)
                     .round() as i64;
-                let length = args
-                    .get(2)
-                    .map(|a| {
-                        if matches!(a.value.kind, ExprKind::Inf) {
-                            usize::MAX
-                        } else {
-                            self.eval_const_num_in_graph(&a.value)
-                                .unwrap_or(8.0)
-                                .clamp(1.0, 10_000.0) as usize
-                        }
-                    })
-                    .unwrap_or(usize::MAX);
+                let length = self.parse_demand_count(args.get(2), usize::MAX);
                 DemandSpec::IWhite { lo, hi, length }
             }
             "Dbrown" => {
@@ -387,18 +350,7 @@ impl<'r> GraphBuilder<'r> {
                     .and_then(|a| self.eval_const_num_in_graph(&a.value))
                     .unwrap_or(0.125)
                     .abs();
-                let length = args
-                    .get(3)
-                    .map(|a| {
-                        if matches!(a.value.kind, ExprKind::Inf) {
-                            usize::MAX
-                        } else {
-                            self.eval_const_num_in_graph(&a.value)
-                                .unwrap_or(8.0)
-                                .clamp(1.0, 10_000.0) as usize
-                        }
-                    })
-                    .unwrap_or(usize::MAX);
+                let length = self.parse_demand_count(args.get(3), usize::MAX);
                 DemandSpec::Brown {
                     lo,
                     hi,
@@ -411,18 +363,7 @@ impl<'r> GraphBuilder<'r> {
                     .first()
                     .map(|a| self.extract_const_array(&a.value))
                     .unwrap_or_else(|| vec![0.0]);
-                let repeats = args
-                    .get(1)
-                    .map(|a| {
-                        if matches!(a.value.kind, ExprKind::Inf) {
-                            usize::MAX
-                        } else {
-                            self.eval_const_num_in_graph(&a.value)
-                                .unwrap_or(1.0)
-                                .clamp(1.0, 10_000.0) as usize
-                        }
-                    })
-                    .unwrap_or(1);
+                let repeats = self.parse_demand_count(args.get(1), 1);
                 DemandSpec::Xrand { values, repeats }
             }
             "Dshuf" => {
@@ -431,21 +372,10 @@ impl<'r> GraphBuilder<'r> {
                     .map(|a| self.extract_const_array(&a.value))
                     .unwrap_or_else(|| vec![0.0]);
                 for i in (1..values.len()).rev() {
-                    let j = (self.rng.next_u64() as usize) % (i + 1);
+                    let j = (self.rng.next_u64() % ((i + 1) as u64)) as usize;
                     values.swap(i, j);
                 }
-                let repeats = args
-                    .get(1)
-                    .map(|a| {
-                        if matches!(a.value.kind, ExprKind::Inf) {
-                            usize::MAX
-                        } else {
-                            self.eval_const_num_in_graph(&a.value)
-                                .unwrap_or(1.0)
-                                .clamp(1.0, 10_000.0) as usize
-                        }
-                    })
-                    .unwrap_or(1);
+                let repeats = self.parse_demand_count(args.get(1), 1);
                 DemandSpec::Seq { values, repeats }
             }
             "Dseries" => {
@@ -457,18 +387,7 @@ impl<'r> GraphBuilder<'r> {
                     .get(1)
                     .and_then(|a| self.eval_const_num_in_graph(&a.value))
                     .unwrap_or(1.0);
-                let length = args
-                    .get(2)
-                    .map(|a| {
-                        if matches!(a.value.kind, ExprKind::Inf) {
-                            usize::MAX
-                        } else {
-                            self.eval_const_num_in_graph(&a.value)
-                                .unwrap_or(8.0)
-                                .clamp(1.0, 10_000.0) as usize
-                        }
-                    })
-                    .unwrap_or(usize::MAX);
+                let length = self.parse_demand_count(args.get(2), usize::MAX);
                 DemandSpec::Series {
                     start,
                     step,
@@ -484,18 +403,7 @@ impl<'r> GraphBuilder<'r> {
                     .get(1)
                     .and_then(|a| self.eval_const_num_in_graph(&a.value))
                     .unwrap_or(2.0);
-                let length = args
-                    .get(2)
-                    .map(|a| {
-                        if matches!(a.value.kind, ExprKind::Inf) {
-                            usize::MAX
-                        } else {
-                            self.eval_const_num_in_graph(&a.value)
-                                .unwrap_or(8.0)
-                                .clamp(1.0, 10_000.0) as usize
-                        }
-                    })
-                    .unwrap_or(usize::MAX);
+                let length = self.parse_demand_count(args.get(2), usize::MAX);
                 DemandSpec::Geom {
                     start,
                     grow,
@@ -506,13 +414,18 @@ impl<'r> GraphBuilder<'r> {
                 values: self.extract_const_array(expr),
                 repeats: usize::MAX,
             },
-        }
+        };
+        ensure_demand_bounds(spec, expr.span)
     }
 
     /// Extract a sequence of numbers from a Demand UGen array argument,
     /// recursively unrolling nested Demand UGens such as `Dgeom`, `Dseries`,
     /// `Dseq`, `Dser`, and `Dstutter` inside `Dseq([...], inf)`.
-    pub(super) fn extract_demand_array(&mut self, expr: &Expr) -> Vec<f64> {
+    pub(super) fn extract_demand_array(
+        &mut self,
+        expr: &Expr,
+        depth: usize,
+    ) -> Result<Vec<f64>, Diagnostic> {
         let mut out = Vec::new();
         if let ExprKind::Array(items) = &expr.kind {
             for item in items {
@@ -522,25 +435,69 @@ impl<'r> GraphBuilder<'r> {
                 if let Some(n) = self.eval_const_num_in_graph(item) {
                     out.push(n);
                 } else {
-                    let sub = self.extract_demand_spec(item);
-                    unroll_demand_spec(&sub, &mut out, 64);
+                    let sub = self.extract_demand_spec(item, depth + 1)?;
+                    unroll_demand_spec(&sub, &mut out, 64, depth + 1);
                 }
             }
-        } else if let Some(n) = self.eval_const_num_in_graph(expr) {
-            out.push(n);
+        } else if let Ok(val) = self.eval_val(expr) {
+            match val {
+                GraphVal::List(items) => {
+                    for item in items {
+                        if out.len() >= 256 {
+                            break;
+                        }
+                        if let Some(n) = self.try_const_num_val(&item) {
+                            out.push(n);
+                        } else if let GraphVal::Demand(spec) = item {
+                            unroll_demand_spec(&spec, &mut out, 64, depth + 1);
+                        } else if let GraphVal::Sig(sig) = item {
+                            for id in sig.channels() {
+                                if out.len() >= 256 {
+                                    break;
+                                }
+                                if let Some(v) = self.const_val(id) {
+                                    out.push(v);
+                                }
+                            }
+                        }
+                    }
+                }
+                GraphVal::Demand(spec) => {
+                    unroll_demand_spec(&spec, &mut out, 64, depth + 1);
+                }
+                GraphVal::Sig(sig) => {
+                    for id in sig.channels() {
+                        if out.len() >= 256 {
+                            break;
+                        }
+                        if let Some(v) = self.const_val(id) {
+                            out.push(v);
+                        }
+                    }
+                }
+                _ => {
+                    let sub = self.extract_demand_spec(expr, depth + 1)?;
+                    unroll_demand_spec(&sub, &mut out, 64, depth + 1);
+                }
+            }
         } else {
-            let sub = self.extract_demand_spec(expr);
-            unroll_demand_spec(&sub, &mut out, 64);
+            let sub = self.extract_demand_spec(expr, depth + 1)?;
+            unroll_demand_spec(&sub, &mut out, 64, depth + 1);
         }
         if out.is_empty() {
             out.push(0.0);
         }
-        out
+        Ok(out)
     }
 }
 
-pub(super) fn unroll_demand_spec(spec: &DemandSpec, out: &mut Vec<f64>, limit: usize) {
-    if out.len() >= 256 || limit == 0 {
+pub(super) fn unroll_demand_spec(
+    spec: &DemandSpec,
+    out: &mut Vec<f64>,
+    limit: usize,
+    depth: usize,
+) {
+    if depth > MAX_DEMAND_DEPTH || out.len() >= 256 || limit == 0 {
         return;
     }
     match spec {
@@ -599,7 +556,7 @@ pub(super) fn unroll_demand_spec(spec: &DemandSpec, out: &mut Vec<f64>, limit: u
         }
         DemandSpec::Stutter { n, inner } => {
             let mut sub = Vec::new();
-            unroll_demand_spec(inner, &mut sub, limit);
+            unroll_demand_spec(inner, &mut sub, limit, depth + 1);
             for v in sub {
                 for _ in 0..(*n).min(32) {
                     if out.len() >= 256 {
@@ -611,7 +568,7 @@ pub(super) fn unroll_demand_spec(spec: &DemandSpec, out: &mut Vec<f64>, limit: u
         }
         DemandSpec::Affine { inner, mul, add } => {
             let mut sub = Vec::new();
-            unroll_demand_spec(inner, &mut sub, limit);
+            unroll_demand_spec(inner, &mut sub, limit, depth + 1);
             for v in sub {
                 if out.len() >= 256 {
                     return;
@@ -621,7 +578,7 @@ pub(super) fn unroll_demand_spec(spec: &DemandSpec, out: &mut Vec<f64>, limit: u
         }
         DemandSpec::MidiCps(inner) => {
             let mut sub = Vec::new();
-            unroll_demand_spec(inner, &mut sub, limit);
+            unroll_demand_spec(inner, &mut sub, limit, depth + 1);
             for v in sub {
                 if out.len() >= 256 {
                     return;
@@ -631,7 +588,7 @@ pub(super) fn unroll_demand_spec(spec: &DemandSpec, out: &mut Vec<f64>, limit: u
         }
         DemandSpec::MidiRatio(inner) => {
             let mut sub = Vec::new();
-            unroll_demand_spec(inner, &mut sub, limit);
+            unroll_demand_spec(inner, &mut sub, limit, depth + 1);
             for v in sub {
                 if out.len() >= 256 {
                     return;
@@ -641,12 +598,30 @@ pub(super) fn unroll_demand_spec(spec: &DemandSpec, out: &mut Vec<f64>, limit: u
         }
         DemandSpec::DbAmp(inner) => {
             let mut sub = Vec::new();
-            unroll_demand_spec(inner, &mut sub, limit);
+            unroll_demand_spec(inner, &mut sub, limit, depth + 1);
             for v in sub {
                 if out.len() >= 256 {
                     return;
                 }
                 out.push(libm::pow(10.0, v / 20.0));
+            }
+        }
+        DemandSpec::Table { values, index } => {
+            if values.is_empty() {
+                return;
+            }
+            let mut idxs = Vec::new();
+            unroll_demand_spec(index, &mut idxs, limit, depth + 1);
+            for raw in idxs {
+                if out.len() >= 256 {
+                    return;
+                }
+                let i = if raw.is_finite() {
+                    (raw.round().clamp(-1e15, 1e15) as i64).rem_euclid(values.len() as i64) as usize
+                } else {
+                    0
+                };
+                out.push(values[i]);
             }
         }
         DemandSpec::Rand { values, .. }
@@ -671,12 +646,13 @@ pub(super) fn unroll_demand_spec(spec: &DemandSpec, out: &mut Vec<f64>, limit: u
         }
         DemandSpec::IWhite { lo, hi, length } => {
             let len = (*length).min(limit).min(8);
+            let span = (i128::from(*hi) - i128::from(*lo)).max(0) as u128 + 1;
             for i in 0..len {
                 if out.len() >= 256 {
                     return;
                 }
-                let span = (*hi - *lo).max(0) + 1;
-                out.push((*lo + (i as i64 % span)) as f64);
+                let offset = (i as u128 % span) as i128;
+                out.push((i128::from(*lo) + offset) as f64);
             }
         }
         DemandSpec::Brown { lo, hi, length, .. } => {
@@ -691,7 +667,7 @@ pub(super) fn unroll_demand_spec(spec: &DemandSpec, out: &mut Vec<f64>, limit: u
         }
         DemandSpec::IBrown { lo, hi, length, .. } => {
             let len = (*length).min(limit).min(8);
-            let mid = ((lo + hi) / 2) as f64;
+            let mid = lo.midpoint(*hi) as f64;
             for _ in 0..len {
                 if out.len() >= 256 {
                     return;
@@ -701,7 +677,7 @@ pub(super) fn unroll_demand_spec(spec: &DemandSpec, out: &mut Vec<f64>, limit: u
         }
         DemandSpec::Switch { choices, .. } => {
             if let Some(first) = choices.first() {
-                unroll_demand_spec(first, out, limit);
+                unroll_demand_spec(first, out, limit, depth + 1);
             }
         }
     }

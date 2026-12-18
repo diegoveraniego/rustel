@@ -6,6 +6,9 @@ impl Session {
     /// Exposed so callers can exercise the session-level heap bound at a small
     /// size. Monotonic and refused below live usage, as at the host layer.
     pub fn set_js_memory_limit(&self, bytes: usize) -> Result<(), RuntimeError> {
+        if let Some(own) = self.parked_own_js.as_ref() {
+            own.set_memory_limit(bytes).map_err(RuntimeError::Message)?;
+        }
         self.js
             .set_memory_limit(bytes)
             .map_err(RuntimeError::Message)

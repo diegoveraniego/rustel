@@ -74,8 +74,9 @@ pub struct ScScale {
 
 impl ScScale {
     pub fn from_name(name: &str) -> Self {
-        let intervals = scale_intervals(name);
-        let is_partch = name.to_ascii_lowercase().starts_with("partch_");
+        let lower = name.to_ascii_lowercase();
+        let intervals = scale_intervals(&lower);
+        let is_partch = matches!(lower.as_str(), "partch_o1" | "partch_u1");
         let ppo = if is_partch { 43.0 } else { 12.0 };
         let tuning = if is_partch {
             ScTuning::from_name("partch")
@@ -92,12 +93,11 @@ impl ScScale {
 
     pub fn new(degrees: Vec<f64>, pitches_per_octave: f64, tuning: Option<ScTuning>) -> Self {
         let ppo = if pitches_per_octave.is_finite() && pitches_per_octave >= 1.0 {
-            pitches_per_octave
+            pitches_per_octave.clamp(1.0, 120.0)
         } else {
             12.0
         };
-        let resolved_tuning =
-            tuning.unwrap_or_else(|| ScTuning::et(ppo.round().clamp(1.0, 120.0) as usize));
+        let resolved_tuning = tuning.unwrap_or_else(|| ScTuning::et(ppo.round() as usize));
         let clean_degrees = if degrees.is_empty() {
             vec![0.0, 2.0, 4.0, 5.0, 7.0, 9.0, 11.0]
         } else {
@@ -113,14 +113,22 @@ impl ScScale {
 
     /// Convert a scale degree to semitone offset using the scale's tuning.
     pub fn degree_to_semitone(&self, degree: f64) -> f64 {
-        let len = self.degrees.len().max(1);
+        if self.degrees.is_empty() || !degree.is_finite() {
+            return 0.0;
+        }
+        let len = self.degrees.len() as i64;
         // SuperCollider scale-degree accidental convention (`2b` = 1.9 -> degree 2 - 1 semitone,
         // `4s` = 4.1 -> degree 4 + 1 semitone): `accidental = (degree - degree.round()) * 10`.
-        let rounded = degree.round() as i64;
-        let accidental = (degree - rounded as f64) * 10.0;
-        let octave = rounded.div_euclid(len as i64);
-        let idx = rounded.rem_euclid(len as i64) as usize;
+        // Clamp inside the exact f64-to-i64 integer range to prevent saturating cast skew.
+        let clamped = degree.clamp(-1e15, 1e15);
+        let rounded = clamped.round() as i64;
+        let accidental = (clamped - rounded as f64) * 10.0;
+        let octave = rounded.div_euclid(len);
+        let idx = rounded.rem_euclid(len) as usize;
         let base_step = self.degrees[idx];
+        if !base_step.is_finite() {
+            return 0.0;
+        }
         let step = base_step + accidental;
         octave as f64 * self.tuning.octave_semitones() + self.tuning.step_to_semitone(step)
     }
@@ -290,7 +298,8 @@ impl ScTuning {
             "harmonic" => Self {
                 name: "harmonic".to_owned(),
                 semitones: (1..=24).map(|h| 12.0 * libm::log2(h as f64)).collect(),
-                octave_ratio: 2.0,
+                // Match the 24-harmonic span so step 23..24 interpolates monotonically toward 25:1.
+                octave_ratio: 25.0,
             },
             "wcalpha" | "carlosalpha" => Self {
                 name: "wcAlpha".to_owned(),
@@ -312,23 +321,36 @@ impl ScTuning {
     }
 
     pub fn octave_semitones(&self) -> f64 {
-        12.0 * libm::log2(self.octave_ratio.max(1.01))
+        if self.octave_ratio.is_finite() {
+            12.0 * libm::log2(self.octave_ratio.max(1.01))
+        } else {
+            12.0
+        }
     }
 
     pub fn step_to_semitone(&self, step: f64) -> f64 {
+        if !step.is_finite() {
+            return 0.0;
+        }
         if self.semitones.is_empty() {
             return step;
         }
         let len = self.semitones.len();
-        let floor_s = step.floor() as i64;
-        let idx = floor_s.rem_euclid(len as i64) as usize;
-        let frac = step - floor_s as f64;
+        let len_i64 = len as i64;
+        let clamped = step.clamp(-1e15, 1e15);
+        let floor_s = clamped.floor() as i64;
+        let octave = floor_s.div_euclid(len_i64);
+        let idx = floor_s.rem_euclid(len_i64) as usize;
+        let frac = clamped - floor_s as f64;
         let a = self.semitones[idx];
         let b = if idx + 1 < len {
             self.semitones[idx + 1]
         } else {
             self.octave_semitones()
         };
-        a + frac * (b - a)
+        if !a.is_finite() || !b.is_finite() {
+            return 0.0;
+        }
+        octave as f64 * self.octave_semitones() + a + frac * (b - a)
     }
 }

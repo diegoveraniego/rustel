@@ -60,7 +60,9 @@ impl DspGraph {
             UgenOp::Tanh(a) => self.values[*a].tanh(),
             UgenOp::SoftClip(a) => {
                 let x = self.values[*a];
-                if x.abs() <= 0.5 {
+                if !x.is_finite() {
+                    if x.is_nan() { 0.0 } else { x.signum() }
+                } else if x.abs() <= 0.5 {
                     x
                 } else {
                     (x.abs() - 0.25) / x
@@ -84,7 +86,11 @@ impl DspGraph {
             UgenOp::Atan(a) => self.values[*a].atan(),
             UgenOp::Distort(a) => {
                 let x = self.values[*a];
-                x / (1.0 + x.abs())
+                if !x.is_finite() {
+                    if x.is_nan() { 0.0 } else { x.signum() }
+                } else {
+                    x / (1.0 + x.abs())
+                }
             }
             UgenOp::Fold(a, b) => {
                 let lim = self.values[*b].abs().max(1e-6);
@@ -99,8 +105,8 @@ impl DspGraph {
                 x
             }
             UgenOp::Clip(a, b) => {
-                let lim = self.values[*b].abs();
-                self.values[*a].clamp(-lim, lim)
+                let lim = finite_or(self.values[*b], 0.0).abs();
+                finite_or(self.values[*a], 0.0).clamp(-lim, lim)
             }
             UgenOp::Wrap(a, b) => {
                 let lim = self.values[*b].abs().max(1e-6);
@@ -127,8 +133,12 @@ impl DspGraph {
                 let sh = self.values[*srchi];
                 let dl = self.values[*dstlo].max(1e-6);
                 let dh = self.values[*dsthi].max(1e-6);
-                let span = (sh - sl).abs().max(1e-9);
-                let t = ((self.values[*input] - sl) / span).clamp(0.0, 1.0);
+                let span = sh - sl;
+                let t = if span.abs() < 1e-9 {
+                    0.0
+                } else {
+                    ((self.values[*input] - sl) / span).clamp(0.0, 1.0)
+                };
                 dl * (dh / dl).powf(t)
             }
             UgenOp::LinLin {
@@ -142,8 +152,12 @@ impl DspGraph {
                 let sh = self.values[*srchi];
                 let dl = self.values[*dstlo];
                 let dh = self.values[*dsthi];
-                let span = (sh - sl).abs().max(1e-9);
-                let t = ((self.values[*input] - sl) / span).clamp(0.0, 1.0);
+                let span = sh - sl;
+                let t = if span.abs() < 1e-9 {
+                    0.0
+                } else {
+                    ((self.values[*input] - sl) / span).clamp(0.0, 1.0)
+                };
                 dl + (dh - dl) * t
             }
             UgenOp::ExpLin {
@@ -199,7 +213,7 @@ impl DspGraph {
                 let sh = self.values[*srchi];
                 let dl = self.values[*dstlo];
                 let dh = self.values[*dsthi];
-                let cv = self.values[*curve];
+                let cv = finite_or(self.values[*curve], 0.0).clamp(-40.0, 40.0);
                 let span = sh - sl;
                 let t = if span.abs() < 1e-9 {
                     0.0
@@ -209,17 +223,21 @@ impl DspGraph {
                 if cv.abs() < 1e-4 {
                     dl + (dh - dl) * t
                 } else if *inverse {
-                    let grow = cv.exp();
-                    let a = (sh - sl) / (1.0 - grow);
-                    let b = sl + a;
-                    let ratio = ((b - self.values[*input]) / a).max(1e-9);
-                    let u = (ratio.ln() / cv).clamp(0.0, 1.0);
-                    dl + (dh - dl) * u
+                    if span.abs() < 1e-9 {
+                        dl
+                    } else {
+                        let grow = libm::exp(cv);
+                        let a = span / (1.0 - grow);
+                        let b = sl + a;
+                        let ratio = ((b - self.values[*input]) / a).max(1e-9);
+                        let u = (libm::log(ratio) / cv).clamp(0.0, 1.0);
+                        dl + (dh - dl) * u
+                    }
                 } else {
-                    let grow = cv.exp();
+                    let grow = libm::exp(cv);
                     let a = (dh - dl) / (1.0 - grow);
                     let b = dl + a;
-                    b - a * (cv * t).exp()
+                    b - a * libm::exp(cv * t)
                 }
             }
             UgenOp::Floor(a) => self.values[*a].floor(),
@@ -365,8 +383,8 @@ impl DspGraph {
                 let p = st.phase;
                 let ratio = p / w;
                 let y = if !looping && p >= 1.0 {
+                    st.node_done = true;
                     if *done_action >= 2 {
-                        st.node_done = true;
                         self.done = true;
                     }
                     0.0
@@ -387,11 +405,12 @@ impl DspGraph {
                 p3,
                 p4,
             } => {
-                let f = self.values[*freq].clamp(0.1, eff_sr);
-                let a = self.values[*p1];
-                let b = self.values[*p2];
-                let c = self.values[*p3];
-                let d = self.values[*p4];
+                let max_sr = eff_sr.max(0.1);
+                let f = finite_or(self.values[*freq], 440.0).clamp(0.1, max_sr);
+                let a = finite_or(self.values[*p1], 0.0);
+                let b = finite_or(self.values[*p2], 0.0);
+                let c = finite_or(self.values[*p3], 0.0);
+                let d = finite_or(self.values[*p4], 0.0);
                 let st = &mut self.states[idx];
                 if st.counter == 0 {
                     st.counter = 1;
@@ -432,21 +451,24 @@ impl DspGraph {
                 }
                 match kind {
                     ChaosKind::Gendy1 => {
-                        let min_f = f.clamp(20.0, eff_sr * 0.45);
-                        let max_f = a.max(min_f).clamp(20.0, eff_sr * 0.45);
+                        let max_nyq = (eff_sr * 0.45).max(20.0);
+                        let min_f = f.clamp(20.0, max_nyq);
+                        let max_f = a.max(min_f).clamp(min_f, max_nyq);
                         let amp_sc = b.clamp(0.01, 1.0);
                         let dur_sc = c.clamp(0.01, 1.0);
-                        st.phase += st.z3 * dt;
+                        st.phase = finite_or(st.phase + st.z3 * dt, 0.0);
                         if st.phase >= 1.0 {
-                            st.phase -= 1.0;
+                            st.phase -= st.phase.floor();
                             st.x1 = st.z1;
-                            st.z1 = (st.z1 + st.next_rand_bipolar() * amp_sc).clamp(-1.0, 1.0);
+                            st.z1 = finite_or(st.z1 + st.next_rand_bipolar() * amp_sc, 0.0)
+                                .clamp(-1.0, 1.0);
                             let mid = 0.5 * (min_f + max_f);
                             let span = (max_f - min_f).max(1.0);
-                            st.z3 = (mid + st.next_rand_bipolar() * 0.5 * span * dur_sc)
-                                .clamp(min_f, max_f);
+                            st.z3 =
+                                finite_or(mid + st.next_rand_bipolar() * 0.5 * span * dur_sc, mid)
+                                    .clamp(min_f, max_f);
                         }
-                        st.x1 + (st.z1 - st.x1) * st.phase
+                        st.x1 + (st.z1 - st.x1) * st.phase.clamp(0.0, 1.0)
                     }
                     _ => {
                         st.phase += f * dt;
@@ -572,17 +594,20 @@ impl DspGraph {
                 y
             }
             UgenOp::Blip { freq, numharm } => {
-                let f = self.values[*freq].clamp(0.1, sr * 0.45);
-                let nh = self.values[*numharm].clamp(1.0, 200.0).floor();
+                let f = finite_or(self.values[*freq], 440.0).clamp(0.1, (eff_sr * 0.45).max(0.1));
+                let max_nh = ((eff_sr * 0.5) / f).floor().clamp(1.0, 200.0);
+                let nh = finite_or(self.values[*numharm], 1.0)
+                    .clamp(1.0, max_nh)
+                    .floor();
                 let st = &mut self.states[idx];
                 let half = st.phase * 0.5;
                 let denom = half.sin();
                 let y = if denom.abs() < 1e-6 {
                     1.0
                 } else {
-                    ((nh + 0.5) * st.phase).sin() / (denom * (2.0 * nh + 1.0))
+                    (((nh + 0.5) * st.phase).sin() / denom - 1.0) / (2.0 * nh)
                 };
-                st.phase = (st.phase + TAU * f * dt).rem_euclid(TAU);
+                st.phase = wrap_tau(st.phase + TAU * f * dt);
                 y
             }
             UgenOp::PmOsc {
@@ -631,15 +656,15 @@ impl DspGraph {
                 coef,
                 ..
             } => {
-                let x = self.values[*input];
-                let tr = self.values[*trig];
-                let d_secs = self.values[*delay].clamp(0.0005, MAX_DELAY_SECS);
-                let dec = self.values[*decay];
-                let c = self.values[*coef].clamp(-0.99, 0.99);
+                let x = finite_or(self.values[*input], 0.0);
+                let tr = finite_or(self.values[*trig], 0.0);
+                let d_secs = finite_or(self.values[*delay], 0.005).clamp(0.0005, MAX_DELAY_SECS);
+                let dec = finite_or(self.values[*decay], 0.0);
+                let c = finite_or(self.values[*coef], 0.0).clamp(-0.99, 0.99);
                 let st = &mut self.states[idx];
                 let rising = tr > 0.0 && st.prev_trig <= 0.0;
                 st.prev_trig = tr;
-                let d_samples = (d_secs * sr).max(2.0);
+                let d_samples = (d_secs * eff_sr).max(2.0);
                 if rising {
                     st.counter = (d_samples as usize).max(1);
                 }
@@ -651,7 +676,7 @@ impl DspGraph {
                         let mag = 0.001_f64.powf(d_secs / dec.abs()).clamp(0.0, 0.9995);
                         if dec < 0.0 { -mag } else { mag }
                     };
-                    let filtered = (1.0 - c.abs()) * delayed + c * ring.lp;
+                    let filtered = sanitize((1.0 - c.abs()) * delayed + c * ring.lp);
                     ring.lp = filtered;
                     let exc = if st.counter > 0 {
                         st.counter -= 1;
@@ -691,22 +716,23 @@ impl DspGraph {
                 freq,
                 phase,
             } => {
-                let bp = self.values[*bufpos].max(0.0);
+                let bp = finite_or(self.values[*bufpos], 0.0).max(0.0);
                 let b0 = bp.floor() as usize;
-                let frac = (bp - bp.floor()).clamp(0.0, 1.0);
+                let frac = finite_or(bp - bp.floor(), 0.0).clamp(0.0, 1.0);
                 let f = self.values[*freq];
                 let p_off = self.values[*phase];
                 let st = &mut self.states[idx];
-                let ph = (st.phase + p_off / TAU).rem_euclid(1.0);
+                let ph = wrap_01(st.phase + p_off / TAU);
                 let s0 = buffers.get(b0).filter(|b| b.frames() > 0).map_or_else(
                     || (ph * TAU).sin(),
                     |b| b.read_linear(ph * b.frames() as f64, 0, true),
                 );
-                let s1 = buffers
-                    .get(b0 + 1)
+                let s1 = b0
+                    .checked_add(1)
+                    .and_then(|b1| buffers.get(b1))
                     .filter(|b| b.frames() > 0)
                     .map_or(s0, |b| b.read_linear(ph * b.frames() as f64, 0, true));
-                st.phase = (st.phase + f * dt).rem_euclid(1.0);
+                st.phase = wrap_01(st.phase + f * dt);
                 s0 + (s1 - s0) * frac
             }
             UgenOp::Shaper { bufnum, input } => {
@@ -727,21 +753,23 @@ impl DspGraph {
                 freq_scale,
                 decay_scale,
             } => {
-                let x = self.values[*input];
-                let fs = self.values[*freq_scale].max(0.01);
-                let ds = self.values[*decay_scale].max(0.001);
+                let x = finite_or(self.values[*input], 0.0);
+                let fs = finite_or(self.values[*freq_scale], 1.0).max(0.01);
+                let ds = finite_or(self.values[*decay_scale], 1.0).max(0.001);
+                let max_f = (eff_sr * 0.45).max(10.0);
                 let st = &mut self.states[idx];
                 let mut sum = 0.0;
                 for (m, res) in modes.iter().zip(st.resonators.iter_mut()) {
-                    let freq = (m.freq * fs).clamp(10.0, sr * 0.45);
-                    let decay = (m.decay * ds).max(0.0005);
-                    if freq != res.last_freq || decay != res.last_decay {
-                        let r = (-6.907_755_278_982_137 / (decay * sr))
+                    let freq = finite_or(m.freq * fs, 100.0).clamp(10.0, max_f);
+                    let decay = finite_or(m.decay * ds, 0.1).max(0.0005);
+                    if freq != res.last_freq || decay != res.last_decay || eff_sr != res.last_sr {
+                        let r = (-6.907_755_278_982_137 / (decay * eff_sr))
                             .exp()
                             .clamp(0.0, 0.999_999);
                         res.last_freq = freq;
                         res.last_decay = decay;
-                        res.b1 = 2.0 * r * (TAU * freq / sr).cos();
+                        res.last_sr = eff_sr;
+                        res.b1 = 2.0 * r * (TAU * freq / eff_sr).cos();
                         res.b2 = -(r * r);
                     }
                     let y0 = sanitize(x + res.b1 * res.y1 + res.b2 * res.y2);
@@ -755,7 +783,7 @@ impl DspGraph {
             UgenOp::GrainSin { trig, dur, freq } => {
                 let tr = self.values[*trig];
                 let d = self.values[*dur].max(0.002);
-                let f = self.values[*freq].clamp(10.0, sr * 0.45);
+                let f = finite_or(self.values[*freq], 440.0).clamp(10.0, (eff_sr * 0.45).max(10.0));
                 let st = &mut self.states[idx];
                 let rising = tr > 0.0 && st.prev_trig <= 0.0;
                 st.prev_trig = tr;
@@ -784,8 +812,10 @@ impl DspGraph {
             } => {
                 let tr = self.values[*trig];
                 let d = self.values[*dur].max(0.002);
-                let cf = self.values[*car_freq].clamp(10.0, sr * 0.45);
-                let mf = self.values[*mod_freq].clamp(0.1, sr * 0.45);
+                let cf =
+                    finite_or(self.values[*car_freq], 440.0).clamp(10.0, (eff_sr * 0.45).max(10.0));
+                let mf =
+                    finite_or(self.values[*mod_freq], 200.0).clamp(0.1, (eff_sr * 0.45).max(0.1));
                 let idx_val = self.values[*index].clamp(-32.0, 32.0);
                 let st = &mut self.states[idx];
                 let rising = tr > 0.0 && st.prev_trig <= 0.0;
@@ -841,7 +871,7 @@ impl DspGraph {
                     let win = (PI * st.env_time / st.held.max(1e-4)).sin();
                     let y = if let Some(buf) = buffers.get(b_idx) {
                         let s = buf.read_linear(st.phase, 0, true);
-                        st.phase += st.phase2 * (buf.sample_rate / sr);
+                        st.phase += st.phase2 * (buf.sample_rate / eff_sr);
                         s * win
                     } else {
                         0.0
@@ -1128,7 +1158,7 @@ impl DspGraph {
             } => {
                 let x = self.values[*input];
                 let f = self.values[*freq].clamp(10.0, eff_sr * 0.45);
-                let s = self.values[*rs].clamp(0.1, 4.0);
+                let s = 1.0 / finite_or(self.values[*rs], 1.0).clamp(0.25, 10.0);
                 let gain_db = self.values[*db].clamp(-36.0, 36.0);
                 biquad_tick(
                     &mut self.states[idx],
@@ -1148,7 +1178,7 @@ impl DspGraph {
             } => {
                 let x = self.values[*input];
                 let f = self.values[*freq].clamp(10.0, eff_sr * 0.45);
-                let s = self.values[*rs].clamp(0.1, 4.0);
+                let s = 1.0 / finite_or(self.values[*rs], 1.0).clamp(0.25, 10.0);
                 let gain_db = self.values[*db].clamp(-36.0, 36.0);
                 biquad_tick(
                     &mut self.states[idx],
@@ -1279,16 +1309,17 @@ impl DspGraph {
                 )
             }
             UgenOp::Ringz { input, freq, decay } => {
-                let x = self.values[*input];
-                let f = self.values[*freq].clamp(10.0, eff_sr * 0.45);
-                let dec = self.values[*decay].max(0.0005);
+                let x = finite_or(self.values[*input], 0.0);
+                let f = finite_or(self.values[*freq], 440.0).clamp(10.0, (eff_sr * 0.45).max(10.0));
+                let dec = finite_or(self.values[*decay], 0.1).max(0.0005);
                 let st = &mut self.states[idx];
-                if f != st.bq_freq || dec != st.bq_q {
+                if f != st.bq_freq || dec != st.bq_q || eff_sr != st.bq_sr {
                     let r = (-6.907_755_278_982_137 / (dec * eff_sr))
                         .exp()
                         .clamp(0.0, 0.999_999);
                     st.bq_freq = f;
                     st.bq_q = dec;
+                    st.bq_sr = eff_sr;
                     st.bq_b1 = 2.0 * r * (TAU * f / eff_sr).cos();
                     st.bq_b2 = -(r * r);
                 }
@@ -1304,12 +1335,12 @@ impl DspGraph {
                 attack,
                 decay,
             } => {
-                let x = self.values[*input];
-                let f = self.values[*freq].clamp(10.0, eff_sr * 0.45);
-                let att = self.values[*attack].max(0.0005);
-                let dec = self.values[*decay].max(0.0005);
+                let x = finite_or(self.values[*input], 0.0);
+                let f = finite_or(self.values[*freq], 440.0).clamp(10.0, (eff_sr * 0.45).max(10.0));
+                let att = finite_or(self.values[*attack], 0.01).max(0.0005);
+                let dec = finite_or(self.values[*decay], 0.1).max(0.0005);
                 let st = &mut self.states[idx];
-                if f != st.bq_freq || att != st.bq_q || dec != st.bq_db {
+                if f != st.bq_freq || att != st.bq_q || dec != st.bq_db || eff_sr != st.bq_sr {
                     let cos_w = (TAU * f / eff_sr).cos();
                     let r_d = (-6.907_755_278_982_137 / (dec * eff_sr))
                         .exp()
@@ -1320,6 +1351,7 @@ impl DspGraph {
                     st.bq_freq = f;
                     st.bq_q = att;
                     st.bq_db = dec;
+                    st.bq_sr = eff_sr;
                     st.bq_b0 = 2.0 * r_d * cos_w;
                     st.bq_b1 = -(r_d * r_d);
                     st.bq_a1 = 2.0 * r_a * cos_w;
@@ -1336,18 +1368,20 @@ impl DspGraph {
                 out_d - out_a
             }
             UgenOp::MoogFF { input, freq, gain } => {
-                let x = self.values[*input];
-                let fc = self.values[*freq].clamp(20.0, eff_sr * 0.45);
-                let k = self.values[*gain].clamp(0.0, 4.0);
+                let x = finite_or(self.values[*input], 0.0);
+                let fc =
+                    finite_or(self.values[*freq], 1_000.0).clamp(20.0, (eff_sr * 0.45).max(20.0));
+                let k = finite_or(self.values[*gain], 0.0).clamp(0.0, 4.0);
                 let st = &mut self.states[idx];
                 // Exact Fontana (2007) zero-delay-feedback bilinear ladder matching SC `MoogFF`.
-                if fc != st.bq_freq {
+                if fc != st.bq_freq || eff_sr != st.bq_sr {
                     let g = (PI * fc / eff_sr).tan();
                     let inv = 1.0 / (1.0 + g);
                     let b0 = g * inv;
                     let a1 = (g - 1.0) * inv;
                     let b0_2 = b0 * b0;
                     st.bq_freq = fc;
+                    st.bq_sr = eff_sr;
                     st.bq_b0 = b0;
                     st.bq_a1 = a1;
                     st.bq_b2 = b0_2 * b0_2;
@@ -1369,10 +1403,10 @@ impl DspGraph {
                 out
             }
             UgenOp::OnePole { input, coef } => {
-                let x = self.values[*input];
-                let c = self.values[*coef].clamp(-0.9999, 0.9999);
+                let x = finite_or(self.values[*input], 0.0);
+                let c = finite_or(self.values[*coef], 0.0).clamp(-0.9999, 0.9999);
                 let st = &mut self.states[idx];
-                st.z1 = (1.0 - c.abs()) * x + c * st.z1;
+                st.z1 = sanitize_value((1.0 - c.abs()) * x + c * st.z1);
                 st.z1
             }
             UgenOp::OneZero { input, coef } => {
@@ -1502,16 +1536,18 @@ impl DspGraph {
                     st.z1 = sf.abs().max(0.5);
                     st.z2 = 0.0;
                 }
-                let step = dt * 20.0;
-                st.z2 -= g * step;
-                st.z1 += st.z2 * step;
                 let mut imp = 0.0;
-                if st.z1 <= 0.0 && st.z2 < 0.0 {
-                    st.z1 = 0.0;
-                    imp = (-st.z2).clamp(0.0, 1.0);
-                    st.z2 = -st.z2 * (1.0 - d) * (1.0 - fr * 0.5);
-                    if st.z2 < 1e-4 {
-                        st.z2 = 0.0;
+                if st.z1 > 0.0 || st.z2 > 0.0 {
+                    let step = dt * 20.0;
+                    st.z2 -= g * step;
+                    st.z1 += st.z2 * step;
+                    if st.z1 <= 0.0 && st.z2 < 0.0 {
+                        st.z1 = 0.0;
+                        imp = (-st.z2).clamp(0.0, 1.0);
+                        st.z2 = -st.z2 * (1.0 - d) * (1.0 - fr * 0.5);
+                        if st.z2 < 1e-4 {
+                            st.z2 = 0.0;
+                        }
                     }
                 }
                 imp
@@ -1531,15 +1567,19 @@ impl DspGraph {
                 dur,
                 normalize,
             } => {
-                let x = self.values[*input];
-                let lim = self.values[*level].abs().max(0.001);
-                let rel = self.values[*dur].max(0.002);
+                let x = finite_or(self.values[*input], 0.0);
+                let lim = finite_or(self.values[*level], 1.0).abs().max(0.001);
+                let rel = finite_or(self.values[*dur], 0.01).max(0.002);
                 let st = &mut self.states[idx];
-                if rel != st.bq_freq {
+                if !st.z1.is_finite() {
+                    st.z1 = 0.0;
+                }
+                if rel != st.bq_freq || eff_sr != st.bq_sr {
                     st.bq_freq = rel;
+                    st.bq_sr = eff_sr;
                     st.bq_b0 = (-1.0 / (rel * eff_sr)).exp();
                 }
-                let peak = x.abs();
+                let peak = x.abs().min(1e6);
                 st.z1 = if peak > st.z1 {
                     peak
                 } else {
@@ -1567,20 +1607,23 @@ impl DspGraph {
                 clamp_time,
                 relax_time,
             } => {
-                let x = self.values[*input];
-                let ctrl = self.values[*control].abs();
-                let th = self.values[*thresh].abs().max(1e-5);
-                let sb = self.values[*slope_below];
-                let sa = self.values[*slope_above];
-                let ct = self.values[*clamp_time].max(0.0005);
-                let rt = self.values[*relax_time].max(0.001);
+                let x = finite_or(self.values[*input], 0.0);
+                let ctrl = finite_or(self.values[*control], 0.0).abs();
+                let th = finite_or(self.values[*thresh], 0.5).abs().max(1e-5);
+                let sb = finite_or(self.values[*slope_below], 1.0);
+                let sa = finite_or(self.values[*slope_above], 1.0);
+                let ct = finite_or(self.values[*clamp_time], 0.01).max(0.0005);
+                let rt = finite_or(self.values[*relax_time], 0.1).max(0.001);
                 let st = &mut self.states[idx];
+                if !st.z1.is_finite() {
+                    st.z1 = 0.0;
+                }
                 let coef = if ctrl > st.z1 {
                     (-1.0 / (ct * eff_sr)).exp()
                 } else {
                     (-1.0 / (rt * eff_sr)).exp()
                 };
-                st.z1 = ctrl + coef * (st.z1 - ctrl);
+                st.z1 = sanitize_value(ctrl + coef * (st.z1 - ctrl));
                 let env = st.z1.max(1e-6);
                 let ratio = env / th;
                 let gain = if ratio < 1.0 {
@@ -1593,8 +1636,8 @@ impl DspGraph {
 
             // --- Delays, reverbs, smoothing, and spatial ---
             UgenOp::Delay { input, time, .. } => {
-                let x = self.values[*input];
-                let d = (self.values[*time].max(0.0) * eff_sr).max(1.0);
+                let x = finite_or(self.values[*input], 0.0);
+                let d = (finite_or(self.values[*time], 0.0).max(0.0) * eff_sr).max(1.0);
                 let st = &mut self.states[idx];
                 if let Some(ring) = &mut st.delay {
                     let y = ring.read_linear(d);
@@ -1610,9 +1653,9 @@ impl DspGraph {
                 decay,
                 ..
             } => {
-                let x = self.values[*input];
-                let d_secs = self.values[*delay].clamp(0.0001, MAX_DELAY_SECS);
-                let dec = self.values[*decay];
+                let x = finite_or(self.values[*input], 0.0);
+                let d_secs = finite_or(self.values[*delay], 0.01).clamp(0.0001, MAX_DELAY_SECS);
+                let dec = finite_or(self.values[*decay], 0.0);
                 let d_samples = (d_secs * eff_sr).max(1.0);
                 let fb = if dec.abs() < 1e-6 {
                     0.0
@@ -1635,9 +1678,9 @@ impl DspGraph {
                 decay,
                 ..
             } => {
-                let x = self.values[*input];
-                let d_secs = self.values[*delay].clamp(0.0001, MAX_DELAY_SECS);
-                let dec = self.values[*decay];
+                let x = finite_or(self.values[*input], 0.0);
+                let d_secs = finite_or(self.values[*delay], 0.01).clamp(0.0001, MAX_DELAY_SECS);
+                let dec = finite_or(self.values[*decay], 0.0);
                 let d_samples = (d_secs * eff_sr).max(1.0);
                 let g = if dec.abs() < 1e-6 {
                     0.0
@@ -1696,20 +1739,30 @@ impl DspGraph {
                 x * dry + wet * wet_gain
             }
             UgenOp::Lag { input, time, order } => {
-                let x = self.values[*input];
-                let t = self.values[*time].max(1e-5);
+                let x = sanitize_value(self.values[*input]);
+                let t = finite_or(self.values[*time], 0.1).max(1e-5);
                 let st = &mut self.states[idx];
-                if t != st.bq_freq {
+                if t != st.bq_freq || eff_sr != st.bq_sr {
                     st.bq_freq = t;
+                    st.bq_sr = eff_sr;
                     st.bq_b0 = (-6.907755 / (t * eff_sr)).exp().clamp(0.0, 0.99999);
                 }
-                let c = st.bq_b0;
-                st.z1 = x + c * (st.z1 - x);
-                if *order >= 2 {
-                    st.z2 = st.z1 + c * (st.z2 - st.z1);
+                if st.counter == 0 {
+                    st.counter = 1;
+                    st.z1 = x;
+                    st.z2 = x;
+                    st.z3 = x;
+                } else {
+                    let c = st.bq_b0;
+                    st.z1 = sanitize_value(x + c * (st.z1 - x));
+                    if *order >= 2 {
+                        st.z2 = sanitize_value(st.z1 + c * (st.z2 - st.z1));
+                    }
+                    if *order >= 3 {
+                        st.z3 = sanitize_value(st.z2 + c * (st.z3 - st.z2));
+                    }
                 }
                 if *order >= 3 {
-                    st.z3 = st.z2 + c * (st.z3 - st.z2);
                     st.z3
                 } else if *order >= 2 {
                     st.z2
@@ -1718,30 +1771,43 @@ impl DspGraph {
                 }
             }
             UgenOp::LagUD { input, up, down } => {
-                let x = self.values[*input];
+                let x = sanitize_value(self.values[*input]);
                 let st = &mut self.states[idx];
-                let t = if x >= st.z1 {
-                    self.values[*up].max(1e-5)
+                if st.counter == 0 {
+                    st.counter = 1;
+                    st.z1 = x;
                 } else {
-                    self.values[*down].max(1e-5)
-                };
-                let c = (-6.907755 / (t * eff_sr)).exp().clamp(0.0, 0.99999);
-                st.z1 = x + c * (st.z1 - x);
+                    let t = if x >= st.z1 {
+                        finite_or(self.values[*up], 0.1).max(1e-5)
+                    } else {
+                        finite_or(self.values[*down], 0.1).max(1e-5)
+                    };
+                    let c = (-6.907755 / (t * eff_sr)).exp().clamp(0.0, 0.99999);
+                    st.z1 = sanitize_value(x + c * (st.z1 - x));
+                }
                 st.z1
             }
             UgenOp::Slew { input, up, down } => {
-                let x = self.values[*input];
-                let max_up = self.values[*up].max(0.0) * dt;
-                let max_dn = self.values[*down].max(0.0) * dt;
+                let x = sanitize_value(self.values[*input]);
+                let max_up = finite_or(self.values[*up], 1.0).max(0.0) * dt;
+                let max_dn = finite_or(self.values[*down], 1.0).max(0.0) * dt;
                 let st = &mut self.states[idx];
-                let delta = x - st.z1;
-                st.z1 += if delta > max_up {
-                    max_up
-                } else if delta < -max_dn {
-                    -max_dn
+                if st.counter == 0 {
+                    st.counter = 1;
+                    st.z1 = x;
                 } else {
-                    delta
-                };
+                    let delta = x - st.z1;
+                    st.z1 = sanitize_value(
+                        st.z1
+                            + if delta > max_up {
+                                max_up
+                            } else if delta < -max_dn {
+                                -max_dn
+                            } else {
+                                delta
+                            },
+                    );
+                }
                 st.z1
             }
             UgenOp::FreqShift { input, freq, phase } => {
@@ -1780,12 +1846,13 @@ impl DspGraph {
                 window_size,
                 pitch_ratio,
             } => {
-                let x = self.values[*input];
-                let ratio = self.values[*pitch_ratio].clamp(0.05, 8.0);
+                let x = finite_or(self.values[*input], 0.0);
+                let ratio = finite_or(self.values[*pitch_ratio], 1.0).clamp(0.05, 8.0);
                 let st = &mut self.states[idx];
                 if let Some(ring) = st.delay.as_mut() {
                     let cap = ring.buf.len();
-                    let win_samps = (self.values[*window_size].clamp(0.005, 0.9) * eff_sr)
+                    let win_samps = (finite_or(self.values[*window_size], 0.2).clamp(0.005, 0.9)
+                        * eff_sr)
                         .clamp(64.0, (cap.saturating_sub(4)).max(64) as f64);
                     ring.push(x);
                     let rate_inc = (1.0 - ratio) / win_samps;
@@ -1836,7 +1903,7 @@ impl DspGraph {
             } => {
                 let g = custom_gate.map(|id| self.values[id]).unwrap_or(eff_gate);
                 let ts = time_scale
-                    .map(|id| self.values[id].clamp(1e-4, 1e4))
+                    .map(|id| finite_or(self.values[id], 1.0).clamp(1e-4, 1e4))
                     .unwrap_or(1.0);
                 let st = &mut self.states[idx];
                 let (y, finished) =
@@ -1850,14 +1917,15 @@ impl DspGraph {
                 y
             }
             UgenOp::Decay { input, decay } => {
-                let x = self.values[*input];
-                let d = self.values[*decay].max(1e-5);
+                let x = finite_or(self.values[*input], 0.0);
+                let d = finite_or(self.values[*decay], 0.1).max(1e-5);
                 let st = &mut self.states[idx];
-                if d != st.bq_freq {
+                if d != st.bq_freq || eff_sr != st.bq_sr {
                     st.bq_freq = d;
+                    st.bq_sr = eff_sr;
                     st.bq_b0 = (-6.907755 / (d * eff_sr)).exp();
                 }
-                st.z1 = x + st.bq_b0 * st.z1;
+                st.z1 = sanitize_value(x + st.bq_b0 * st.z1);
                 st.z1
             }
             UgenOp::Decay2 {
@@ -1865,18 +1933,19 @@ impl DspGraph {
                 attack,
                 decay,
             } => {
-                let x = self.values[*input];
-                let a = self.values[*attack].max(1e-5);
-                let d = self.values[*decay].max(1e-5);
+                let x = finite_or(self.values[*input], 0.0);
+                let a = finite_or(self.values[*attack], 0.01).max(1e-5);
+                let d = finite_or(self.values[*decay], 0.1).max(1e-5);
                 let st = &mut self.states[idx];
-                if a != st.bq_freq || d != st.bq_q {
+                if a != st.bq_freq || d != st.bq_q || eff_sr != st.bq_sr {
                     st.bq_freq = a;
                     st.bq_q = d;
+                    st.bq_sr = eff_sr;
                     st.bq_b0 = (-6.907755 / (a * eff_sr)).exp();
                     st.bq_b1 = (-6.907755 / (d * eff_sr)).exp();
                 }
-                st.z1 = x + st.bq_b1 * st.z1;
-                st.z2 = x + st.bq_b0 * st.z2;
+                st.z1 = sanitize_value(x + st.bq_b1 * st.z1);
+                st.z2 = sanitize_value(x + st.bq_b0 * st.z2);
                 st.z1 - st.z2
             }
             UgenOp::Line {
@@ -1980,16 +2049,21 @@ impl DspGraph {
             }
             UgenOp::TDelay { trig, dur } => {
                 let tr = self.values[*trig];
-                let d = self.values[*dur].max(0.0);
+                let d = finite_or(self.values[*dur], 0.0).max(0.0);
                 let st = &mut self.states[idx];
                 let rising = tr > 0.0 && st.prev_trig <= 0.0;
                 st.prev_trig = tr;
-                if rising {
-                    st.counter = ((d * eff_sr).round() as usize).max(1);
-                }
                 if st.counter > 0 {
                     st.counter -= 1;
                     if st.counter == 0 { 1.0 } else { 0.0 }
+                } else if rising {
+                    let n = (d * eff_sr).round() as usize;
+                    if n == 0 {
+                        1.0
+                    } else {
+                        st.counter = n;
+                        0.0
+                    }
                 } else {
                     0.0
                 }
@@ -2040,7 +2114,15 @@ impl DspGraph {
                 if let Some(src_st) = self.states.get(src_idx)
                     && matches!(
                         self.graph.nodes.get(src_idx).map(|n| &n.op),
-                        Some(UgenOp::EnvGen { .. } | UgenOp::Line { .. } | UgenOp::PlayBuf { .. })
+                        Some(
+                            UgenOp::EnvGen { .. }
+                                | UgenOp::Line { .. }
+                                | UgenOp::PlayBuf { .. }
+                                | UgenOp::Linen { .. }
+                                | UgenOp::LfGauss { .. }
+                                | UgenOp::RecordBuf { .. }
+                                | UgenOp::Duty { .. }
+                        )
                     )
                     && src_st.node_done
                 {
@@ -2113,8 +2195,11 @@ impl DspGraph {
                             st.phase = (st.phase - (sus.max(1e-5) / rel) * dt).max(0.0);
                             if st.phase <= 0.0 {
                                 st.counter = 0;
-                                if st.z1 > 0.5 && *done_action >= 2 {
-                                    self.done = true;
+                                if st.z1 > 0.5 {
+                                    st.node_done = true;
+                                    if *done_action >= 2 {
+                                        self.done = true;
+                                    }
                                 }
                             }
                         }
@@ -2139,16 +2224,19 @@ impl DspGraph {
                 attack,
                 release,
             } => {
-                let x = self.values[*input].abs();
-                let att = self.values[*attack].max(1e-5);
-                let rel = self.values[*release].max(1e-5);
+                let x = finite_or(self.values[*input], 0.0).abs();
+                let att = finite_or(self.values[*attack], 0.01).max(1e-5);
+                let rel = finite_or(self.values[*release], 0.01).max(1e-5);
                 let st = &mut self.states[idx];
+                if !st.z1.is_finite() {
+                    st.z1 = 0.0;
+                }
                 let coef = if x > st.z1 {
                     (-1.0 / (att * eff_sr)).exp()
                 } else {
                     (-1.0 / (rel * eff_sr)).exp()
                 };
-                st.z1 = x + coef * (st.z1 - x);
+                st.z1 = sanitize_value(x + coef * (st.z1 - x));
                 st.z1
             }
             UgenOp::Peak { input, trig } => {
@@ -2244,10 +2332,13 @@ impl DspGraph {
                 sanitize_value(min_a + scale * a_level(f))
             }
             UgenOp::PeakFollower { input, decay } => {
-                let x = self.values[*input].abs();
-                let d = self.values[*decay].clamp(0.0, 0.999_999);
+                let x = finite_or(self.values[*input], 0.0).abs();
+                let d = finite_or(self.values[*decay], 0.999).clamp(0.0, 0.999_999);
                 let st = &mut self.states[idx];
-                st.z1 = if x >= st.z1 { x } else { st.z1 * d };
+                if !st.z1.is_finite() {
+                    st.z1 = 0.0;
+                }
+                st.z1 = sanitize_value(if x >= st.z1 { x } else { st.z1 * d });
                 st.z1
             }
             UgenOp::ZeroCrossing { input } => {
@@ -2364,21 +2455,46 @@ impl DspGraph {
                 }
                 st.held
             }
-            UgenOp::Trig { input, dur } => {
-                let tr = self.values[*input];
-                let d = self.values[*dur].max(dt);
+            UgenOp::Trig {
+                input,
+                dur,
+                latch_amp,
+            } => {
+                let tr = finite_or(self.values[*input], 0.0);
+                let d = finite_or(self.values[*dur], dt).max(dt);
                 let st = &mut self.states[idx];
                 let rising = tr > 0.0 && st.prev_trig <= 0.0;
                 st.prev_trig = tr;
                 if rising {
                     st.env_time = d;
+                    st.held = if *latch_amp { tr } else { 1.0 };
                 }
                 if st.env_time > 0.0 {
                     st.env_time = (st.env_time - dt).max(0.0);
-                    1.0
+                    st.held
                 } else {
                     0.0
                 }
+            }
+            UgenOp::T2K { input } => {
+                let x = finite_or(self.values[*input], 0.0);
+                let st = &mut self.states[idx];
+                if x > 0.0 && st.prev_trig <= 0.0 {
+                    st.z1 = st.z1.max(x);
+                }
+                st.prev_trig = x;
+                if self.kr_counter == 0 {
+                    st.held = st.z1;
+                    st.z1 = 0.0;
+                }
+                st.held
+            }
+            UgenOp::T2A { input } => {
+                let x = finite_or(self.values[*input], 0.0);
+                let st = &mut self.states[idx];
+                let rising = x > 0.0 && st.prev_trig <= 0.0;
+                st.prev_trig = x;
+                if rising { x } else { 0.0 }
             }
             UgenOp::Stepper {
                 trig,
@@ -2458,12 +2574,17 @@ impl DspGraph {
                 let st = &mut self.states[idx];
                 if rst > 0.0 && st.phase2 <= 0.0 {
                     st.counter = 0;
+                    st.demand_slots.fill(state::DemandSlot::default());
                 }
                 st.phase2 = rst;
                 let rising = tr > 0.0 && st.prev_trig <= 0.0;
                 st.prev_trig = tr;
                 if rising {
-                    st.held = step_demand(spec, st);
+                    let (val, done) = step_demand(spec, st);
+                    st.held = val;
+                    if done {
+                        st.node_done = true;
+                    }
                 }
                 st.held
             }
@@ -2472,6 +2593,7 @@ impl DspGraph {
                 level_spec,
                 reset,
                 trigger_mode,
+                done_action,
             } => {
                 let rst = self.values[*reset];
                 let st = &mut self.states[idx];
@@ -2480,16 +2602,26 @@ impl DspGraph {
                 if rst_rising {
                     st.counter = 0;
                     st.phase = 0.0;
+                    st.node_done = false;
+                    st.demand_slots.fill(state::DemandSlot::default());
                 }
                 let mut triggered = false;
-                if st.counter == 0 || st.phase <= 0.0 {
+                if !st.node_done && (st.counter == 0 || st.phase <= 0.0) {
                     let cur_idx = st.counter;
-                    let dur_val = eval_demand_at(dur_spec, cur_idx, st).max(dt);
-                    let lvl_val = eval_demand_at(level_spec, cur_idx, st);
-                    st.counter = cur_idx.saturating_add(1);
-                    st.phase = dur_val;
-                    st.held = lvl_val;
-                    triggered = true;
+                    let dur_slots = dur_spec.state_slot_count();
+                    let (raw_dur, dur_done) = eval_demand_at(dur_spec, cur_idx, st, 0);
+                    let (lvl_val, lvl_done) = eval_demand_at(level_spec, cur_idx, st, dur_slots);
+                    if dur_done || lvl_done {
+                        st.node_done = true;
+                        if *done_action >= 2 {
+                            self.done = true;
+                        }
+                    } else {
+                        st.counter = cur_idx.saturating_add(1);
+                        st.phase = finite_or(raw_dur, dt).max(dt);
+                        st.held = lvl_val;
+                        triggered = true;
+                    }
                 }
                 st.phase -= dt;
                 if *trigger_mode {
@@ -2529,9 +2661,14 @@ impl DspGraph {
                 {
                     let frames = buf.frames() as f64;
                     let y = buf.read_linear(st.phase, 0, looped);
-                    st.phase += r_val;
-                    if !looped && (st.phase >= frames || st.phase < 0.0) && *done_action >= 2 {
-                        self.done = true;
+                    st.phase = finite_or(st.phase + finite_or(r_val, 0.0), 0.0);
+                    if looped {
+                        st.phase = st.phase.rem_euclid(frames);
+                    } else if st.phase >= frames || st.phase < 0.0 {
+                        st.node_done = true;
+                        if *done_action >= 2 {
+                            self.done = true;
+                        }
                     }
                     y
                 } else {
@@ -2596,6 +2733,7 @@ impl DspGraph {
                                 st.phase = 0.0;
                             } else {
                                 st.z2 = 1.0;
+                                st.node_done = true;
                                 if *done_action >= 2 {
                                     self.done = true;
                                 }
@@ -2648,13 +2786,19 @@ impl DspGraph {
                 let ch = *channel % MAX_LOCAL_CHANNELS;
                 if !self.scalar_initialized {
                     *default
+                } else if self.graph.nodes[idx].rate == Rate::Control {
+                    self.local_kr_prev[ch]
                 } else {
                     self.local_prev[ch]
                 }
             }
             UgenOp::LocalOut { channel, input } => {
                 let ch = *channel % MAX_LOCAL_CHANNELS;
-                self.local_next[ch] = sanitize(self.values[*input]);
+                if self.graph.nodes[idx].rate == Rate::Control {
+                    self.local_kr_next[ch] = sanitize_value(self.values[*input]);
+                } else {
+                    self.local_next[ch] = sanitize(self.values[*input]);
+                }
                 0.0
             }
             UgenOp::In {
@@ -2662,9 +2806,9 @@ impl DspGraph {
                 channel,
                 is_control,
             } => {
-                let b_idx = self.values[*bus].max(0.0) as usize;
+                let b_idx = finite_or(self.values[*bus], 0.0).max(0.0) as usize;
                 if *is_control {
-                    buses.read_control(b_idx + *channel)
+                    buses.read_control(b_idx.saturating_add(*channel))
                 } else {
                     buses.read_audio(b_idx, *channel)
                 }
@@ -2675,13 +2819,13 @@ impl DspGraph {
                 is_control,
             } => {
                 if *is_control {
-                    buses.read_control(*bus + *channel)
+                    buses.read_control(bus.saturating_add(*channel))
                 } else {
                     buses.read_audio(*bus, *channel)
                 }
             }
             UgenOp::InFeedback { bus, channel } => {
-                let b_idx = self.values[*bus].max(0.0) as usize;
+                let b_idx = finite_or(self.values[*bus], 0.0).max(0.0) as usize;
                 buses.read_audio_feedback(b_idx, *channel)
             }
             UgenOp::OutBus {
@@ -2692,11 +2836,11 @@ impl DspGraph {
                 xfade,
                 is_control,
             } => {
-                let b_idx = self.values[*bus].max(0.0) as usize;
+                let b_idx = finite_or(self.values[*bus], 0.0).max(0.0) as usize;
                 let sig = self.values[*input];
                 let xf = xfade.map(|id| self.values[id]).unwrap_or(0.5);
                 if *is_control {
-                    buses.write_control(b_idx + *channel, sig, *mode, xf);
+                    buses.write_control(b_idx.saturating_add(*channel), sig, *mode, xf);
                 } else {
                     buses.write_audio(b_idx, *channel, sig * voice_gain, *mode, xf);
                     *wrote_audio_bus = true;

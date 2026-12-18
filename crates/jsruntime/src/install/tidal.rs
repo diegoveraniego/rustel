@@ -337,13 +337,19 @@ fn lane_id_from_str(s: &str) -> String {
 
 fn canonical_lane_id<'js>(ctx: &Ctx<'js>, value: rquickjs::Value<'js>) -> rquickjs::Result<String> {
     if let Some((pat, _)) = unwrap_pattern(&value) {
-        let sample = pat.as_pure().or_else(|| {
-            let span = rustel_core::TimeSpan::new(Fraction::ZERO, Fraction::ONE);
-            pat.query(&rustel_core::State::new(span))
-                .into_iter()
-                .next()
-                .map(|hap| hap.value)
-        });
+        let sample = match pat.as_pure() {
+            Some(val) => Some(val),
+            None => {
+                let effects = host_effect_boundary(ctx)?;
+                let _policy = EffectPolicyScope::enter_state(&effects, EffectPolicy::NONE);
+                let span = rustel_core::TimeSpan::new(Fraction::ZERO, Fraction::ONE);
+                pat.try_query_state_with_budget(&rustel_core::State::new(span), 1024)
+                    .map_err(|limit| rquickjs::Exception::throw_range(ctx, &limit.to_string()))?
+                    .into_iter()
+                    .next()
+                    .map(|hap| hap.value)
+            }
+        };
         if let Some(val) = sample {
             return match val {
                 Value::F64(n) => lane_id_from_number(ctx, n),

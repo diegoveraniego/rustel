@@ -33,6 +33,8 @@ const NO_RETRIG_SCORE: u64 = 2;
 const MAX_QUEUED_NOTES: usize = 64;
 /// Maximum sample-accurate parameter updates buffered inside one audio callback block.
 const MAX_QUEUED_PARAMS: usize = 256;
+/// Maximum active `ScProgramSpec` entries (score plus setup) published at once.
+const MAX_ACTIVE_SPECS: usize = 256;
 /// Maximum retained `ScProgramSpec` entries per session (evicts oldest non-active presets).
 const MAX_RETAINED_SPECS: usize = 512;
 /// Maximum cumulative buffer sample bytes retained across cached `ScProgramSpec`s.
@@ -119,6 +121,8 @@ pub(crate) struct SuperColliderInsert {
     has_explicit_crossfade: bool,
     no_retrig_frame: Option<u32>,
     cut_at: Option<u32>,
+    pings: [(u32, u32); MAX_QUEUED_NOTES],
+    ping_count: usize,
     notes: [ScheduledNote; MAX_QUEUED_NOTES],
     note_count: usize,
     params: [ScheduledParam; MAX_QUEUED_PARAMS],
@@ -156,6 +160,8 @@ impl SuperColliderInsert {
             has_explicit_crossfade,
             no_retrig_frame: None,
             cut_at: None,
+            pings: [(0, 0); MAX_QUEUED_NOTES],
+            ping_count: 0,
             notes: [ScheduledNote {
                 frames: 0,
                 pitch: 60.0,
@@ -189,6 +195,31 @@ impl SuperColliderInsert {
                 };
             }
         }
+
+        // Dispatch persistent lease pings due at `offset` after any cut at `offset`
+        // so a cut followed immediately by a ping keeps the persistent synth running.
+        let mut ping_write = 0usize;
+        for i in 0..self.ping_count {
+            let (frames, lease) = self.pings[i];
+            if frames == offset {
+                let was_playing = self.persistent_state.is_playing();
+                self.persistent_state = if !was_playing && !self.has_explicit_crossfade {
+                    PersistentState::FadingIn {
+                        fade_left: self.persistent_fade_total,
+                        lease,
+                    }
+                } else if let PersistentState::FadingIn { fade_left, .. } = self.persistent_state {
+                    PersistentState::FadingIn { fade_left, lease }
+                } else {
+                    PersistentState::Running { lease }
+                };
+                self.engine.resume_persistent();
+            } else {
+                self.pings[ping_write] = (frames, lease);
+                ping_write += 1;
+            }
+        }
+        self.ping_count = ping_write;
 
         // Apply parameter updates due at `offset` first so newly triggered notes see them.
         let mut p_write = 0usize;
@@ -232,6 +263,11 @@ impl SuperColliderInsert {
         {
             next = cut;
         }
+        for &(f, _) in self.pings.iter().take(self.ping_count) {
+            if f > after && f < next {
+                next = f;
+            }
+        }
         for param in self.params.iter().take(self.param_count) {
             let f = param.frames;
             if f > after && f < next {
@@ -249,6 +285,9 @@ impl SuperColliderInsert {
 
     #[inline]
     fn advance_queues(&mut self, frames: u32) {
+        for (f, _) in self.pings.iter_mut().take(self.ping_count) {
+            *f = f.saturating_sub(frames);
+        }
         for param in self.params.iter_mut().take(self.param_count) {
             param.frames = param.frames.saturating_sub(frames);
         }
@@ -322,18 +361,15 @@ impl OrbitInsert for SuperColliderInsert {
         match ScCommand::decode(score, self.persistent_default_lease_frames) {
             Some(ScCommand::PersistentPing { lease_frames }) => {
                 let lease = lease_frames.saturating_add(self.persistent_grace_frames);
-                let was_playing = self.persistent_state.is_playing();
-                self.persistent_state = if !was_playing && !self.has_explicit_crossfade {
-                    PersistentState::FadingIn {
-                        fade_left: self.persistent_fade_total,
-                        lease,
-                    }
-                } else if let PersistentState::FadingIn { fade_left, .. } = self.persistent_state {
-                    PersistentState::FadingIn { fade_left, lease }
-                } else {
-                    PersistentState::Running { lease }
-                };
-                self.engine.resume_persistent();
+                if let Some((_, existing)) = self.pings[..self.ping_count]
+                    .iter_mut()
+                    .find(|(f, _)| *f == frames)
+                {
+                    *existing = (*existing).max(lease);
+                } else if self.ping_count < MAX_QUEUED_NOTES {
+                    self.pings[self.ping_count] = (frames, lease);
+                    self.ping_count += 1;
+                }
             }
             Some(ScCommand::NoRetrig) => {
                 self.no_retrig_frame = Some(frames);
@@ -360,6 +396,15 @@ impl OrbitInsert for SuperColliderInsert {
             }
         }
         self.note_count = n_write;
+        let mut p_write = 0usize;
+        for i in 0..self.ping_count {
+            let ping = self.pings[i];
+            if ping.0 < frames {
+                self.pings[p_write] = ping;
+                p_write += 1;
+            }
+        }
+        self.ping_count = p_write;
         self.cut_at = Some(match self.cut_at {
             Some(prev) => prev.min(frames),
             None => frames,
@@ -369,6 +414,7 @@ impl OrbitInsert for SuperColliderInsert {
     fn reset(&mut self) {
         self.note_count = 0;
         self.param_count = 0;
+        self.ping_count = 0;
         self.no_retrig_frame = None;
         self.cut_at = None;
         self.persistent_state = PersistentState::Stopped;
@@ -379,7 +425,10 @@ impl OrbitInsert for SuperColliderInsert {
     }
 
     fn busy(&self) -> bool {
-        self.note_count > 0 || self.persistent_state.is_audible() || self.engine.has_active_voices()
+        self.note_count > 0
+            || self.ping_count > 0
+            || self.persistent_state.is_audible()
+            || self.engine.has_active_voices()
     }
 
     fn tail_frames(&self) -> u32 {
@@ -454,13 +503,16 @@ impl OrbitInsert for SuperColliderInsert {
                             }
                         }
                         PersistentState::FadingOut { mut fade_left } => {
+                            let scale_mix = !self.engine.has_active_voices();
                             for idx in start..end {
                                 if fade_left > 0 {
-                                    let gain = fade_left as f32 / denom;
-                                    left[idx] *= gain;
-                                    right[idx] *= gain;
+                                    if scale_mix {
+                                        let gain = fade_left as f32 / denom;
+                                        left[idx] *= gain;
+                                        right[idx] *= gain;
+                                    }
                                     fade_left -= 1;
-                                } else {
+                                } else if scale_mix {
                                     left[idx] = 0.0;
                                     right[idx] = 0.0;
                                 }
@@ -515,6 +567,8 @@ pub(crate) struct ScRegistry {
     preset_names: Arc<[String]>,
     post_lines: Arc<[String]>,
     has_persistent: bool,
+    /// Specs referenced by this snapshot, kept alive across eviction during multi-save replay.
+    specs: Vec<(InsertKey, Arc<ScProgramSpec>)>,
 }
 
 impl Default for ScRegistry {
@@ -525,6 +579,7 @@ impl Default for ScRegistry {
             preset_names: Arc::from([]),
             post_lines: Arc::from([]),
             has_persistent: false,
+            specs: Vec::new(),
         }
     }
 }
@@ -538,10 +593,14 @@ impl ScRegistry {
     ) -> Self {
         let mut presets = Vec::with_capacity(active_keys.len());
         let mut name_to_idx = HashMap::with_capacity(preset_names.len());
+        let mut retained_specs = Vec::with_capacity(active_keys.len());
         let mut has_persistent = false;
 
         for (idx, &key) in active_keys.iter().enumerate() {
             let spec = specs.get(&key);
+            if let Some(spec) = spec {
+                retained_specs.push((key, Arc::clone(spec)));
+            }
             let (param_names, consumed_controls, has_synth_def) = if let Some(def) =
                 spec.and_then(|s| s.synth_def.as_ref())
             {
@@ -582,6 +641,7 @@ impl ScRegistry {
             preset_names: Arc::from(preset_names.to_vec()),
             post_lines: Arc::from(post_lines.to_vec()),
             has_persistent,
+            specs: retained_specs,
         }
     }
 
@@ -882,6 +942,9 @@ struct Store {
     /// subsequent score evaluations without inline `scd` keep them available.
     setup_keys: Vec<InsertKey>,
     setup_names: Vec<String>,
+    /// Score-layer local-index -> `InsertKey` mapping (without setup additions).
+    score_keys: Vec<InsertKey>,
+    score_names: Vec<String>,
     /// Active score-layer local-index -> `InsertKey` mapping (followed by non-overridden setup keys).
     active_keys: Vec<InsertKey>,
     /// Human-readable synth/proxy names aligned with `active_keys`.
@@ -929,9 +992,18 @@ impl Store {
                 plugin: PLUGIN_ID,
                 preset: self.next_preset,
             };
-            self.spec_buffer_bytes = self
-                .spec_buffer_bytes
-                .saturating_add(spec_buffer_bytes(&spec));
+            let buf_ptr = (!spec.buffers.is_empty())
+                .then(|| Arc::as_ptr(&spec.buffers) as *const () as usize);
+            let shared_buf = buf_ptr.is_some_and(|ptr| {
+                self.specs.values().any(|s| {
+                    !s.buffers.is_empty() && Arc::as_ptr(&s.buffers) as *const () as usize == ptr
+                })
+            });
+            if !shared_buf {
+                self.spec_buffer_bytes = self
+                    .spec_buffer_bytes
+                    .saturating_add(spec_buffer_bytes(&spec));
+            }
             self.specs.insert(key, spec);
             key
         }
@@ -946,6 +1018,44 @@ impl Store {
         ));
     }
 
+    fn rebuild_active_and_publish(&mut self) {
+        let mut new_keys = Vec::with_capacity(
+            (self.score_keys.len() + self.setup_keys.len()).min(MAX_ACTIVE_SPECS),
+        );
+        let mut new_names = Vec::with_capacity(
+            (self.score_names.len() + self.setup_names.len()).min(MAX_ACTIVE_SPECS),
+        );
+        let mut new_chains = HashSet::new();
+        for (&key, name) in self
+            .score_keys
+            .iter()
+            .zip(self.score_names.iter())
+            .take(MAX_ACTIVE_SPECS)
+        {
+            new_keys.push(key);
+            new_names.push(name.clone());
+            new_chains.insert(sc_chain_id(key.preset));
+        }
+        let score_names: HashSet<&str> = new_names.iter().map(String::as_str).collect();
+        let additions: Vec<(InsertKey, String)> = self
+            .setup_keys
+            .iter()
+            .zip(self.setup_names.iter())
+            .filter(|(_, name)| !score_names.contains(name.as_str()))
+            .take(MAX_ACTIVE_SPECS.saturating_sub(new_keys.len()))
+            .map(|(&k, n)| (k, n.clone()))
+            .collect();
+        for (key, name) in additions {
+            new_keys.push(key);
+            new_names.push(name);
+            new_chains.insert(sc_chain_id(key.preset));
+        }
+        self.active_keys = new_keys;
+        self.preset_names = new_names;
+        self.chains = new_chains;
+        self.publish_registry();
+    }
+
     fn evict_if_needed(&mut self) {
         if self.specs.len() <= MAX_RETAINED_SPECS
             && self.spec_buffer_bytes <= MAX_RETAINED_BUFFER_BYTES
@@ -954,6 +1064,7 @@ impl Store {
         }
         let mut active: HashSet<InsertKey> = self.active_keys.iter().copied().collect();
         active.extend(self.setup_keys.iter().copied());
+        active.extend(self.score_keys.iter().copied());
         let mut inactive: Vec<InsertKey> = self
             .specs
             .keys()
@@ -988,6 +1099,13 @@ impl State {
     /// Snapshot this state with a per-save registry timeline for multi-save session exports.
     pub(crate) fn with_render_timeline(&self, saves: Vec<(f64, Arc<ScRegistry>)>) -> Self {
         let mut store = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Restore any specs evicted during replay so earlier save timelines resolve cleanly.
+        for (_, registry) in &saves {
+            for (key, spec) in &registry.specs {
+                store.specs.entry(*key).or_insert_with(|| Arc::clone(spec));
+            }
+        }
+        store.spec_buffer_bytes = retained_buffer_bytes(&store.specs);
         if let Some((_, first)) = saves.first() {
             store.registry = Arc::clone(first);
         }
@@ -1078,28 +1196,36 @@ impl State {
     }
 
     /// Commit setup-layer SynthDefs so they persist across subsequent score evaluations.
+    /// Merges by name with previously committed setup SynthDefs and republishes immediately.
     pub(crate) fn commit_setup(&self, candidate: Candidate) {
         let mut store = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let prev_setup = std::mem::take(&mut store.setup_keys);
+        let prev_names = std::mem::take(&mut store.setup_names);
         let mut claimed = vec![false; prev_setup.len()];
-        let mut new_setup_keys = Vec::with_capacity(candidate.programs.len());
-        for spec in candidate.programs {
+        let mut merged_keys = prev_setup.clone();
+        let mut merged_names = prev_names;
+        for (idx, spec) in candidate
+            .programs
+            .into_iter()
+            .take(MAX_ACTIVE_SPECS)
+            .enumerate()
+        {
             let key = store.alloc_or_reuse_key(spec, &prev_setup, &mut claimed);
-            new_setup_keys.push(key);
+            let name = candidate
+                .preset_names
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("synth{idx}"));
+            if let Some(pos) = merged_names.iter().position(|existing| existing == &name) {
+                merged_keys[pos] = key;
+            } else if merged_keys.len() < MAX_ACTIVE_SPECS {
+                merged_keys.push(key);
+                merged_names.push(name);
+            }
         }
-        store.setup_keys = new_setup_keys.clone();
-        store.setup_names = candidate.preset_names.clone();
-        // If no score-layer programs are active, make setup SynthDefs immediately visible.
-        if store.active_keys.is_empty() {
-            store.active_keys = new_setup_keys;
-            store.preset_names = candidate.preset_names;
-            store.chains = store
-                .active_keys
-                .iter()
-                .map(|k| sc_chain_id(k.preset))
-                .collect();
-            store.publish_registry();
-        }
+        store.setup_keys = merged_keys;
+        store.setup_names = merged_names;
+        store.rebuild_active_and_publish();
         store.evict_if_needed();
     }
 
@@ -1108,72 +1234,49 @@ impl State {
     /// unaffected voices or persistent synths, while retaining setup-layer SynthDefs.
     pub(crate) fn commit(&self, candidate: Candidate) {
         let mut store = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_active = std::mem::take(&mut store.active_keys);
-        let mut claimed_prev = vec![false; prev_active.len()];
-        let mut new_keys = Vec::with_capacity(candidate.programs.len() + store.setup_keys.len());
-        let mut new_names =
-            Vec::with_capacity(candidate.preset_names.len() + store.setup_names.len());
-        let mut new_chains = HashSet::with_capacity(candidate.programs.len());
+        let prev_score = std::mem::take(&mut store.score_keys);
+        let mut claimed_prev = vec![false; prev_score.len()];
+        let count = candidate.programs.len().min(MAX_ACTIVE_SPECS);
+        let mut new_keys = Vec::with_capacity(count);
+        let mut new_names = Vec::with_capacity(count);
 
-        for (idx, spec) in candidate.programs.into_iter().enumerate() {
-            let key = store.alloc_or_reuse_key(spec, &prev_active, &mut claimed_prev);
+        for (idx, spec) in candidate.programs.into_iter().take(count).enumerate() {
+            let key = store.alloc_or_reuse_key(spec, &prev_score, &mut claimed_prev);
             new_keys.push(key);
             if let Some(name) = candidate.preset_names.get(idx) {
                 new_names.push(name.clone());
             } else {
                 new_names.push(format!("synth{idx}"));
             }
-            new_chains.insert(sc_chain_id(key.preset));
         }
 
-        // Append setup-layer SynthDefs whose names were not overridden by the score.
-        let score_names: HashSet<&str> = new_names.iter().map(String::as_str).collect();
-        let setup_additions: Vec<(InsertKey, String)> = store
-            .setup_keys
-            .iter()
-            .zip(store.setup_names.iter())
-            .filter(|(_, name)| !score_names.contains(name.as_str()))
-            .map(|(&k, n)| (k, n.clone()))
-            .collect();
-        for (key, name) in setup_additions {
-            new_keys.push(key);
-            new_names.push(name);
-            new_chains.insert(sc_chain_id(key.preset));
-        }
-
-        store.active_keys = new_keys;
-        store.preset_names = new_names;
+        store.score_keys = new_keys;
+        store.score_names = new_names;
         store.post_lines = candidate.post_lines;
-        store.chains = new_chains;
         store.midi_defs = candidate.midi_defs;
         store.osc_defs = candidate.osc_defs;
-        store.publish_registry();
+        store.rebuild_active_and_publish();
         store.evict_if_needed();
     }
 
     /// Clear score-layer SuperCollider lanes while keeping setup-layer SynthDefs active.
     pub(crate) fn clear_score_if_active(&self) {
         let mut store = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let setup_keys = store.setup_keys.clone();
-        let setup_names = store.setup_names.clone();
-        let needs_clear = store.active_keys != setup_keys
+        let needs_clear = !store.score_keys.is_empty()
+            || store.active_keys != store.setup_keys
             || !store.post_lines.is_empty()
             || !store.midi_defs.is_empty()
             || !store.osc_defs.is_empty();
         if !needs_clear {
             return;
         }
-        store.active_keys = setup_keys;
-        store.preset_names = setup_names;
+        store.score_keys.clear();
+        store.score_names.clear();
         store.post_lines.clear();
-        store.chains = store
-            .active_keys
-            .iter()
-            .map(|k| sc_chain_id(k.preset))
-            .collect();
         store.midi_defs.clear();
         store.osc_defs.clear();
-        store.publish_registry();
+        store.rebuild_active_and_publish();
+        store.evict_if_needed();
     }
 
     /// Construct a fresh `SuperColliderInsert` off the audio thread.
@@ -1288,11 +1391,11 @@ fn resolve_buffers(requests: &[BufferRequest], access: &ScoreImportAccess) -> Ve
             {
                 let remaining = MAX_TOTAL_BUFFER_BYTES.saturating_sub(total_bytes);
                 let budget = MAX_WAV_BYTES.min(remaining);
-                if let Some((buf, bytes_read)) =
-                    try_load_wav_buffer(path, *start_frame, *num_frames, access, budget)
-                {
-                    files_loaded += 1;
-                    total_bytes = total_bytes.saturating_add(bytes_read);
+                files_loaded += 1;
+                let (loaded, charged) =
+                    try_load_wav_buffer(path, *start_frame, *num_frames, access, budget, remaining);
+                total_bytes = total_bytes.saturating_add(charged);
+                if let Some(buf) = loaded {
                     return buf;
                 }
             }
@@ -1307,23 +1410,40 @@ fn try_load_wav_buffer(
     num_frames: Option<usize>,
     access: &ScoreImportAccess,
     max_bytes: usize,
-) -> Option<(ScBuffer, usize)> {
-    let bytes = access.read_local_buffer(path, max_bytes).ok()?;
+    max_decoded_bytes: usize,
+) -> (Option<ScBuffer>, usize) {
+    let Ok(bytes) = access.read_local_buffer(path, max_bytes) else {
+        return (None, 0);
+    };
     let bytes_read = bytes.len();
-    let decoded = rustel_audio::decode_wav(&bytes).ok()?;
+    let Ok(decoded) = rustel_audio::decode_wav(&bytes) else {
+        return (None, bytes_read);
+    };
+    let decoded_bytes = decoded
+        .pcm()
+        .len()
+        .saturating_mul(std::mem::size_of::<f32>());
+    let charged = bytes_read.max(decoded_bytes);
+    if decoded_bytes > max_decoded_bytes {
+        return (None, charged);
+    }
     let channels = usize::from(decoded.channels().max(1));
     let frames = decoded.frames();
     if frames == 0 || start_frame >= frames {
-        return None;
+        return (None, charged);
     }
     let end = num_frames
         .map(|n| start_frame.saturating_add(n).min(frames))
         .unwrap_or(frames);
     let slice = decoded.pcm()[start_frame * channels..end * channels].to_vec();
-    Some((
-        ScBuffer::from_interleaved(f64::from(decoded.sample_rate().max(1)), channels, slice),
-        bytes_read,
-    ))
+    (
+        Some(ScBuffer::from_interleaved(
+            f64::from(decoded.sample_rate().max(1)),
+            channels,
+            slice,
+        )),
+        charged,
+    )
 }
 
 /// True when two compiled `ScProgramSpec`s have identical DSP graphs, parameters,

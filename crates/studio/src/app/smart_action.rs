@@ -695,18 +695,28 @@ const PULLED: &str = "value pulled into range \u{b7} Enter writes";
 /// Where the popup goes: hanging off the caret, pulled back onto the
 /// screen when the caret is near an edge.
 pub(super) fn geometry(frame: Rect, anchor: (u16, u16), rows: u16) -> Rect {
-    let width = 44.min(frame.width.saturating_sub(2)).max(20);
-    let height = (rows + 2).min(frame.height.saturating_sub(1)).max(3);
+    let width = 44
+        .min(frame.width.saturating_sub(2))
+        .max(20)
+        .min(frame.width);
+    let height = rows
+        .saturating_add(2)
+        .min(frame.height.saturating_sub(1))
+        .max(3)
+        .min(frame.height);
     let x = anchor
         .0
-        .min(frame.right().saturating_sub(width + 1))
+        .min(frame.right().saturating_sub(width.saturating_add(1)))
         .max(frame.x);
-    // Below the caret if it fits, above it otherwise, never on top of it.
-    let y = if anchor.1 + 1 + height <= frame.bottom() {
-        anchor.1 + 1
+    // Below the caret if it fits, above it otherwise, never on top of it,
+    // and clamped onto the frame if a resize left the anchor outside it.
+    let y = if anchor.1.saturating_add(1).saturating_add(height) <= frame.bottom() {
+        anchor.1.saturating_add(1)
     } else {
-        anchor.1.saturating_sub(height).max(frame.y)
-    };
+        anchor.1.saturating_sub(height)
+    }
+    .min(frame.bottom().saturating_sub(height))
+    .max(frame.y);
     Rect::new(x, y, width, height)
 }
 
@@ -1358,10 +1368,14 @@ impl SmartAction {
 
     /// Where the field's caret is drawn, while the form is up.
     pub(super) fn form_caret(&self, area: Rect) -> Option<(u16, u16)> {
+        if area.width < 3 || area.height < 3 {
+            return None;
+        }
         let form = self.form.as_ref()?;
         let typed = UnicodeWidthStr::width(&form.text()[..form.cursor]) as u16;
         let column = field_value_x(area) + typed;
-        Some((column.min(area.right() - 2), area.y + 1 + form.field as u16))
+        let y = area.y + 1 + form.field as u16;
+        (y + 1 < area.bottom()).then_some((column.min(area.right() - 2), y))
     }
 }
 
@@ -1397,7 +1411,9 @@ pub(super) fn render(
             Rect::new(area.x + 1, y, area.width.saturating_sub(2), 1),
         );
     }
-    if let Some((x, y)) = caret {
+    if let Some((x, y)) = caret
+        && frame.area().contains((x, y).into())
+    {
         frame.set_cursor_position((x, y));
     }
 }
@@ -2860,6 +2876,26 @@ mod tests {
 
             app.dispatch_editor(Command::Undo).expect("undo unstack");
             assert_eq!(app.editor().source(), stacked);
+        }
+
+        #[test]
+        fn geometry_stays_inside_shrunk_and_zero_sized_frames() {
+            for (frame, anchor, rows) in [
+                (Rect::new(0, 0, 80, 15), (10, 20), 3),
+                (Rect::new(0, 0, 10, 2), (5, 1), 3),
+                (Rect::new(0, 0, 80, 0), (10, 0), 3),
+                (Rect::new(5, 3, 0, 0), (99, 99), 3),
+            ] {
+                let area = crate::app::smart_action::geometry(frame, anchor, rows);
+                assert!(
+                    area.x >= frame.x && area.right() <= frame.right(),
+                    "{area:?} vs {frame:?}"
+                );
+                assert!(
+                    area.y >= frame.y && area.bottom() <= frame.bottom(),
+                    "{area:?} vs {frame:?}"
+                );
+            }
         }
     }
 }

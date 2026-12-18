@@ -23,15 +23,28 @@ impl<'r> GraphBuilder<'r> {
     }
 
     pub(super) fn extract_const_array(&mut self, expr: &Expr) -> Vec<f64> {
+        if matches!(expr.kind, ExprKind::Nil) {
+            return Vec::new();
+        }
         if let ExprKind::Array(items) = &expr.kind {
             return items
                 .iter()
                 .filter_map(|e| self.eval_const_num_in_graph(e))
                 .collect();
         }
-        self.eval_const_num_in_graph(expr)
-            .map(|n| vec![n])
-            .unwrap_or_default()
+        match self.eval_val(expr) {
+            Ok(GraphVal::Nil) | Err(_) => Vec::new(),
+            Ok(GraphVal::List(items)) => items
+                .iter()
+                .filter_map(|v| self.try_const_num_val(v))
+                .collect(),
+            Ok(GraphVal::Sig(sig)) => sig
+                .channels()
+                .into_iter()
+                .filter_map(|id| self.const_val(id))
+                .collect(),
+            Ok(other) => self.try_const_num_val(&other).into_iter().collect(),
+        }
     }
 
     #[inline(never)]
@@ -49,21 +62,27 @@ impl<'r> GraphBuilder<'r> {
                 let mut per_item: Vec<Vec<usize>> = Vec::with_capacity(items.len());
                 for item in items {
                     if let Some(sig) = item.into_signal() {
-                        per_item.push(sig.channels());
+                        let chs = sig.channels();
+                        if !chs.is_empty() {
+                            per_item.push(chs);
+                        }
                     }
                 }
                 if per_item.is_empty() {
                     return Ok(Signal::Mono(self.push_const(0.0, span)?));
                 }
-                let max_ch = per_item.iter().map(Vec::len).max().unwrap_or(1);
-                if max_ch <= 1 {
+                let max_ch = per_item.iter().map(Vec::len).max().unwrap_or(0);
+                if max_ch == 0 {
+                    return Ok(Signal::Mono(self.push_const(0.0, span)?));
+                }
+                if max_ch == 1 {
                     let mut acc = per_item[0][0];
                     for chs in per_item.iter().skip(1) {
                         acc = self.push(rate, UgenOp::Add(acc, chs[0]), span)?;
                     }
                     Ok(Signal::Mono(acc))
                 } else {
-                    let mut out = Vec::with_capacity(max_ch);
+                    let mut out = Vec::with_capacity(max_ch.min(crate::ugen::MAX_GRAPH_NODES));
                     for c in 0..max_ch {
                         let mut acc = per_item[0][c % per_item[0].len()];
                         for chs in per_item.iter().skip(1) {
@@ -71,13 +90,17 @@ impl<'r> GraphBuilder<'r> {
                         }
                         out.push(acc);
                     }
-                    Ok(Signal::Multi(out))
+                    Ok(match Signal::from_ids(out) {
+                        Some(s) => s,
+                        None => Signal::Mono(self.push_const(0.0, span)?),
+                    })
                 }
             }
             other => {
-                let sig = other
-                    .into_signal()
-                    .unwrap_or(Signal::Mono(self.push_const(0.0, span)?));
+                let sig = match other.into_signal() {
+                    Some(s) => s,
+                    None => Signal::Mono(self.push_const(0.0, span)?),
+                };
                 let chs = sig.channels();
                 let Some(&first) = chs.first() else {
                     return Ok(Signal::Mono(self.push_const(0.0, span)?));
@@ -101,18 +124,31 @@ impl<'r> GraphBuilder<'r> {
         if !is_octave_bw {
             return self.arg_or_const(args, 2, "rq", 1.0, span);
         }
-        if let Some(bw_const) =
-            find_arg(args, 2, "bw").and_then(|e| self.eval_const_num_in_graph(e))
-        {
-            let rq_val = (2.0 * (0.5 * std::f64::consts::LN_2 * bw_const.max(0.01)).sinh())
+        let Some(bw_expr) = find_arg(args, 2, "bw") else {
+            return Ok(Signal::Mono(
+                self.push_const(std::f64::consts::FRAC_1_SQRT_2, span)?,
+            ));
+        };
+        if matches!(bw_expr.kind, ExprKind::Nil) {
+            return Ok(Signal::Mono(
+                self.push_const(std::f64::consts::FRAC_1_SQRT_2, span)?,
+            ));
+        }
+        let val = self.eval_val(bw_expr)?;
+        if matches!(val, GraphVal::Nil) {
+            return Ok(Signal::Mono(
+                self.push_const(std::f64::consts::FRAC_1_SQRT_2, span)?,
+            ));
+        }
+        if let Some(bw_const) = self.try_const_num_val(&val) {
+            let rq_val = (2.0 * libm::sinh(0.5 * std::f64::consts::LN_2 * bw_const.max(0.01)))
                 .clamp(0.005, 8.0);
             Ok(Signal::Mono(self.push_const(rq_val, span)?))
-        } else if find_arg(args, 2, "bw").is_none() {
-            Ok(Signal::Mono(
-                self.push_const(std::f64::consts::FRAC_1_SQRT_2, span)?,
-            ))
         } else {
-            let bw_sig = self.arg_or_const(args, 2, "bw", 1.0, span)?;
+            let bw_sig = val.into_signal().ok_or_else(|| Diagnostic {
+                message: "supercollider: expected signal expression for bw".to_owned(),
+                offset: Some(bw_expr.span.start),
+            })?;
             let scale = Signal::Mono(self.push_const(std::f64::consts::FRAC_1_SQRT_2, span)?);
             self.map_binary(&bw_sig, &scale, span, UgenOp::Mul)
         }
@@ -154,7 +190,17 @@ impl<'r> GraphBuilder<'r> {
         span: Span,
     ) -> Result<Signal, Diagnostic> {
         if let Some(expr) = find_arg(args, pos, name) {
-            self.eval_expr(expr)
+            if matches!(expr.kind, ExprKind::Nil) {
+                return Ok(Signal::Mono(self.push_const(default, span)?));
+            }
+            let val = self.eval_val(expr)?;
+            if matches!(val, GraphVal::Nil) {
+                return Ok(Signal::Mono(self.push_const(default, span)?));
+            }
+            val.into_signal().ok_or_else(|| Diagnostic {
+                message: "supercollider: expected signal expression inside UGen graph".to_owned(),
+                offset: Some(expr.span.start),
+            })
         } else {
             Ok(Signal::Mono(self.push_const(default, span)?))
         }
@@ -258,6 +304,27 @@ impl<'r> GraphBuilder<'r> {
                     Self::max_rate(self.node_rate(*dstlo), self.node_rate(*dsthi)),
                 ),
             ),
+            UgenOp::LinCurve {
+                input,
+                srclo,
+                srchi,
+                dstlo,
+                dsthi,
+                curve,
+                ..
+            } => Self::max_rate(
+                Self::max_rate(self.node_rate(*input), self.node_rate(*curve)),
+                Self::max_rate(
+                    Self::max_rate(self.node_rate(*srclo), self.node_rate(*srchi)),
+                    Self::max_rate(self.node_rate(*dstlo), self.node_rate(*dsthi)),
+                ),
+            ),
+            UgenOp::XFade2 { a, b, pan, level } | UgenOp::LinXFade2 { a, b, pan, level } => {
+                Self::max_rate(
+                    Self::max_rate(self.node_rate(*a), self.node_rate(*b)),
+                    Self::max_rate(self.node_rate(*pan), self.node_rate(*level)),
+                )
+            }
             UgenOp::Lag { input, time, .. } => {
                 // Lag needs at least control-rate ticking to smooth time-varying signals.
                 Self::max_rate(
@@ -335,7 +402,10 @@ impl<'r> GraphBuilder<'r> {
                 Ok(Signal::Mono(self.push_inferred(op, span)?))
             }
             Signal::Multi(ids) => {
-                let mut out = Vec::with_capacity(ids.len());
+                if ids.is_empty() {
+                    return Ok(Signal::Mono(self.push_const(0.0, span)?));
+                }
+                let mut out = Vec::with_capacity(ids.len().min(crate::ugen::MAX_GRAPH_NODES));
                 for &id in ids {
                     let op = build(id);
                     out.push(self.push_inferred(op, span)?);
@@ -355,7 +425,10 @@ impl<'r> GraphBuilder<'r> {
         match sig {
             Signal::Mono(id) => Ok(Signal::Mono(self.push(rate, build(*id), span)?)),
             Signal::Multi(ids) => {
-                let mut out = Vec::with_capacity(ids.len());
+                if ids.is_empty() {
+                    return Ok(Signal::Mono(self.push_const(0.0, span)?));
+                }
+                let mut out = Vec::with_capacity(ids.len().min(crate::ugen::MAX_GRAPH_NODES));
                 for &id in ids {
                     out.push(self.push(rate, build(id), span)?);
                 }
@@ -384,7 +457,7 @@ impl<'r> GraphBuilder<'r> {
             let op = build(l[0], r[0]);
             return Ok(Signal::Mono(self.push_inferred(op, span)?));
         }
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n.min(crate::ugen::MAX_GRAPH_NODES));
         for i in 0..n {
             let a = l[i % l.len()];
             let b = r[i % r.len()];
@@ -414,7 +487,7 @@ impl<'r> GraphBuilder<'r> {
         if n == 1 {
             return Ok(Signal::Mono(self.push(rate, build(l[0], r[0]), span)?));
         }
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n.min(crate::ugen::MAX_GRAPH_NODES));
         for i in 0..n {
             let a = l[i % l.len()];
             let b = r[i % r.len()];

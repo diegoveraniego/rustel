@@ -256,7 +256,8 @@ fn run(
                 }
                 Ok(Frame::Text(text)) => {
                     heard = Instant::now();
-                    if let Some(down) = published(&text)
+                    if matches!(kind, Kind::PubSub(_))
+                        && let Some(down) = published(&text)
                         && inbox.send(down).is_err()
                     {
                         return;

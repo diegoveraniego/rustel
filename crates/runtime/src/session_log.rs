@@ -793,13 +793,19 @@ fn local_time(unix_seconds: i64) -> (i64, u32, u32, u32, u32, u32) {
 /// system cannot say.
 #[cfg(unix)]
 fn utc_offset(unix_seconds: i64) -> i64 {
+    static TZ_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     // POSIX, but not declared by the `libc` crate.
     unsafe extern "C" {
         fn tzset();
     }
-    // `time_t` and `c_long` are 32 bits on some targets.
-    let time = unix_seconds as libc::time_t;
-    // SAFETY: `tzset` takes no arguments; glibc locks while it rereads.
+    // `time_t` is 32 bits on some targets; out-of-range instants fall back to UTC.
+    let Some(time) = libc::time_t::try_from(unix_seconds).ok() else {
+        return 0;
+    };
+    let _guard = TZ_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: `TZ_LOCK` serializes `tzset` and `localtime_r` within this module.
     // `tm` is plain data that `localtime_r` fills in; both pointers are
     // valid for the call and it keeps neither.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };

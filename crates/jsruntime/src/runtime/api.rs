@@ -378,6 +378,12 @@ impl JsRuntime {
         self.native_tier.set(enabled);
     }
 
+    /// Whether the native evaluation tier is enabled.
+    #[doc(hidden)]
+    pub fn native_tier(&self) -> bool {
+        self.native_tier.get()
+    }
+
     /// Whether the last evaluated score ran on the native tier.
     #[doc(hidden)]
     pub fn evaluated_natively(&self) -> bool {

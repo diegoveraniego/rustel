@@ -375,11 +375,10 @@ fn fail_stretched(
     shared.note_settled();
     // Nothing ever saw this id: the row said Loading throughout.
     release_unpublished_id(shared, id);
-    shared
-        .failures
-        .lock()
-        .expect("sample failures")
-        .push(format!("{url} {stretch}: {error}").into());
+    let mut failures = shared.failures.lock().expect("sample failures");
+    if failures.len() < MAX_QUEUED_SAMPLE_FAILURES {
+        failures.push(format!("{url} {stretch}: {error}").into());
+    }
 }
 
 /// One sample-loader worker: pops jobs until the library closes the line.
@@ -1296,7 +1295,10 @@ impl SampleLibrary {
             .stretched
             .lock()
             .expect("stretched table")
-            .retain(|_, state| forget_ready(state, &mut forgotten));
+            .retain(|_, state| match state {
+                UrlState::Failed { at } if at.elapsed() >= FAILED_RETRY_AFTER => false,
+                _ => forget_ready(state, &mut forgotten),
+            });
         {
             let mut ready = self.shared.ready.lock().expect("ready samples");
             for id in &forgotten {

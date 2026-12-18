@@ -546,12 +546,17 @@ impl App {
                 self.scenes.select(index);
             }
         }
+        let was_current = self.scenes.current().id == id;
         match self.scenes.close(id) {
             Ok(closed) => {
                 self.forget_scene(closed.id);
                 self.reconcile_panes();
-                self.strip_mode = SceneStripMode::Idle;
-                self.rebuild_slider_spans();
+                if was_current {
+                    self.land_on_current_scene();
+                } else {
+                    self.strip_mode = SceneStripMode::Idle;
+                    self.rebuild_slider_spans();
+                }
                 self.persist_manifest();
                 // Reopening the file will not restore a pad attached to this tab.
                 let pad = if closed.pad.is_some() {

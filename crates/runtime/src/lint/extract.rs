@@ -257,11 +257,8 @@ pub fn rejection_of(source: &str, diagnostics: &[Diagnostic]) -> Option<String> 
     // A note is not a reason to refuse a save: the score plays, and refusing
     // it mid-set would take the sound away over a portability remark.
     let first = diagnostics.iter().find(|d| d.level != Level::Note)?;
-    let line = source[..first.from.min(source.len())]
-        .bytes()
-        .filter(|byte| *byte == b'\n')
-        .count()
-        + 1;
+    let end = source.floor_char_boundary(first.from.min(source.len()));
+    let line = source[..end].bytes().filter(|byte| *byte == b'\n').count() + 1;
     Some(format!("line {line}: {}", first.message))
 }
 

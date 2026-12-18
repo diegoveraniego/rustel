@@ -595,6 +595,9 @@ impl FilePicker {
     /// Artwork uses this path so spaces, backslashes and line endings stay
     /// literal; none of its characters can submit the picker.
     pub fn paste_multiline(&mut self, text: &str) {
+        if self.choice_only {
+            return;
+        }
         self.cancel_click();
         self.remove_selection();
         let at = self.byte_at(self.caret);

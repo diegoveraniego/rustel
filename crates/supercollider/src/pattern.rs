@@ -20,6 +20,18 @@ pub const MAX_PATTERN_EVENTS: usize = 512;
 
 /// Maximum recursive stream pull steps per event to prevent unbounded loops.
 const MAX_CURSOR_STEPS: usize = 65_536;
+/// Maximum structural nesting depth of a [`ValueStream`] tree.
+pub(crate) const MAX_STREAM_DEPTH: usize = 32;
+/// Maximum total AST/value nodes inside a single [`ValueStream`].
+pub(crate) const MAX_STREAM_NODES: usize = 2_048;
+/// Maximum structural nesting depth of a runtime [`PatVal`].
+pub(crate) const MAX_PAT_VAL_DEPTH: usize = 16;
+/// Maximum element/node weight of a single runtime [`PatVal`].
+pub(crate) const MAX_PAT_VAL_WEIGHT: usize = 1_024;
+/// Maximum key/stream pairs in an [`EventPatternSpec`].
+pub(crate) const MAX_PATTERN_PAIRS: usize = 128;
+/// Maximum cumulative [`ValueStream`] nodes across an [`EventPatternSpec`].
+pub(crate) const MAX_PATTERN_STREAM_NODES: usize = 8_192;
 
 /// Deterministic PRNG for reproducible pattern evaluation (`Prand`, `Pshuf`, `Pbrown`, `Pwhite`).
 #[derive(Clone, Debug)]
@@ -55,7 +67,7 @@ impl PatRng {
         if len == 0 {
             0
         } else {
-            (self.next_u64() as usize) % len
+            (self.next_u64() % (len as u64)) as usize
         }
     }
 }
@@ -91,15 +103,69 @@ impl PatVal {
 
     pub fn as_num_list(&self) -> Vec<f64> {
         match self {
-            Self::Num(n) => vec![*n],
+            Self::Num(n) if n.is_finite() => vec![*n],
             Self::Array(items) => items.iter().filter_map(Self::as_f64).collect(),
             _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn weight_capped(&self, limit: usize) -> usize {
+        self.weight_inner(limit, 0)
+    }
+
+    fn weight_inner(&self, limit: usize, depth: usize) -> usize {
+        if depth > MAX_PAT_VAL_DEPTH {
+            return limit;
+        }
+        match self {
+            Self::Sym(s) => 1usize.saturating_add(s.len() / 64).min(limit),
+            Self::Array(items) => {
+                let mut acc = 1usize;
+                for item in items {
+                    acc = acc.saturating_add(item.weight_inner(limit, depth + 1));
+                    if acc >= limit {
+                        return limit;
+                    }
+                }
+                acc
+            }
+            Self::Scale(sc) => 1usize
+                .saturating_add(sc.degrees.len())
+                .saturating_add(sc.tuning.semitones.len())
+                .min(limit),
+            Self::Tuning(t) => 1usize.saturating_add(t.semitones.len()).min(limit),
+            _ => 1,
+        }
+    }
+
+    pub(crate) fn depth_capped(&self, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        match self {
+            Self::Array(items) => {
+                let mut max_child = 0usize;
+                for item in items {
+                    let d = item.depth_capped(limit.saturating_sub(1));
+                    max_child = max_child.max(d);
+                    if max_child + 1 >= limit {
+                        return limit;
+                    }
+                }
+                1 + max_child
+            }
+            _ => 1,
         }
     }
 }
 
 /// Pure function callback used by `Pfunc`, `Pfuncn`, and `Pfuncn <> Pkey(...)`.
-pub type PatFn = Arc<dyn Fn(&HashMap<String, PatVal>, Option<&PatVal>) -> PatVal + Send + Sync>;
+/// Receives the cursor-owned RNG and remaining per-event step/value budget.
+pub type PatFn = Arc<
+    dyn Fn(&HashMap<String, PatVal>, Option<&PatVal>, &mut PatRng, &mut usize) -> PatVal
+        + Send
+        + Sync,
+>;
 
 /// Binary numeric operator inside a value stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,6 +416,238 @@ pub enum UnaryStreamOp {
     Fold(f64, f64),
 }
 
+impl ValueStream {
+    pub(crate) fn node_count_capped(&self, limit: usize) -> usize {
+        self.node_count_inner(limit, 0)
+    }
+
+    fn node_count_inner(&self, limit: usize, depth: usize) -> usize {
+        if depth > MAX_STREAM_DEPTH || limit == 0 {
+            return limit;
+        }
+        let mut acc = 1usize;
+        let add = |acc: &mut usize, child: &ValueStream| -> bool {
+            *acc = acc.saturating_add(child.node_count_inner(limit, depth + 1));
+            *acc >= limit
+        };
+        let add_slice = |acc: &mut usize, items: &[ValueStream]| -> bool {
+            for item in items {
+                if add(acc, item) {
+                    return true;
+                }
+            }
+            false
+        };
+        match self {
+            Self::Const(v) => return v.weight_capped(limit),
+            Self::Seq { items, .. }
+            | Self::Ser { items, .. }
+            | Self::Rand { items, .. }
+            | Self::Xrand { items, .. }
+            | Self::Shuf { items, .. }
+            | Self::Slide { items, .. }
+            | Self::Patlace { items, .. }
+            | Self::Tuple { items, .. } => {
+                if add_slice(&mut acc, items) {
+                    return limit;
+                }
+            }
+            Self::Wrand { items, weights, .. } => {
+                acc = acc.saturating_add(weights.len());
+                if acc >= limit || add_slice(&mut acc, items) {
+                    return limit;
+                }
+            }
+            Self::Walk {
+                items,
+                step,
+                direction,
+                ..
+            } => {
+                if add_slice(&mut acc, items) || add(&mut acc, step) || add(&mut acc, direction) {
+                    return limit;
+                }
+            }
+            Self::White { lo: a, hi: b, .. }
+            | Self::Exprand { lo: a, hi: b, .. }
+            | Self::Gauss {
+                mean: a, dev: b, ..
+            }
+            | Self::Clutch {
+                inner: a,
+                connected: b,
+            }
+            | Self::Prorate {
+                proportion: a,
+                inner: b,
+            }
+            | Self::Stutter { n: a, inner: b }
+            | Self::Index {
+                list: a, index: b, ..
+            }
+            | Self::Binary {
+                left: a, right: b, ..
+            } => {
+                if add(&mut acc, a) || add(&mut acc, b) {
+                    return limit;
+                }
+            }
+            Self::If {
+                cond,
+                if_true,
+                if_false,
+                default,
+            } => {
+                if let Some(d) = default {
+                    acc = acc.saturating_add(d.weight_capped(limit));
+                }
+                if acc >= limit
+                    || add(&mut acc, cond)
+                    || add(&mut acc, if_true)
+                    || add(&mut acc, if_false)
+                {
+                    return limit;
+                }
+            }
+            Self::Switch { items, which, .. } => {
+                if add_slice(&mut acc, items) || add(&mut acc, which) {
+                    return limit;
+                }
+            }
+            Self::ConstSum { inner, .. }
+            | Self::Filter { inner, .. }
+            | Self::Drop { inner, .. }
+            | Self::Clump { inner, .. }
+            | Self::Repeat { inner, .. }
+            | Self::Fin { inner, .. }
+            | Self::LinMap { inner, .. }
+            | Self::UnaryTransform { inner, .. }
+            | Self::Diff { inner } => {
+                if add(&mut acc, inner) {
+                    return limit;
+                }
+            }
+            Self::Func {
+                input: Some(inner), ..
+            } => {
+                if add(&mut acc, inner) {
+                    return limit;
+                }
+            }
+            Self::Seg { levels, durs, .. } => {
+                acc = acc.saturating_add(levels.len()).saturating_add(durs.len());
+            }
+            Self::Step { levels, durs, .. } => {
+                acc = acc.saturating_add(durs.len());
+                for lv in levels {
+                    acc = acc.saturating_add(lv.weight_capped(limit));
+                    if acc >= limit {
+                        return limit;
+                    }
+                }
+            }
+            Self::Key(k) => {
+                acc = acc.saturating_add(k.len() / 64);
+            }
+            _ => {}
+        }
+        acc.min(limit)
+    }
+
+    pub(crate) fn depth_capped(&self, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        let sub = limit.saturating_sub(1);
+        let max_slice = |items: &[ValueStream]| -> usize {
+            let mut m = 0usize;
+            for it in items {
+                m = m.max(it.depth_capped(sub));
+                if m >= sub {
+                    return sub;
+                }
+            }
+            m
+        };
+        let child = match self {
+            Self::Seq { items, .. }
+            | Self::Ser { items, .. }
+            | Self::Rand { items, .. }
+            | Self::Xrand { items, .. }
+            | Self::Wrand { items, .. }
+            | Self::Shuf { items, .. }
+            | Self::Slide { items, .. }
+            | Self::Patlace { items, .. }
+            | Self::Tuple { items, .. } => max_slice(items),
+            Self::Walk {
+                items,
+                step,
+                direction,
+                ..
+            } => max_slice(items)
+                .max(step.depth_capped(sub))
+                .max(direction.depth_capped(sub)),
+            Self::White { lo: a, hi: b, .. }
+            | Self::Exprand { lo: a, hi: b, .. }
+            | Self::Gauss {
+                mean: a, dev: b, ..
+            }
+            | Self::Clutch {
+                inner: a,
+                connected: b,
+            }
+            | Self::Prorate {
+                proportion: a,
+                inner: b,
+            }
+            | Self::Stutter { n: a, inner: b }
+            | Self::Index {
+                list: a, index: b, ..
+            }
+            | Self::Binary {
+                left: a, right: b, ..
+            } => a.depth_capped(sub).max(b.depth_capped(sub)),
+            Self::If {
+                cond,
+                if_true,
+                if_false,
+                ..
+            } => cond
+                .depth_capped(sub)
+                .max(if_true.depth_capped(sub))
+                .max(if_false.depth_capped(sub)),
+            Self::Switch { items, which, .. } => max_slice(items).max(which.depth_capped(sub)),
+            Self::ConstSum { inner, .. }
+            | Self::Filter { inner, .. }
+            | Self::Drop { inner, .. }
+            | Self::Clump { inner, .. }
+            | Self::Repeat { inner, .. }
+            | Self::Fin { inner, .. }
+            | Self::LinMap { inner, .. }
+            | Self::UnaryTransform { inner, .. }
+            | Self::Diff { inner } => inner.depth_capped(sub),
+            Self::Func {
+                input: Some(inner), ..
+            } => inner.depth_capped(sub),
+            _ => 0,
+        };
+        (1 + child).min(limit)
+    }
+}
+
+pub(crate) fn charge_pat_val(val: &PatVal, budget: &mut usize) -> bool {
+    let w = val.weight_capped(MAX_PAT_VAL_WEIGHT + 1);
+    if w > MAX_PAT_VAL_WEIGHT
+        || w > *budget
+        || val.depth_capped(MAX_PAT_VAL_DEPTH + 1) > MAX_PAT_VAL_DEPTH
+    {
+        *budget = 0;
+        return false;
+    }
+    *budget -= w;
+    true
+}
+
 impl std::fmt::Debug for ValueStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ValueStream(..)")
@@ -364,8 +662,8 @@ pub struct StreamCursor {
     last_pick: Option<usize>,
     brown_val: f64,
     brown_init: bool,
-    walk_pos: isize,
-    walk_dir: isize,
+    walk_pos: i64,
+    walk_dir: i64,
     const_accum: f64,
     const_done: bool,
     prorate_queue: Vec<f64>,
@@ -383,13 +681,42 @@ pub struct StreamCursor {
 
 impl StreamCursor {
     pub fn new(stream: ValueStream, rng: &mut PatRng) -> Self {
+        Self::new_at_depth(stream, rng, 0)
+    }
+
+    fn new_at_depth(stream: ValueStream, rng: &mut PatRng, depth: usize) -> Self {
+        if depth >= MAX_STREAM_DEPTH {
+            return Self {
+                stream: ValueStream::Const(PatVal::Num(0.0)),
+                index: 0,
+                sub_count: 0,
+                last_pick: None,
+                brown_val: 0.0,
+                brown_init: false,
+                walk_pos: 0,
+                walk_dir: 1,
+                const_accum: 0.0,
+                const_done: false,
+                prorate_queue: Vec::new(),
+                shuffled: Vec::new(),
+                cached: None,
+                stutter_left: 0,
+                start_beat: None,
+                active_child: None,
+                children: Vec::new(),
+                which_cursor: None,
+                input_cursor: None,
+                right_cursor: None,
+            };
+        }
         let mut children = Vec::new();
         let mut which_cursor = None;
         let mut input_cursor = None;
         let mut right_cursor = None;
         let mut shuffled = Vec::new();
         let mut brown_val = 0.0;
-        let mut walk_pos = 0isize;
+        let mut walk_pos = 0i64;
+        let child_depth = depth + 1;
 
         match &stream {
             ValueStream::Seq { items, .. }
@@ -403,7 +730,7 @@ impl StreamCursor {
                 children = items
                     .iter()
                     .cloned()
-                    .map(|s| StreamCursor::new(s, rng))
+                    .map(|s| StreamCursor::new_at_depth(s, rng, child_depth))
                     .collect();
             }
             ValueStream::Walk {
@@ -415,15 +742,31 @@ impl StreamCursor {
                 children = items
                     .iter()
                     .cloned()
-                    .map(|s| StreamCursor::new(s, rng))
+                    .map(|s| StreamCursor::new_at_depth(s, rng, child_depth))
                     .collect();
-                input_cursor = Some(Box::new(StreamCursor::new((**step).clone(), rng)));
-                right_cursor = Some(Box::new(StreamCursor::new((**direction).clone(), rng)));
-                walk_pos = *start as isize;
+                input_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**step).clone(),
+                    rng,
+                    child_depth,
+                )));
+                right_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**direction).clone(),
+                    rng,
+                    child_depth,
+                )));
+                walk_pos = (*start).min(i64::MAX as usize) as i64;
             }
             ValueStream::Clutch { inner, connected } => {
-                input_cursor = Some(Box::new(StreamCursor::new((**inner).clone(), rng)));
-                which_cursor = Some(Box::new(StreamCursor::new((**connected).clone(), rng)));
+                input_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**inner).clone(),
+                    rng,
+                    child_depth,
+                )));
+                which_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**connected).clone(),
+                    rng,
+                    child_depth,
+                )));
             }
             ValueStream::If {
                 cond,
@@ -431,37 +774,86 @@ impl StreamCursor {
                 if_false,
                 ..
             } => {
-                which_cursor = Some(Box::new(StreamCursor::new((**cond).clone(), rng)));
-                input_cursor = Some(Box::new(StreamCursor::new((**if_true).clone(), rng)));
-                right_cursor = Some(Box::new(StreamCursor::new((**if_false).clone(), rng)));
+                which_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**cond).clone(),
+                    rng,
+                    child_depth,
+                )));
+                input_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**if_true).clone(),
+                    rng,
+                    child_depth,
+                )));
+                right_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**if_false).clone(),
+                    rng,
+                    child_depth,
+                )));
             }
             ValueStream::Prorate { proportion, inner } => {
-                input_cursor = Some(Box::new(StreamCursor::new((**inner).clone(), rng)));
-                which_cursor = Some(Box::new(StreamCursor::new((**proportion).clone(), rng)));
+                input_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**inner).clone(),
+                    rng,
+                    child_depth,
+                )));
+                which_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**proportion).clone(),
+                    rng,
+                    child_depth,
+                )));
             }
             ValueStream::Shuf { items, .. } => {
                 children = items
                     .iter()
                     .cloned()
-                    .map(|s| StreamCursor::new(s, rng))
+                    .map(|s| StreamCursor::new_at_depth(s, rng, child_depth))
                     .collect();
                 shuffled = (0..items.len()).collect();
                 shuffle_indices(&mut shuffled, rng);
             }
             ValueStream::Brown { lo, hi, .. } => {
-                brown_val = rng.range(*lo, *hi);
+                let (a, b) = if lo.is_finite() && hi.is_finite() {
+                    (lo.min(*hi), lo.max(*hi))
+                } else {
+                    (0.0, 0.0)
+                };
+                brown_val = rng.range(a, b);
             }
             ValueStream::White { lo, hi, .. } | ValueStream::Exprand { lo, hi, .. } => {
-                input_cursor = Some(Box::new(StreamCursor::new((**lo).clone(), rng)));
-                right_cursor = Some(Box::new(StreamCursor::new((**hi).clone(), rng)));
+                input_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**lo).clone(),
+                    rng,
+                    child_depth,
+                )));
+                right_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**hi).clone(),
+                    rng,
+                    child_depth,
+                )));
             }
             ValueStream::Gauss { mean, dev, .. } => {
-                input_cursor = Some(Box::new(StreamCursor::new((**mean).clone(), rng)));
-                right_cursor = Some(Box::new(StreamCursor::new((**dev).clone(), rng)));
+                input_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**mean).clone(),
+                    rng,
+                    child_depth,
+                )));
+                right_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**dev).clone(),
+                    rng,
+                    child_depth,
+                )));
             }
             ValueStream::Stutter { n, inner } => {
-                which_cursor = Some(Box::new(StreamCursor::new((**n).clone(), rng)));
-                input_cursor = Some(Box::new(StreamCursor::new((**inner).clone(), rng)));
+                which_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**n).clone(),
+                    rng,
+                    child_depth,
+                )));
+                input_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**inner).clone(),
+                    rng,
+                    child_depth,
+                )));
             }
             ValueStream::Clump { inner, .. }
             | ValueStream::Repeat { inner, .. }
@@ -472,28 +864,56 @@ impl StreamCursor {
             | ValueStream::LinMap { inner, .. }
             | ValueStream::UnaryTransform { inner, .. }
             | ValueStream::Diff { inner } => {
-                input_cursor = Some(Box::new(StreamCursor::new((**inner).clone(), rng)));
+                input_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**inner).clone(),
+                    rng,
+                    child_depth,
+                )));
             }
             ValueStream::Switch { items, which, .. } => {
                 children = items
                     .iter()
                     .cloned()
-                    .map(|s| StreamCursor::new(s, rng))
+                    .map(|s| StreamCursor::new_at_depth(s, rng, child_depth))
                     .collect();
-                which_cursor = Some(Box::new(StreamCursor::new((**which).clone(), rng)));
+                which_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**which).clone(),
+                    rng,
+                    child_depth,
+                )));
             }
             ValueStream::Index { list, index, .. } => {
-                input_cursor = Some(Box::new(StreamCursor::new((**list).clone(), rng)));
-                which_cursor = Some(Box::new(StreamCursor::new((**index).clone(), rng)));
+                input_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**list).clone(),
+                    rng,
+                    child_depth,
+                )));
+                which_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**index).clone(),
+                    rng,
+                    child_depth,
+                )));
             }
             ValueStream::Func {
                 input: Some(inp), ..
             } => {
-                input_cursor = Some(Box::new(StreamCursor::new((**inp).clone(), rng)));
+                input_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**inp).clone(),
+                    rng,
+                    child_depth,
+                )));
             }
             ValueStream::Binary { left, right, .. } => {
-                input_cursor = Some(Box::new(StreamCursor::new((**left).clone(), rng)));
-                right_cursor = Some(Box::new(StreamCursor::new((**right).clone(), rng)));
+                input_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**left).clone(),
+                    rng,
+                    child_depth,
+                )));
+                right_cursor = Some(Box::new(StreamCursor::new_at_depth(
+                    (**right).clone(),
+                    rng,
+                    child_depth,
+                )));
             }
             _ => {}
         }
@@ -533,6 +953,16 @@ impl StreamCursor {
         self.next_budgeted(event, beat_time, rng, &mut budget)
     }
 
+    fn rebuild_cursor(stream: &ValueStream, rng: &mut PatRng, budget: &mut usize) -> Option<Self> {
+        let cost = stream.node_count_capped((*budget).saturating_add(1));
+        if cost > *budget {
+            *budget = 0;
+            return None;
+        }
+        *budget -= cost;
+        Some(Self::new_at_depth(stream.clone(), rng, 0))
+    }
+
     fn next_budgeted(
         &mut self,
         event: &HashMap<String, PatVal>,
@@ -547,8 +977,19 @@ impl StreamCursor {
         let is_const_item =
             |s: &ValueStream| matches!(s, ValueStream::Const(_) | ValueStream::Key(_));
         match &self.stream {
-            ValueStream::Const(v) => Some(v.clone()),
-            ValueStream::Key(k) => event.get(k).cloned(),
+            ValueStream::Const(v) => {
+                if !charge_pat_val(v, budget) {
+                    return None;
+                }
+                Some(v.clone())
+            }
+            ValueStream::Key(k) => {
+                let v = event.get(k)?;
+                if !charge_pat_val(v, budget) {
+                    return None;
+                }
+                Some(v.clone())
+            }
             ValueStream::Seq {
                 items,
                 repeats,
@@ -577,9 +1018,12 @@ impl StreamCursor {
                         return None;
                     }
                     if is_const_item(&items[slot]) {
-                        return self.children[slot].next_budgeted(event, beat_time, rng, budget);
+                        return self
+                            .children
+                            .get_mut(slot)?
+                            .next_budgeted(event, beat_time, rng, budget);
                     }
-                    let mut embedded = StreamCursor::new(items[slot].clone(), rng);
+                    let mut embedded = Self::rebuild_cursor(&items[slot], rng, budget)?;
                     if let Some(v) = embedded.next_budgeted(event, beat_time, rng, budget) {
                         self.active_child = Some(Box::new(embedded));
                         return Some(v);
@@ -613,9 +1057,12 @@ impl StreamCursor {
                         return None;
                     }
                     if is_const_item(&items[slot]) {
-                        return self.children[slot].next_budgeted(event, beat_time, rng, budget);
+                        return self
+                            .children
+                            .get_mut(slot)?
+                            .next_budgeted(event, beat_time, rng, budget);
                     }
-                    let mut embedded = StreamCursor::new(items[slot].clone(), rng);
+                    let mut embedded = Self::rebuild_cursor(&items[slot], rng, budget)?;
                     if let Some(v) = embedded.next_budgeted(event, beat_time, rng, budget) {
                         self.active_child = Some(Box::new(embedded));
                         return Some(v);
@@ -644,9 +1091,12 @@ impl StreamCursor {
                         return None;
                     }
                     if is_const_item(&items[pick]) {
-                        return self.children[pick].next_budgeted(event, beat_time, rng, budget);
+                        return self
+                            .children
+                            .get_mut(pick)?
+                            .next_budgeted(event, beat_time, rng, budget);
                     }
-                    let mut embedded = StreamCursor::new(items[pick].clone(), rng);
+                    let mut embedded = Self::rebuild_cursor(&items[pick], rng, budget)?;
                     if let Some(v) = embedded.next_budgeted(event, beat_time, rng, budget) {
                         self.active_child = Some(Box::new(embedded));
                         return Some(v);
@@ -671,14 +1121,14 @@ impl StreamCursor {
                     }
                     let pick = if n == 1 {
                         0
-                    } else {
+                    } else if let Some(last) = self.last_pick {
                         let mut p = rng.index(n - 1);
-                        if let Some(last) = self.last_pick
-                            && p >= last
-                        {
+                        if p >= last {
                             p += 1;
                         }
                         p
+                    } else {
+                        rng.index(n)
                     };
                     self.last_pick = Some(pick);
                     self.index += 1;
@@ -687,9 +1137,12 @@ impl StreamCursor {
                         return None;
                     }
                     if is_const_item(&items[pick]) {
-                        return self.children[pick].next_budgeted(event, beat_time, rng, budget);
+                        return self
+                            .children
+                            .get_mut(pick)?
+                            .next_budgeted(event, beat_time, rng, budget);
                     }
-                    let mut embedded = StreamCursor::new(items[pick].clone(), rng);
+                    let mut embedded = Self::rebuild_cursor(&items[pick], rng, budget)?;
                     if let Some(v) = embedded.next_budgeted(event, beat_time, rng, budget) {
                         self.active_child = Some(Box::new(embedded));
                         return Some(v);
@@ -732,9 +1185,12 @@ impl StreamCursor {
                         return None;
                     }
                     if is_const_item(&items[pick]) {
-                        return self.children[pick].next_budgeted(event, beat_time, rng, budget);
+                        return self
+                            .children
+                            .get_mut(pick)?
+                            .next_budgeted(event, beat_time, rng, budget);
                     }
-                    let mut embedded = StreamCursor::new(items[pick].clone(), rng);
+                    let mut embedded = Self::rebuild_cursor(&items[pick], rng, budget)?;
                     if let Some(v) = embedded.next_budgeted(event, beat_time, rng, budget) {
                         self.active_child = Some(Box::new(embedded));
                         return Some(v);
@@ -765,9 +1221,12 @@ impl StreamCursor {
                         return None;
                     }
                     if is_const_item(&items[slot]) {
-                        return self.children[slot].next_budgeted(event, beat_time, rng, budget);
+                        return self
+                            .children
+                            .get_mut(slot)?
+                            .next_budgeted(event, beat_time, rng, budget);
                     }
-                    let mut embedded = StreamCursor::new(items[slot].clone(), rng);
+                    let mut embedded = Self::rebuild_cursor(&items[slot], rng, budget)?;
                     if let Some(v) = embedded.next_budgeted(event, beat_time, rng, budget) {
                         self.active_child = Some(Box::new(embedded));
                         return Some(v);
@@ -900,10 +1359,21 @@ impl StreamCursor {
                 }
                 self.index += 1;
                 let u = rng.unit().clamp(1e-4, 1.0 - 1e-4);
-                let val = mean + spread * libm::tan(std::f64::consts::PI * (u - 0.5));
-                Some(PatVal::Num(
-                    val.clamp(mean - spread * 50.0, mean + spread * 50.0),
-                ))
+                let sp = spread.abs();
+                if !mean.is_finite() || !sp.is_finite() {
+                    return Some(PatVal::Num(0.0));
+                }
+                let lo = mean - sp * 50.0;
+                let hi = mean + sp * 50.0;
+                if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                    return Some(PatVal::Num(*mean));
+                }
+                let val = mean + sp * libm::tan(std::f64::consts::PI * (u - 0.5));
+                Some(PatVal::Num(if val.is_finite() {
+                    val.clamp(lo, hi)
+                } else {
+                    *mean
+                }))
             }
             ValueStream::Poisson { mean, length } => {
                 if *length != usize::MAX && self.index >= *length {
@@ -942,12 +1412,12 @@ impl StreamCursor {
                 }
                 let win_idx = self.index / win_len;
                 let pos_in_win = self.index % win_len;
-                let base = (*start as isize)
-                    .saturating_add((win_idx as isize).saturating_mul(*step))
-                    .saturating_add(pos_in_win as isize);
+                let base = ((*start).min(i64::MAX as usize) as i128)
+                    .saturating_add((win_idx as i128).saturating_mul(*step as i128))
+                    .saturating_add(pos_in_win as i128);
                 let slot = if *wrap_at_end {
-                    base.rem_euclid(n as isize) as usize
-                } else if base < 0 || (base as usize) >= n {
+                    base.rem_euclid(n as i128) as usize
+                } else if base < 0 || base >= n as i128 {
                     return None;
                 } else {
                     base as usize
@@ -987,15 +1457,17 @@ impl StreamCursor {
                 if items.is_empty() {
                     return None;
                 }
-                let n = items.len() as isize;
+                let n = items.len() as i64;
                 if self.index > 0 {
                     let step_v = self
                         .input_cursor
                         .as_mut()?
                         .next_budgeted(event, beat_time, rng, budget)?
                         .as_f64()?;
-                    let step_i = step_v.round() as isize;
-                    let next_pos = self.walk_pos + step_i * self.walk_dir;
+                    let step_i = step_v.round().clamp(-1e15, 1e15) as i64;
+                    let next_pos = self
+                        .walk_pos
+                        .saturating_add(step_i.saturating_mul(self.walk_dir));
                     if next_pos < 0 || next_pos >= n {
                         let dir_v = self
                             .right_cursor
@@ -1004,7 +1476,10 @@ impl StreamCursor {
                             .and_then(|v| v.as_f64())
                             .unwrap_or(-self.walk_dir as f64);
                         self.walk_dir = if dir_v < 0.0 { -1 } else { 1 };
-                        self.walk_pos = (self.walk_pos + step_i * self.walk_dir).clamp(0, n - 1);
+                        self.walk_pos = self
+                            .walk_pos
+                            .saturating_add(step_i.saturating_mul(self.walk_dir))
+                            .clamp(0, n - 1);
                     } else {
                         self.walk_pos = next_pos;
                     }
@@ -1027,7 +1502,11 @@ impl StreamCursor {
                         .next_budgeted(event, beat_time, rng, budget)?;
                     self.cached = Some(next_v);
                 }
-                self.cached.clone()
+                let v = self.cached.as_ref()?;
+                if !charge_pat_val(v, budget) {
+                    return None;
+                }
+                Some(v.clone())
             }
             ValueStream::If { default, .. } => {
                 let cond_v = self
@@ -1050,7 +1529,13 @@ impl StreamCursor {
                         .as_mut()
                         .and_then(|c| c.next_budgeted(event, beat_time, rng, budget))
                 };
-                branch.or_else(|| default.clone())
+                if let Some(v) = branch {
+                    Some(v)
+                } else if let Some(d) = default {
+                    charge_pat_val(d, budget).then(|| d.clone())
+                } else {
+                    None
+                }
             }
             ValueStream::ConstSum { sum, tolerance, .. } => {
                 if self.const_done {
@@ -1116,7 +1601,10 @@ impl StreamCursor {
                         .input_cursor
                         .as_mut()?
                         .next_budgeted(event, beat_time, rng, budget)?;
-                    let keep = predicate(event, Some(&v)).as_f64().unwrap_or(0.0) != 0.0;
+                    let keep = predicate(event, Some(&v), rng, budget)
+                        .as_f64()
+                        .unwrap_or(0.0)
+                        != 0.0;
                     if keep != *invert {
                         return Some(v);
                     }
@@ -1146,9 +1634,20 @@ impl StreamCursor {
                 if *length != usize::MAX && self.index >= *length {
                     return None;
                 }
+                let (a, b) = if lo.is_finite() && hi.is_finite() {
+                    (lo.min(*hi), lo.max(*hi))
+                } else {
+                    (0.0, 0.0)
+                };
                 if self.brown_init {
-                    let delta = rng.range(-*step, *step);
-                    self.brown_val = (self.brown_val + delta).clamp(*lo, *hi);
+                    let st = if step.is_finite() { *step } else { 0.0 };
+                    let delta = rng.range(-st, st);
+                    let next = self.brown_val + delta;
+                    self.brown_val = if next.is_finite() {
+                        next.clamp(a, b)
+                    } else {
+                        a
+                    };
                 } else {
                     self.brown_init = true;
                 }
@@ -1163,7 +1662,7 @@ impl StreamCursor {
                 if *length != usize::MAX && self.index >= *length {
                     return None;
                 }
-                let val = start * grow.powi(self.index.min(64) as i32);
+                let val = start * libm::pow(*grow, self.index.min(64) as f64);
                 self.index += 1;
                 Some(PatVal::Num(val))
             }
@@ -1185,7 +1684,7 @@ impl StreamCursor {
                 repeats,
                 exp_curve,
             } => {
-                if levels.is_empty() {
+                if levels.is_empty() || *repeats == 0 {
                     return None;
                 }
                 if levels.len() == 1 || durs.is_empty() {
@@ -1230,13 +1729,13 @@ impl StreamCursor {
                 durs,
                 repeats,
             } => {
-                if levels.is_empty() || durs.is_empty() {
+                if levels.is_empty() || durs.is_empty() || *repeats == 0 {
                     return None;
                 }
                 let seg_count = levels.len();
                 let total: f64 = (0..seg_count).map(|i| durs[i % durs.len()].max(0.0)).sum();
                 if total <= 0.0 {
-                    return Some(levels[0].clone());
+                    return charge_pat_val(&levels[0], budget).then(|| levels[0].clone());
                 }
                 let start = *self.start_beat.get_or_insert(beat_time);
                 let rel_beat = (beat_time - start).max(0.0);
@@ -1253,11 +1752,12 @@ impl StreamCursor {
                 for i in 0..seg_count {
                     let dur = durs[i % durs.len()].max(1e-6);
                     if t < acc + dur {
-                        return Some(levels[i].clone());
+                        return charge_pat_val(&levels[i], budget).then(|| levels[i].clone());
                     }
                     acc += dur;
                 }
-                Some(levels[levels.len() - 1].clone())
+                let last = &levels[levels.len() - 1];
+                charge_pat_val(last, budget).then(|| last.clone())
             }
             ValueStream::Stutter { .. } => {
                 while self.stutter_left == 0 {
@@ -1277,19 +1777,31 @@ impl StreamCursor {
                     self.cached.as_ref()?;
                     self.stutter_left = count;
                 }
-                self.cached.as_ref()?;
+                let v = self.cached.as_ref()?;
+                if !charge_pat_val(v, budget) {
+                    return None;
+                }
                 self.stutter_left -= 1;
-                self.cached.clone()
+                Some(v.clone())
             }
             ValueStream::Clump { n, .. } => {
                 let n = (*n).clamp(1, 256);
                 let mut group = Vec::with_capacity(n);
+                let mut weight = 1usize;
                 for _ in 0..n {
                     if let Some(v) = self
                         .input_cursor
                         .as_mut()
                         .and_then(|c| c.next_budgeted(event, beat_time, rng, budget))
                     {
+                        let w = v.weight_capped(MAX_PAT_VAL_WEIGHT + 1);
+                        if weight.saturating_add(w) > MAX_PAT_VAL_WEIGHT
+                            || v.depth_capped(MAX_PAT_VAL_DEPTH) >= MAX_PAT_VAL_DEPTH
+                        {
+                            *budget = 0;
+                            return None;
+                        }
+                        weight += w;
                         group.push(v);
                     } else {
                         break;
@@ -1305,14 +1817,24 @@ impl StreamCursor {
                 if self.children.is_empty() || (*repeats != usize::MAX && self.index >= *repeats) {
                     return None;
                 }
+                let mut rebuilt = false;
                 loop {
                     if *budget == 0 {
                         return None;
                     }
                     let mut vals = Vec::with_capacity(self.children.len());
+                    let mut weight = 1usize;
                     let mut complete = true;
                     for c in &mut self.children {
                         if let Some(v) = c.next_budgeted(event, beat_time, rng, budget) {
+                            let w = v.weight_capped(MAX_PAT_VAL_WEIGHT + 1);
+                            if weight.saturating_add(w) > MAX_PAT_VAL_WEIGHT
+                                || v.depth_capped(MAX_PAT_VAL_DEPTH) >= MAX_PAT_VAL_DEPTH
+                            {
+                                *budget = 0;
+                                return None;
+                            }
+                            weight += w;
                             vals.push(v);
                         } else {
                             complete = false;
@@ -1322,15 +1844,19 @@ impl StreamCursor {
                     if complete {
                         return Some(PatVal::Array(vals));
                     }
+                    if rebuilt {
+                        return None;
+                    }
                     self.index += 1;
                     if *repeats != usize::MAX && self.index >= *repeats {
                         return None;
                     }
-                    self.children = items
-                        .iter()
-                        .cloned()
-                        .map(|s| StreamCursor::new(s, rng))
-                        .collect();
+                    let mut fresh = Vec::with_capacity(items.len());
+                    for s in items {
+                        fresh.push(Self::rebuild_cursor(s, rng, budget)?);
+                    }
+                    self.children = fresh;
+                    rebuilt = true;
                 }
             }
             ValueStream::Index {
@@ -1354,9 +1880,9 @@ impl StreamCursor {
                             return None;
                         }
                         self.which_cursor =
-                            Some(Box::new(StreamCursor::new((**index).clone(), rng)));
+                            Some(Box::new(Self::rebuild_cursor(index, rng, budget)?));
                         self.input_cursor =
-                            Some(Box::new(StreamCursor::new((**list).clone(), rng)));
+                            Some(Box::new(Self::rebuild_cursor(list, rng, budget)?));
                         continue;
                     };
                     let list_val = match self
@@ -1367,7 +1893,7 @@ impl StreamCursor {
                         Some(v) => v,
                         None => {
                             self.input_cursor =
-                                Some(Box::new(StreamCursor::new((**list).clone(), rng)));
+                                Some(Box::new(Self::rebuild_cursor(list, rng, budget)?));
                             self.input_cursor
                                 .as_mut()
                                 .and_then(|c| c.next_budgeted(event, beat_time, rng, budget))?
@@ -1378,8 +1904,14 @@ impl StreamCursor {
                     };
                     return match list_val {
                         PatVal::Array(xs) if !xs.is_empty() => {
-                            let i = (i_f.floor() as isize).rem_euclid(xs.len() as isize) as usize;
-                            Some(xs[i].clone())
+                            let i = (i_f.floor().clamp(-1e15, 1e15) as i64)
+                                .rem_euclid(xs.len() as i64)
+                                as usize;
+                            let elem = &xs[i];
+                            if !charge_pat_val(elem, budget) {
+                                return None;
+                            }
+                            Some(elem.clone())
                         }
                         other => Some(other),
                     };
@@ -1419,9 +1951,12 @@ impl StreamCursor {
                         return None;
                     }
                     if is_const_item(&items[idx]) {
-                        return self.children[idx].next_budgeted(event, beat_time, rng, budget);
+                        return self
+                            .children
+                            .get_mut(idx)?
+                            .next_budgeted(event, beat_time, rng, budget);
                     }
-                    let mut embedded = StreamCursor::new(items[idx].clone(), rng);
+                    let mut embedded = Self::rebuild_cursor(&items[idx], rng, budget)?;
                     if let Some(v) = embedded.next_budgeted(event, beat_time, rng, budget) {
                         self.active_child = Some(Box::new(embedded));
                         return Some(v);
@@ -1429,6 +1964,9 @@ impl StreamCursor {
                 }
             }
             ValueStream::Repeat { inner, repeats } => {
+                if *repeats == 0 {
+                    return None;
+                }
                 if let Some(v) = self
                     .input_cursor
                     .as_mut()
@@ -1442,7 +1980,7 @@ impl StreamCursor {
                 }
                 // Guard against empty inner streams (e.g. `Pn(Pseq([], 1))`): if a fresh
                 // cursor immediately yields `None`, terminate instead of looping forever.
-                let mut fresh = StreamCursor::new((**inner).clone(), rng);
+                let mut fresh = Self::rebuild_cursor(inner, rng, budget)?;
                 let first = fresh.next_budgeted(event, beat_time, rng, budget)?;
                 self.input_cursor = Some(Box::new(fresh));
                 Some(first)
@@ -1468,7 +2006,11 @@ impl StreamCursor {
                     None
                 };
                 self.index += 1;
-                Some(func(event, arg.as_ref()))
+                let out = func(event, arg.as_ref(), rng, budget);
+                if !charge_pat_val(&out, budget) {
+                    return None;
+                }
+                Some(out)
             }
             ValueStream::LinMap {
                 srclo,
@@ -1517,9 +2059,15 @@ impl StreamCursor {
                     .as_mut()?
                     .next_budgeted(event, beat_time, rng, budget)?;
                 let op = *op;
-                Some(map_pat_val_binary(&lv, &rv, |a, b| {
-                    apply_stream_bin_op(op, a, b)
-                }))
+                let mut weight = 0usize;
+                map_pat_val_binary(
+                    &lv,
+                    &rv,
+                    |a, b| apply_stream_bin_op(op, a, b),
+                    budget,
+                    &mut weight,
+                    0,
+                )
             }
             ValueStream::UnaryTransform { kind, .. } => {
                 let v = self
@@ -1604,7 +2152,14 @@ fn apply_stream_unary_op(kind: UnaryStreamOp, x: f64) -> f64 {
                 x.round()
             }
         }
-        UnaryStreamOp::Clip(lo, hi) => x.clamp(lo.min(hi), lo.max(hi)),
+        UnaryStreamOp::Clip(lo, hi) => {
+            let (a, b) = (lo.min(hi), lo.max(hi));
+            if a.is_nan() || b.is_nan() {
+                x
+            } else {
+                x.clamp(a, b)
+            }
+        }
         UnaryStreamOp::Wrap(lo, hi) => {
             let (a, b) = (lo.min(hi), lo.max(hi));
             let range = b - a;
@@ -1641,39 +2196,78 @@ fn map_pat_val_unary(val: &PatVal, f: impl Fn(f64) -> f64 + Copy) -> PatVal {
     }
 }
 
-fn map_pat_val_binary(lv: &PatVal, rv: &PatVal, f: impl Fn(f64, f64) -> f64 + Copy) -> PatVal {
+fn map_pat_val_binary(
+    lv: &PatVal,
+    rv: &PatVal,
+    f: impl Fn(f64, f64) -> f64 + Copy,
+    budget: &mut usize,
+    weight: &mut usize,
+    depth: usize,
+) -> Option<PatVal> {
+    if depth > MAX_PAT_VAL_DEPTH || *budget == 0 || *weight >= MAX_PAT_VAL_WEIGHT {
+        *budget = 0;
+        return None;
+    }
+    *budget -= 1;
+    *weight += 1;
     if lv.is_rest() {
-        return lv.clone();
+        return Some(lv.clone());
     }
     if rv.is_rest() {
-        return rv.clone();
+        return Some(rv.clone());
     }
     match (lv, rv) {
         (PatVal::Array(la), PatVal::Array(ra)) => {
-            let len = la.len().max(ra.len());
-            if len == 0 {
-                return PatVal::Array(Vec::new());
+            if la.is_empty() || ra.is_empty() {
+                return Some(PatVal::Array(Vec::new()));
             }
-            let out = (0..len)
-                .map(|i| map_pat_val_binary(&la[i % la.len()], &ra[i % ra.len()], f))
-                .collect();
-            PatVal::Array(out)
+            let len = la.len().max(ra.len());
+            let mut out = Vec::with_capacity(len.min(MAX_PAT_VAL_WEIGHT));
+            for i in 0..len {
+                out.push(map_pat_val_binary(
+                    &la[i % la.len()],
+                    &ra[i % ra.len()],
+                    f,
+                    budget,
+                    weight,
+                    depth + 1,
+                )?);
+            }
+            Some(PatVal::Array(out))
         }
-        (PatVal::Array(la), right) => PatVal::Array(
-            la.iter()
-                .map(|item| map_pat_val_binary(item, right, f))
-                .collect(),
-        ),
-        (left, PatVal::Array(ra)) => PatVal::Array(
-            ra.iter()
-                .map(|item| map_pat_val_binary(left, item, f))
-                .collect(),
-        ),
-        (PatVal::Num(a), PatVal::Num(b)) => PatVal::Num(f(*a, *b)),
+        (PatVal::Array(la), right) => {
+            let mut out = Vec::with_capacity(la.len().min(MAX_PAT_VAL_WEIGHT));
+            for item in la {
+                out.push(map_pat_val_binary(
+                    item,
+                    right,
+                    f,
+                    budget,
+                    weight,
+                    depth + 1,
+                )?);
+            }
+            Some(PatVal::Array(out))
+        }
+        (left, PatVal::Array(ra)) => {
+            let mut out = Vec::with_capacity(ra.len().min(MAX_PAT_VAL_WEIGHT));
+            for item in ra {
+                out.push(map_pat_val_binary(
+                    left,
+                    item,
+                    f,
+                    budget,
+                    weight,
+                    depth + 1,
+                )?);
+            }
+            Some(PatVal::Array(out))
+        }
+        (PatVal::Num(a), PatVal::Num(b)) => Some(PatVal::Num(f(*a, *b))),
         _ => {
             let a = lv.as_f64().unwrap_or(0.0);
             let b = rv.as_f64().unwrap_or(0.0);
-            PatVal::Num(f(a, b))
+            Some(PatVal::Num(f(a, b)))
         }
     }
 }
@@ -1692,6 +2286,19 @@ fn shuffle_indices(indices: &mut [usize], rng: &mut PatRng) {
 /// `freq` > `midinote` > `note` > `degree` (through `\scale`, `\mtranspose`,
 /// `\root`, `\octave`, `\ctranspose`, `\harmonic`, `\detune`).
 pub fn resolve_event_pitches(event: &HashMap<String, PatVal>) -> Vec<(f64, f64)> {
+    let sanitize_pair = |hz: f64, midi: f64| -> (f64, f64) {
+        let clean_hz = if hz.is_finite() {
+            hz.clamp(1.0, 24_000.0)
+        } else {
+            440.0
+        };
+        let clean_midi = if midi.is_finite() {
+            midi.clamp(-128.0, 256.0)
+        } else {
+            crate::units::cps_midi(clean_hz)
+        };
+        (clean_hz, clean_midi)
+    };
     let detune = event.get("detune").and_then(PatVal::as_f64).unwrap_or(0.0);
     let harmonic = event
         .get("harmonic")
@@ -1708,7 +2315,7 @@ pub fn resolve_event_pitches(event: &HashMap<String, PatVal>) -> Vec<(f64, f64)>
                 .map(|f| {
                     let hz = (f * harmonic + detune).max(1.0);
                     let midi = crate::units::cps_midi(hz);
-                    (hz, midi)
+                    sanitize_pair(hz, midi)
                 })
                 .collect();
         }
@@ -1730,7 +2337,7 @@ pub fn resolve_event_pitches(event: &HashMap<String, PatVal>) -> Vec<(f64, f64)>
                 .map(|m| {
                     let midi = m + ctranspose;
                     let hz = (crate::units::midi_cps(midi) * harmonic + detune).max(1.0);
-                    (hz, midi)
+                    sanitize_pair(hz, midi)
                 })
                 .collect();
         }
@@ -1773,7 +2380,7 @@ pub fn resolve_event_pitches(event: &HashMap<String, PatVal>) -> Vec<(f64, f64)>
                     };
                     let midi = 60.0 + (octave - 5.0) * oct_semi + semi + ctranspose;
                     let hz = (crate::units::midi_cps(midi) * harmonic + detune).max(1.0);
-                    (hz, midi)
+                    sanitize_pair(hz, midi)
                 })
                 .collect();
         }
@@ -1814,7 +2421,7 @@ pub fn resolve_event_pitches(event: &HashMap<String, PatVal>) -> Vec<(f64, f64)>
                     let semi = scale.degree_to_semitone(total_deg);
                     let midi = 60.0 + (octave - 5.0) * oct_semi + semi + root_semi + ctranspose;
                     let hz = (crate::units::midi_cps(midi) * harmonic + detune).max(1.0);
-                    (hz, midi)
+                    sanitize_pair(hz, midi)
                 })
                 .collect();
         }
@@ -1823,7 +2430,7 @@ pub fn resolve_event_pitches(event: &HashMap<String, PatVal>) -> Vec<(f64, f64)>
     // Default C4 (MIDI 60)
     let midi = octave * 12.0 + root + ctranspose;
     let hz = (crate::units::midi_cps(midi) * harmonic + detune).max(1.0);
-    vec![(hz, midi)]
+    vec![sanitize_pair(hz, midi)]
 }
 
 /// Ordered key/stream pairs of a `Pbind`, `Pmono`, `PmonoArtic`, or `Pbindef`.
@@ -1855,11 +2462,39 @@ impl EventPatternSpec {
         }
     }
 
+    pub(crate) fn stream_node_count_capped(&self, limit: usize) -> usize {
+        let mut total = 0usize;
+        for (k, s) in &self.pairs {
+            total = total
+                .saturating_add(1)
+                .saturating_add(k.len() / 64)
+                .saturating_add(s.node_count_capped(limit));
+            if total >= limit {
+                return limit;
+            }
+        }
+        total
+    }
+
     /// Layer overrides from `other` (`Pchain` `other <> self` / `Pbindf`) so override
     /// streams run after base streams in the same event and `Pkey(\degree)` reads the
     /// base layer's computed value before replacing it.
     pub fn chain_override(mut self, overrides: Self) -> Self {
-        self.pairs.extend(overrides.pairs);
+        let mut nodes = self.stream_node_count_capped(MAX_PATTERN_STREAM_NODES + 1);
+        for (k, s) in overrides.pairs {
+            if self.pairs.len() >= MAX_PATTERN_PAIRS {
+                break;
+            }
+            let cost = 1usize
+                .saturating_add(k.len() / 64)
+                .saturating_add(s.node_count_capped(MAX_PATTERN_STREAM_NODES + 1));
+            if nodes.saturating_add(cost) > MAX_PATTERN_STREAM_NODES {
+                break;
+            }
+            nodes += cost;
+            self.pairs.push((k, s));
+        }
+        let beat_offset = self.beat_offset + overrides.beat_offset;
         Self {
             pairs: self.pairs,
             mono: self.mono || overrides.mono,
@@ -1867,7 +2502,11 @@ impl EventPatternSpec {
             max_dur: overrides.max_dur.or(self.max_dur),
             max_events: overrides.max_events.or(self.max_events),
             quant: overrides.quant.or(self.quant),
-            beat_offset: self.beat_offset + overrides.beat_offset,
+            beat_offset: if beat_offset.is_finite() {
+                beat_offset
+            } else {
+                0.0
+            },
         }
     }
 }
@@ -1885,6 +2524,8 @@ pub struct MaterializedEvent {
     pub amp: f64,
     /// True when the event explicitly specified `\amp` or `\db` (not a rest or default).
     pub explicit_amp: bool,
+    /// True when the event explicitly specified `\freq`, `\midinote`, `\note`, or `\degree`.
+    pub explicit_pitch: bool,
     pub pan: Option<f64>,
     pub legato: Option<f64>,
     pub lpf: Option<f64>,
@@ -1911,6 +2552,7 @@ impl Default for MaterializedEvent {
             midi_note: 60.0,
             amp: 0.5,
             explicit_amp: false,
+            explicit_pitch: false,
             pan: None,
             legato: None,
             lpf: None,
@@ -1951,7 +2593,16 @@ pub fn materialize_event_pattern_ex(
         .map(|(k, s)| (k.clone(), StreamCursor::new(s.clone(), rng)))
         .collect();
 
-    let max_beats = spec.max_dur.unwrap_or(target_beats).max(0.25);
+    let fallback_beats = if target_beats.is_finite() {
+        target_beats
+    } else {
+        16.0
+    };
+    let max_beats = spec
+        .max_dur
+        .filter(|d| d.is_finite())
+        .unwrap_or(fallback_beats)
+        .clamp(0.25, 1024.0);
     let mut events = Vec::new();
     let mut beat = 0.0;
     let mut prev_legato: Option<f64> = None;
@@ -2027,12 +2678,19 @@ pub fn materialize_event_pattern_ex(
             }
         };
 
-        let explicit_amp_val = ev_map.get("amp").and_then(PatVal::as_f64).or_else(|| {
-            ev_map
-                .get("db")
-                .and_then(PatVal::as_f64)
-                .map(|db| libm::pow(10.0, db / 20.0))
-        });
+        let explicit_amp_val = ev_map
+            .get("amp")
+            .and_then(PatVal::as_f64)
+            .or_else(|| {
+                ev_map
+                    .get("db")
+                    .and_then(PatVal::as_f64)
+                    .map(|db| libm::pow(10.0, db.clamp(-160.0, 24.0) / 20.0))
+            })
+            .filter(|a| a.is_finite());
+        let explicit_pitch = ["freq", "midinote", "note", "degree"]
+            .iter()
+            .any(|k| ev_map.contains_key(*k));
         let explicit_amp = !is_rest && explicit_amp_val.is_some();
         let amp = explicit_amp_val.unwrap_or(0.5);
         let pan = ev_map.get("pan").and_then(PatVal::as_f64);
@@ -2125,6 +2783,7 @@ pub fn materialize_event_pattern_ex(
                 midi_note: 69.0,
                 amp: 0.0,
                 explicit_amp: false,
+                explicit_pitch: false,
                 pan,
                 legato,
                 lpf,
@@ -2169,8 +2828,9 @@ pub fn materialize_event_pattern_ex(
                         ev_map
                             .get("db")
                             .and_then(|v| val_f64_at(v, chord_idx))
-                            .map(|db| libm::pow(10.0, db / 20.0))
+                            .map(|db| libm::pow(10.0, db.clamp(-160.0, 24.0) / 20.0))
                     })
+                    .filter(|a| a.is_finite())
                     .unwrap_or(amp);
                 let pan_i = ev_map.get("pan").and_then(|v| val_f64_at(v, chord_idx));
                 let legato_i = ev_map
@@ -2216,6 +2876,7 @@ pub fn materialize_event_pattern_ex(
                     midi_note,
                     amp: amp_i,
                     explicit_amp,
+                    explicit_pitch,
                     pan: pan_i,
                     legato: legato_i,
                     lpf: lpf_i,
@@ -2235,7 +2896,7 @@ pub fn materialize_event_pattern_ex(
         beat += clipped_dur;
     }
 
-    let loop_beats = if let Some(q) = spec.quant.filter(|q| *q > 0.0) {
+    let loop_beats = if let Some(q) = spec.quant.filter(|q| q.is_finite() && *q > 0.0) {
         ((beat / q).ceil() * q).max(q)
     } else {
         beat.max(0.25)
@@ -2270,7 +2931,7 @@ pub fn events_to_rustel_pattern_with_finite<F>(
 where
     F: FnMut(&MaterializedEvent) -> Option<OrderedMap>,
 {
-    if events.is_empty() || loop_beats <= 0.0 {
+    if events.is_empty() || !loop_beats.is_finite() || loop_beats <= 0.0 {
         return rustel_core::silence();
     }
 
@@ -2332,8 +2993,10 @@ where
     }
 
     // Apply `Ptpar` beat offset if present using exact 1/384-cycle ticks (1 cycle = 4 beats).
-    let shift_ticks = if beat_offset.abs() > 1e-5 {
-        let ticks = (beat_offset * 96.0).round() as i128;
+    let shift_ticks = if beat_offset.is_finite() && beat_offset.abs() > 1e-5 {
+        let ticks = (beat_offset * 96.0)
+            .round()
+            .clamp(-(96.0 * 1_048_576.0), 96.0 * 1_048_576.0) as i128;
         if ticks != 0 {
             combined = combined.late(Fraction::new(ticks, 384));
         }
@@ -2346,7 +3009,7 @@ where
     // after their last event rather than wrapping into an infinite cyclic pattern.
     if finite {
         let start_cycle = Fraction::new(shift_ticks.max(0), 384);
-        let end_cycle = Fraction::new((loop_ticks + shift_ticks).max(1), 384);
+        let end_cycle = Fraction::new(loop_ticks.saturating_add(shift_ticks).max(1), 384);
         combined = combined.filter_haps(move |hap| {
             let begin = hap.whole_or_part().begin;
             begin >= start_cycle && begin < end_cycle
@@ -2395,7 +3058,7 @@ mod tests {
             offset: 0,
         };
         let bend_stream = ValueStream::Func {
-            func: Arc::new(|_ev, input| {
+            func: Arc::new(|_ev, input, _rng, _budget| {
                 let d = input.and_then(PatVal::as_f64).unwrap_or(1.0);
                 PatVal::Num(if d < 0.5 { 0.4 } else { 1.0 })
             }),

@@ -482,6 +482,10 @@ impl App {
             && !self.is_stopping()
             && self.audible_scene == Some(scene)
             && !self.evaluation_on_its_way(scene)
+            && self
+                .deferred_score_update
+                .as_ref()
+                .is_none_or(|update| update.scene != scene)
             && self.installed_revision.as_deref() == Some(source_revision(source).as_str())
             && !self.controls_diverged_from(source)
     }
@@ -1220,6 +1224,33 @@ mod tests {
             assert!(
                 !app.install_would_be_redundant(current, source),
                 "the sounding text replaces the armed edit"
+            );
+
+            // Another scene's armed launch stays armed when refreshing the
+            // unchanged sounding scene, while a deferred update for the
+            // sounding scene itself is not redundant.
+            app.launch_arming.cancel();
+            app.new_scene(false);
+            let other = app.scenes.current().id;
+            app.launch_arming.arm(other, 2, "other".into(), None);
+            assert!(
+                app.install_would_be_redundant(current, source),
+                "another scene's armed launch leaves the sounding scene redundant"
+            );
+            app.launch_arming.cancel();
+            app.deferred_score_update = Some(crate::app::DeferredScoreUpdate {
+                scene: current,
+                revision: app.editor().revision(),
+                source: Arc::from("$: s(\"hh\")"),
+                request: crate::app::LaunchRequest::default(),
+                explicit: true,
+                is_replay: false,
+                write_scene: false,
+                source_kind: "update",
+            });
+            assert!(
+                !app.install_would_be_redundant(current, source),
+                "a deferred score update for the same scene is not redundant"
             );
         }
 

@@ -1256,9 +1256,12 @@ pub(super) fn sample_controls(
         return Err(slice_refusal(begin, end).into());
     }
     // A stretch renders one body and plays a part of it. `slice` and `splice`
-    // mark their notes with `_slices`, and their bounds are positions in the
-    // whole sample, so every slice plays its part of one body of the whole.
-    // Any other pair names the region the body holds, and the body plays whole.
+    // mark their notes with `_slices`, and `loop` / `unit("c")` interpret
+    // fractions and duration against the whole sample, so those keep one body
+    // of the whole sample to stay continuous with `timeStretch(1)`. Any other
+    // pair names the region the body holds, and the body plays whole.
+    let unit_cycles =
+        matches!(sampler_control("unit"), Some(serde_json::Value::String(u)) if u == "c");
     let (id, natural_duration_secs, (begin, end)) =
         match optional_f64(object.get("timeStretch"), "timeStretch")? {
             None => (id, natural_duration_secs, (begin, end)),
@@ -1273,7 +1276,10 @@ pub(super) fn sample_controls(
                 (id, natural_duration_secs, (begin, end))
             }
             Some(ratio) => {
-                let (region, part) = if object.contains_key("_slices") {
+                let uses_whole_frame = object.contains_key("_slices")
+                    || unit_cycles
+                    || optional_f64(object.get("loop"), "loop")?.is_some_and(|l| l != 0.0);
+                let (region, part) = if uses_whole_frame {
                     (rustel_audio::time_stretch::WHOLE, (begin, end))
                 } else {
                     ((begin, end), (0.0, 1.0))
@@ -1306,7 +1312,7 @@ pub(super) fn sample_controls(
     // `unit: 'c'` scales the rate by the buffer duration; other units are
     // ignored.
     let mut rate = speed.abs() * 2.0f64.powf(transpose / 12.0);
-    if matches!(sampler_control("unit"), Some(serde_json::Value::String(u)) if u == "c") {
+    if unit_cycles {
         rate *= natural_duration_secs;
     }
     if !rate.is_finite() || rate <= 0.0 {
@@ -1764,5 +1770,87 @@ mod envelope_resolve_tests {
         .expect("banked sample resolves");
         assert!(event.sample.is_some());
         assert_eq!(adsr(event.controls.envelope), [0.001, 0.001, 1.0, 0.01]);
+    }
+
+    #[test]
+    fn time_stretch_keeps_whole_frame_for_loop_and_cycle_unit() {
+        struct WholeStretcher {
+            asked: std::cell::RefCell<Vec<((f64, f64), f64)>>,
+        }
+
+        impl SampleLookup for WholeStretcher {
+            fn resolve(&self, _sound: &str, _index: f64, _midi: f64) -> SampleResolution {
+                SampleResolution::Found {
+                    id: rustel_audio::SampleId(1),
+                    transpose: 0.0,
+                    duration_secs: 4.0,
+                    loop_secs: None,
+                    envelope_peak: 1.0,
+                    soundfont: false,
+                }
+            }
+
+            fn time_stretch(
+                &self,
+                _sound: &str,
+                _index: f64,
+                _midi: f64,
+                region: rustel_audio::time_stretch::Region,
+                ratio: f64,
+            ) -> SampleResolution {
+                self.asked.borrow_mut().push((region, ratio));
+                SampleResolution::Found {
+                    id: rustel_audio::SampleId(2),
+                    transpose: 0.0,
+                    duration_secs: 4.0 * (region.1 - region.0) * ratio,
+                    loop_secs: None,
+                    envelope_peak: 1.0,
+                    soundfont: false,
+                }
+            }
+        }
+
+        let host = WholeStretcher {
+            asked: std::cell::RefCell::new(Vec::new()),
+        };
+        let looped = sample_controls(
+            json!({
+                "s": "pad",
+                "begin": 0.25,
+                "end": 0.75,
+                "loop": 1,
+                "loopBegin": 0.25,
+                "loopEnd": 0.75,
+                "timeStretch": 2.0
+            })
+            .as_object()
+            .unwrap(),
+            &host,
+        )
+        .expect("looped")
+        .expect("sample");
+        assert_eq!((looped.begin, looped.end), (0.25, 0.75));
+        assert_eq!(looped.loop_secs, Some((2.0, 6.0)));
+
+        let cycle = sample_controls(
+            json!({
+                "s": "pad",
+                "begin": 0.25,
+                "end": 0.75,
+                "unit": "c",
+                "timeStretch": 2.0
+            })
+            .as_object()
+            .unwrap(),
+            &host,
+        )
+        .expect("cycle")
+        .expect("sample");
+        assert_eq!((cycle.begin, cycle.end), (0.25, 0.75));
+        assert_eq!(cycle.playback_rate, 8.0);
+        assert_eq!(
+            *host.asked.borrow(),
+            vec![((0.0, 1.0), 2.0), ((0.0, 1.0), 2.0)]
+        );
     }
 }

@@ -52,6 +52,7 @@ pub enum TokenKind {
     Backtick,
     Hash,
     Question,
+    QuestionQuestion,
     At,
     Pow,
     DotDot,
@@ -85,7 +86,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(Diagnostic {
             message: format!("supercollider: source exceeds {MAX_SOURCE_BYTES} bytes"),
-            offset: Some(MAX_SOURCE_BYTES),
+            offset: Some(source.floor_char_boundary(MAX_SOURCE_BYTES)),
         });
     }
 
@@ -204,7 +205,13 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
         // SuperCollider character literal (`$a`, `$\n`, `$ `) -> single-char string
         if b == b'$' && i + 1 < len {
             i += 1;
-            let ch = if bytes[i] == b'\\' && i + 1 < len {
+            let ch = if bytes[i] == b'\\' {
+                if i + 1 >= len {
+                    return Err(Diagnostic {
+                        message: "supercollider: unterminated character escape".to_owned(),
+                        offset: Some(start),
+                    });
+                }
                 i += 1;
                 let c = source[i..].chars().next().unwrap_or(' ');
                 i += c.len_utf8();
@@ -226,9 +233,34 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
-        // Number literal
-        if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
+        // Number literal (keep `.digit` immediately after a binary operator as an adverb, e.g. `+.1`).
+        let adjacent_binop = tokens.last().is_some_and(|prev| {
+            prev.span.end == start
+                && matches!(
+                    prev.kind,
+                    TokenKind::Plus
+                        | TokenKind::PlusPlus
+                        | TokenKind::Minus
+                        | TokenKind::Star
+                        | TokenKind::Slash
+                        | TokenKind::Percent
+                        | TokenKind::Pow
+                        | TokenKind::Eq
+                        | TokenKind::Neq
+                        | TokenKind::Lt
+                        | TokenKind::Le
+                        | TokenKind::Gt
+                        | TokenKind::Ge
+                        | TokenKind::Amp
+                        | TokenKind::Shl
+                        | TokenKind::Shr
+                )
+        });
+        if b.is_ascii_digit()
+            || (b == b'.' && !adjacent_binop && i + 1 < len && bytes[i + 1].is_ascii_digit())
+        {
             let mut has_dot = b == b'.';
+            let mut has_exp = false;
             i += 1;
             while i < len {
                 let c = bytes[i];
@@ -253,6 +285,8 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 }
                 if i == digits_start {
                     i = exp_pos;
+                } else {
+                    has_exp = true;
                 }
             }
             let slice = &source[start..i];
@@ -268,7 +302,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
             {
                 value *= std::f64::consts::PI;
                 i += 2;
-            } else if !has_dot && i < len && (bytes[i] == b'b' || bytes[i] == b's') {
+            } else if !has_dot && !has_exp && i < len && (bytes[i] == b'b' || bytes[i] == b's') {
                 let acc = bytes[i];
                 let mut acc_count = 0usize;
                 while i + acc_count < len && bytes[i + acc_count] == acc && acc_count < 4 {
@@ -341,7 +375,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 (b'|', b'|') => Some(TokenKind::OrOr),
                 (b'<', b'<') => Some(TokenKind::Shl),
                 (b'>', b'>') => Some(TokenKind::Shr),
-                (b'?', b'?') => Some(TokenKind::Question),
+                (b'?', b'?') => Some(TokenKind::QuestionQuestion),
                 _ => None,
             };
             if let Some(kind) = two {

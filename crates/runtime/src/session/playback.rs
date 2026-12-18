@@ -524,16 +524,25 @@ impl Session {
                     }
                     library.wait_until_idle(std::time::Duration::from_secs(120));
                 }
-                let lookup = crate::csound::Lookup {
-                    samples: self.sample_lookup(),
-                    state: &csound,
+                let events = if self.score_origin().reaches_host() {
+                    let lookup = crate::csound::Lookup {
+                        samples: self.sample_lookup(),
+                        state: &csound,
+                    };
+                    crate::render::scalar_events(
+                        &report.onsets,
+                        device.sample_rate(),
+                        self.config.cps,
+                        &lookup,
+                    )?
+                } else {
+                    crate::render::scalar_events(
+                        &report.onsets,
+                        device.sample_rate(),
+                        self.config.cps,
+                        self.sample_lookup(),
+                    )?
                 };
-                let events = crate::render::scalar_events(
-                    &report.onsets,
-                    device.sample_rate(),
-                    self.config.cps,
-                    &lookup,
-                )?;
                 Ok::<_, String>(events)
             });
         self.report_voice_notices(notices);

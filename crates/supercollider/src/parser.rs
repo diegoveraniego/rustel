@@ -7,6 +7,7 @@ use crate::lexer::{Diagnostic, Span, Token, TokenKind, tokenize};
 
 const MAX_PARSE_DEPTH: usize = 64;
 const MAX_EXPR_NODES: usize = 4_096;
+const MAX_LIST_COMP_CLAUSES: usize = 32;
 
 pub fn parse(source: &str) -> Result<Program, Diagnostic> {
     let tokens = tokenize(source)?;
@@ -202,6 +203,12 @@ impl Parser<'_> {
             return Ok(None);
         }
         let start = self.advance().span.start; // '#'
+        // Each destructured target synthesizes four Expr nodes (Assign, Index, Ident, Number).
+        for _ in 0..targets.len() {
+            for _ in 0..4 {
+                self.count_node(start)?;
+            }
+        }
         for _ in 0..scan {
             self.advance();
         }
@@ -291,7 +298,7 @@ impl Parser<'_> {
     const MAX_BINARY_CHAIN: usize = 256;
 
     fn parse_assign(&mut self) -> Result<Expr, Diagnostic> {
-        let left = self.parse_comparison()?;
+        let left = self.parse_or()?;
         if matches!(self.peek().kind, TokenKind::Assign) {
             let target = match left.kind {
                 ExprKind::Ident(name) => AssignTarget::Ident(name),
@@ -313,6 +320,7 @@ impl Parser<'_> {
                 }
             };
             let op_start = self.advance().span.start;
+            self.count_node(op_start)?;
             self.enter(op_start)?;
             let value = self.parse_assign();
             self.leave();
@@ -332,6 +340,66 @@ impl Parser<'_> {
         Ok(left)
     }
 
+    fn parse_or(&mut self) -> Result<Expr, Diagnostic> {
+        let mut expr = self.parse_and()?;
+        let mut chain = 0usize;
+        while matches!(self.peek().kind, TokenKind::OrOr) {
+            chain += 1;
+            if chain > Self::MAX_BINARY_CHAIN {
+                return Err(Diagnostic {
+                    message: "supercollider: expression chain too long".to_owned(),
+                    offset: Some(self.peek().span.start),
+                });
+            }
+            self.count_node(self.peek().span.start)?;
+            self.advance();
+            let right = self.parse_and()?;
+            let span = Span {
+                start: expr.span.start,
+                end: right.span.end,
+            };
+            expr = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Or,
+                    left: Box::new(expr),
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, Diagnostic> {
+        let mut expr = self.parse_comparison()?;
+        let mut chain = 0usize;
+        while matches!(self.peek().kind, TokenKind::AndAnd) {
+            chain += 1;
+            if chain > Self::MAX_BINARY_CHAIN {
+                return Err(Diagnostic {
+                    message: "supercollider: expression chain too long".to_owned(),
+                    offset: Some(self.peek().span.start),
+                });
+            }
+            self.count_node(self.peek().span.start)?;
+            self.advance();
+            let right = self.parse_comparison()?;
+            let span = Span {
+                start: expr.span.start,
+                end: right.span.end,
+            };
+            expr = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::And,
+                    left: Box::new(expr),
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+        Ok(expr)
+    }
+
     fn parse_comparison(&mut self) -> Result<Expr, Diagnostic> {
         let mut expr = self.parse_range()?;
         let mut chain = 0usize;
@@ -346,8 +414,6 @@ impl Parser<'_> {
                 TokenKind::Le => BinOp::Le,
                 TokenKind::Gt => BinOp::Gt,
                 TokenKind::Ge => BinOp::Ge,
-                TokenKind::AndAnd => BinOp::And,
-                TokenKind::OrOr => BinOp::Or,
                 TokenKind::Amp => BinOp::BitAnd,
                 TokenKind::Shl => BinOp::Shl,
                 TokenKind::Shr => BinOp::Shr,
@@ -446,20 +512,29 @@ impl Parser<'_> {
         Ok(expr)
     }
 
-    fn try_parse_adverb(&mut self) -> Option<char> {
-        if matches!(self.peek().kind, TokenKind::Dot) {
-            match self.peek_at(1).map(|t| &t.kind) {
-                Some(TokenKind::Ident(s)) if s.len() == 1 => {
+    fn try_parse_adverb(&mut self, op_end: usize) -> Option<char> {
+        let dot = self.peek();
+        if matches!(dot.kind, TokenKind::Dot) && dot.span.start == op_end {
+            let dot_end = dot.span.end;
+            let next = self.peek_at(1)?;
+            if next.span.start != dot_end {
+                return None;
+            }
+            match &next.kind {
+                TokenKind::Ident(s) if s.len() == 1 => {
                     let ch = s.chars().next()?;
                     self.advance();
                     self.advance();
                     return Some(ch);
                 }
-                Some(TokenKind::Number(n)) if *n >= 0.0 && *n <= 9.0 => {
-                    let ch = char::from_digit(n.round() as u32, 10)?;
-                    self.advance();
-                    self.advance();
-                    return Some(ch);
+                TokenKind::Number(_) => {
+                    let slice = self.source.get(next.span.start..next.span.end)?;
+                    if slice.len() == 1 && slice.as_bytes()[0].is_ascii_digit() {
+                        let ch = slice.as_bytes()[0] as char;
+                        self.advance();
+                        self.advance();
+                        return Some(ch);
+                    }
                 }
                 _ => {}
             }
@@ -485,8 +560,8 @@ impl Parser<'_> {
                 });
             }
             self.count_node(self.peek().span.start)?;
-            self.advance();
-            let adverb = self.try_parse_adverb();
+            let op_end = self.advance().span.end;
+            let adverb = self.try_parse_adverb(op_end);
             let right = self.parse_multiplicative()?;
             let span = Span {
                 start: expr.span.start,
@@ -529,8 +604,8 @@ impl Parser<'_> {
                 });
             }
             self.count_node(self.peek().span.start)?;
-            self.advance();
-            let adverb = self.try_parse_adverb();
+            let op_end = self.advance().span.end;
+            let adverb = self.try_parse_adverb(op_end);
             let right = self.parse_dup()?;
             let span = Span {
                 start: expr.span.start,
@@ -561,6 +636,7 @@ impl Parser<'_> {
             let op = match self.peek().kind {
                 TokenKind::Bang => BinOp::Dup,
                 TokenKind::Question => BinOp::Coalesce,
+                TokenKind::QuestionQuestion => BinOp::CoalesceCall,
                 TokenKind::At => BinOp::At,
                 _ => break,
             };
@@ -595,6 +671,7 @@ impl Parser<'_> {
             && !matches!(self.peek_at(1).map(|t| &t.kind), Some(TokenKind::Number(_)))
         {
             let start = self.advance().span.start;
+            self.count_node(start)?;
             self.enter(start)?;
             let inner = self.parse_unary();
             self.leave();
@@ -613,6 +690,7 @@ impl Parser<'_> {
         }
         if matches!(self.peek().kind, TokenKind::Star) {
             let start = self.advance().span.start;
+            self.count_node(start)?;
             self.enter(start)?;
             let inner = self.parse_unary();
             self.leave();
@@ -711,6 +789,7 @@ impl Parser<'_> {
                     };
                 }
                 TokenKind::LParen if matches!(expr.kind, ExprKind::Ident(_)) => {
+                    self.count_node(self.peek().span.start)?;
                     let (mut args, mut end) = self.parse_arg_list()?;
                     // Trailing block arguments: `if (cond) { then } { else }`.
                     while matches!(self.peek().kind, TokenKind::LBrace) {
@@ -845,24 +924,59 @@ impl Parser<'_> {
                             end: arr.span.end,
                         };
                         let kind = if is_dict && let ExprKind::Array(items) = arr.kind {
-                            let mut entries = Vec::with_capacity(items.len());
-                            for item in items {
-                                if let ExprKind::Binary {
-                                    op: BinOp::Assoc,
-                                    left,
-                                    right,
-                                } = item.kind
-                                {
-                                    let key = match left.kind {
-                                        ExprKind::Symbol(s)
-                                        | ExprKind::String(s)
-                                        | ExprKind::Ident(s) => s,
-                                        _ => continue,
-                                    };
-                                    entries.push((key, *right));
+                            let all_non_assoc = !items.iter().any(|it| {
+                                matches!(
+                                    it.kind,
+                                    ExprKind::Binary {
+                                        op: BinOp::Assoc,
+                                        ..
+                                    }
+                                )
+                            });
+                            if all_non_assoc && !items.is_empty() && items.len().is_multiple_of(2) {
+                                // `Dictionary[a: 1, b: 2]` parses as alternating key/value items.
+                                ExprKind::MethodCall {
+                                    receiver: Box::new(expr),
+                                    method: "newFrom".to_owned(),
+                                    args: vec![Arg {
+                                        name: None,
+                                        span: arr.span,
+                                        value: Expr {
+                                            kind: ExprKind::Array(items),
+                                            span: arr.span,
+                                        },
+                                    }],
                                 }
+                            } else {
+                                let mut entries = Vec::with_capacity(items.len());
+                                for item in items {
+                                    if let ExprKind::Binary {
+                                        op: BinOp::Assoc,
+                                        left,
+                                        right,
+                                    } = item.kind
+                                    {
+                                        let key = match left.kind {
+                                            ExprKind::Symbol(s)
+                                            | ExprKind::String(s)
+                                            | ExprKind::Ident(s) => s,
+                                            _ => {
+                                                return Err(Diagnostic {
+                                                    message: "supercollider: dictionary literal keys must be symbols, strings, or identifiers".to_owned(),
+                                                    offset: Some(left.span.start),
+                                                });
+                                            }
+                                        };
+                                        entries.push((key, *right));
+                                    } else {
+                                        return Err(Diagnostic {
+                                            message: "supercollider: dictionary literal entries must use `key -> value` or `key: value`".to_owned(),
+                                            offset: Some(item.span.start),
+                                        });
+                                    }
+                                }
+                                ExprKind::Event(entries)
                             }
-                            ExprKind::Event(entries)
                         } else if is_set {
                             ExprKind::MethodCall {
                                 receiver: Box::new(expr),
@@ -962,8 +1076,36 @@ impl Parser<'_> {
             self.advance();
             let num = self.advance();
             if let TokenKind::Number(n) = num.kind {
+                // Negate the base degree before applying a trailing accidental (`-2b` -> `-2.1`,
+                // `-2s` -> `-1.9`) so flats/sharps keep their musical sign.
+                let signed = self
+                    .source
+                    .get(num.span.start..num.span.end)
+                    .and_then(|slice| {
+                        let acc = slice
+                            .as_bytes()
+                            .last()
+                            .copied()
+                            .filter(|&c| c == b'b' || c == b's')?;
+                        let base_str = slice.trim_end_matches(acc as char);
+                        if base_str.contains(['.', 'e', 'E']) {
+                            return None;
+                        }
+                        let acc_count = slice.len() - base_str.len();
+                        if !(1..=4).contains(&acc_count) {
+                            return None;
+                        }
+                        let base = base_str.parse::<f64>().ok()?;
+                        let delta = 0.1 * acc_count as f64;
+                        Some(if acc == b'b' {
+                            -base - delta
+                        } else {
+                            -base + delta
+                        })
+                    })
+                    .unwrap_or(-n);
                 return Ok(Expr {
-                    kind: ExprKind::Number(-n),
+                    kind: ExprKind::Number(signed),
                     span: Span {
                         start: tok.span.start,
                         end: num.span.end,
@@ -1002,7 +1144,12 @@ impl Parser<'_> {
             }
             TokenKind::Backtick => {
                 self.advance();
-                let inner = self.parse_primary()?;
+                self.count_node(tok.span.start)?;
+                self.count_node(tok.span.start)?;
+                self.enter(tok.span.start)?;
+                let inner = self.parse_primary();
+                self.leave();
+                let inner = inner?;
                 let end = inner.span.end;
                 Ok(Expr {
                     kind: ExprKind::Call {
@@ -1027,7 +1174,10 @@ impl Parser<'_> {
             }
             TokenKind::Hash => {
                 self.advance();
-                self.parse_primary()
+                self.enter(tok.span.start)?;
+                let inner = self.parse_primary();
+                self.leave();
+                inner
             }
             TokenKind::Ident(name) => {
                 self.advance();
@@ -1183,6 +1333,7 @@ impl Parser<'_> {
     fn parse_block(&mut self) -> Result<Expr, Diagnostic> {
         let open = self.advance();
         debug_assert_eq!(open.kind, TokenKind::LBrace);
+        self.count_node(open.span.start)?;
 
         // List comprehension: `{: expr, a <- (0..2), b <- (0..2), :: guard }`
         if matches!(self.peek().kind, TokenKind::Colon) {
@@ -1193,6 +1344,13 @@ impl Parser<'_> {
                 self.advance();
                 if matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
                     break;
+                }
+                if clauses.len() >= MAX_LIST_COMP_CLAUSES {
+                    return Err(Diagnostic {
+                        message: "supercollider: list comprehension clause limit exceeded"
+                            .to_owned(),
+                        offset: Some(self.peek().span.start),
+                    });
                 }
                 if matches!(self.peek().kind, TokenKind::ColonColon) {
                     self.advance();
@@ -1223,7 +1381,6 @@ impl Parser<'_> {
                 });
             }
             let close = self.advance();
-            self.count_node(open.span.start)?;
             return Ok(Expr {
                 kind: ExprKind::ListComp {
                     body: Box::new(body),
@@ -1238,8 +1395,10 @@ impl Parser<'_> {
 
         let mut params = Vec::new();
 
-        // Pipe parameter list: { |freq = 440, amp = 0.2| ... }
-        if matches!(self.peek().kind, TokenKind::Pipe) {
+        // Pipe parameter list: { |freq = 440, amp = 0.2| ... } (including empty `{ || ... }`).
+        if matches!(self.peek().kind, TokenKind::OrOr) {
+            self.advance();
+        } else if matches!(self.peek().kind, TokenKind::Pipe) {
             self.advance();
             while !matches!(self.peek().kind, TokenKind::Pipe | TokenKind::Eof) {
                 let p_start = self.peek().span.start;
@@ -1431,5 +1590,17 @@ Ppar([
             nested = format!("({}{nested})", "1+".repeat(200));
         }
         assert!(parse(&nested).is_err());
+    }
+
+    #[test]
+    fn rejects_deep_ref_hash_and_list_comp_clauses() {
+        let ticks = format!("{}1", "`".repeat(200));
+        assert!(parse(&ticks).is_err());
+        let hashes = "#".repeat(200);
+        assert!(parse(&hashes).is_err());
+        let comp = format!("{{: 1{}}}", ", var a = 1".repeat(64));
+        assert!(parse(&comp).is_err());
+        // Empty pipe params and logical vs comparison precedence parse cleanly.
+        assert!(parse("{ || 1 < 2 && 3 < 4 }").is_ok());
     }
 }

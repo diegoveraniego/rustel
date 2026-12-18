@@ -717,11 +717,8 @@ fn run_command(
                 rustel_runtime::lint::Level::Note => "note",
             };
             let line_of = |from: usize| {
-                source[..from.min(source.len())]
-                    .bytes()
-                    .filter(|byte| *byte == b'\n')
-                    .count()
-                    + 1
+                let end = source.floor_char_boundary(from.min(source.len()));
+                source[..end].bytes().filter(|byte| *byte == b'\n').count() + 1
             };
             if json {
                 for diagnostic in diagnostics {

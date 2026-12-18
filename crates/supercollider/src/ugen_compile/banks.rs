@@ -17,28 +17,6 @@ impl<'r> GraphBuilder<'r> {
         }
     }
 
-    pub(super) fn spec_has_dynamic_nodes(&mut self, expr: &Expr) -> bool {
-        let inner = Self::unwrap_ref_expr(expr);
-        if let ExprKind::Array(parts) = &inner.kind {
-            for part in parts.iter().take(3) {
-                if let ExprKind::Array(items) = &part.kind {
-                    for it in items {
-                        if self.eval_const_num_in_graph(it).is_none() {
-                            return true;
-                        }
-                    }
-                } else if !matches!(part.kind, ExprKind::Nil)
-                    && self.eval_const_num_in_graph(part).is_none()
-                {
-                    return true;
-                }
-            }
-            false
-        } else {
-            true
-        }
-    }
-
     #[allow(clippy::type_complexity)]
     pub(super) fn extract_dynamic_bank_spec(
         &mut self,
@@ -53,12 +31,21 @@ impl<'r> GraphBuilder<'r> {
             if let ExprKind::Array(items) = &e.kind {
                 let mut out = Vec::with_capacity(items.len().min(32));
                 for it in items.iter().take(32) {
-                    let sig = this.eval_expr(it)?;
-                    out.push(sig.first());
+                    if matches!(it.kind, ExprKind::Nil) {
+                        continue;
+                    }
+                    let val = this.eval_val(it)?;
+                    if matches!(val, GraphVal::Nil) {
+                        continue;
+                    }
+                    if let Some(sig) = val.into_signal() {
+                        out.push(sig.first());
+                    }
                 }
                 return Ok(out);
             }
             match this.eval_val(e)? {
+                GraphVal::Nil => Ok(Vec::new()),
                 GraphVal::List(items) => {
                     let mut out = Vec::with_capacity(items.len().min(32));
                     for it in items.into_iter().take(32) {
@@ -112,84 +99,6 @@ impl<'r> GraphBuilder<'r> {
         Ok((vec![f_def], Vec::new(), Vec::new()))
     }
 
-    pub(super) fn extract_klank_modes(&mut self, expr: &Expr) -> Vec<KlankMode> {
-        // Expects `[[freqs], [amps], [decays]]` (or `Ref([[freqs], ...])`).
-        let inner = match &expr.kind {
-            ExprKind::Call { callee, args } if ident_name(callee) == Some("Ref") => {
-                args.first().map(|a| &a.value).unwrap_or(expr)
-            }
-            ExprKind::MethodCall {
-                receiver,
-                method,
-                args,
-            } if ident_name(receiver) == Some("Ref") && method == "new" => {
-                args.first().map(|a| &a.value).unwrap_or(expr)
-            }
-            _ => expr,
-        };
-        let (freqs, amps, decays) = if let ExprKind::Array(parts) = &inner.kind {
-            (
-                parts
-                    .first()
-                    .map(|e| self.extract_const_array(e))
-                    .unwrap_or_else(|| vec![440.0, 880.0]),
-                parts
-                    .get(1)
-                    .map(|e| self.extract_const_array(e))
-                    .unwrap_or_default(),
-                parts
-                    .get(2)
-                    .map(|e| self.extract_const_array(e))
-                    .unwrap_or_default(),
-            )
-        } else if let Ok(GraphVal::List(parts)) = self.eval_val(inner) {
-            let extract_gv = |gv: Option<&GraphVal>| -> Vec<f64> {
-                match gv {
-                    Some(GraphVal::List(items)) => items
-                        .iter()
-                        .filter_map(|it| {
-                            it.clone()
-                                .into_signal()
-                                .and_then(|s| self.const_val(s.first()))
-                        })
-                        .collect(),
-                    Some(GraphVal::Sig(sig)) => sig
-                        .channels()
-                        .into_iter()
-                        .filter_map(|id| self.const_val(id))
-                        .collect(),
-                    _ => Vec::new(),
-                }
-            };
-            (
-                extract_gv(parts.first()),
-                extract_gv(parts.get(1)),
-                extract_gv(parts.get(2)),
-            )
-        } else {
-            return vec![KlankMode {
-                freq: 440.0,
-                amp: 0.5,
-                decay: 0.5,
-            }];
-        };
-        let freqs = if freqs.is_empty() {
-            vec![440.0, 880.0]
-        } else {
-            freqs
-        };
-        freqs
-            .into_iter()
-            .take(16)
-            .enumerate()
-            .map(|(i, freq)| KlankMode {
-                freq: freq.max(20.0),
-                amp: amps.get(i).copied().unwrap_or(1.0),
-                decay: decays.get(i).copied().unwrap_or(1.0).max(0.005),
-            })
-            .collect()
-    }
-
     pub(super) fn compile_named_control(
         &mut self,
         ctrl_name: &str,
@@ -206,11 +115,36 @@ impl<'r> GraphBuilder<'r> {
             .get(1)
             .and_then(|a| self.eval_const_num_in_graph(&a.value))
             .filter(|t| t.is_finite() && *t > 0.0);
-        // Array default `\freqs.kr([220, 330, 440])` -> multichannel named controls.
-        if let Some(first_arg) = args.first()
-            && matches!(first_arg.value.kind, ExprKind::Array(_))
-        {
-            let vals = self.extract_const_array(&first_arg.value);
+        let first_val = if let Some(first_arg) = args.first() {
+            if matches!(first_arg.value.kind, ExprKind::Nil) {
+                None
+            } else {
+                match self.eval_val(&first_arg.value)? {
+                    GraphVal::Nil => None,
+                    v => Some(v),
+                }
+            }
+        } else {
+            None
+        };
+        // Array default `\freqs.kr([220, 330, 440])` (including variable/computed arrays).
+        let array_defaults: Option<Vec<f64>> = match &first_val {
+            Some(GraphVal::List(items)) => Some(
+                items
+                    .iter()
+                    .take(MAX_DUP_VOICES)
+                    .filter_map(|v| self.try_const_num_val(v))
+                    .collect(),
+            ),
+            Some(GraphVal::Sig(Signal::Multi(ids))) => Some(
+                ids.iter()
+                    .take(MAX_DUP_VOICES)
+                    .filter_map(|&id| self.const_val(id))
+                    .collect(),
+            ),
+            _ => None,
+        };
+        if let Some(vals) = array_defaults {
             let mut chs = Vec::with_capacity(vals.len().max(1));
             for (i, v) in vals.into_iter().enumerate() {
                 let name = if i == 0 {
@@ -238,15 +172,20 @@ impl<'r> GraphBuilder<'r> {
                 None => Signal::Mono(self.push_const(0.0, span)?),
             }));
         }
-        let default = args
-            .first()
-            .and_then(|a| self.eval_const_num_in_graph(&a.value))
-            .unwrap_or(match ctrl_name {
-                "freq" => 440.0,
-                "gate" => 1.0,
-                "amp" => 0.25,
-                _ => 0.0,
-            });
+        let explicit_default = first_val.as_ref().and_then(|v| self.try_const_num_val(v));
+        let default = explicit_default.unwrap_or(match ctrl_name {
+            "freq" => 440.0,
+            "gate" => 1.0,
+            "amp" => 0.25,
+            _ => 0.0,
+        });
+        if let Some(d) = explicit_default {
+            if ctrl_name == "freq" {
+                self.graph.default_freq = Some(d);
+            } else if ctrl_name == "gate" {
+                self.graph.default_gate = Some(d);
+            }
+        }
         let op = match ctrl_name {
             "freq" => UgenOp::Freq,
             "gate" => UgenOp::Gate,

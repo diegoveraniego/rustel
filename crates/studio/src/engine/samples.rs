@@ -179,12 +179,13 @@ impl StudioEngine {
             );
             return;
         }
+        let access = self
+            .session
+            .score_sample_access_for(self.next_install.origin);
         let Some(library) = self.session.sample_library() else {
             return;
         };
-        if let Err(error) =
-            library.warm_score_sounds_async(&names, &self.session.config().score_sample_access)
-        {
+        if let Err(error) = library.warm_score_sounds_async(&names, &access) {
             queue_diagnostic(
                 &mut self.pending_diagnostics,
                 StudioDiagnostic::message("sample-prefetch", error),

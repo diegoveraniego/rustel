@@ -124,7 +124,12 @@ pub(super) fn ensure_stretched_shared(
             }
         }
         None if table.len() >= MAX_TIME_STRETCH_VARIANTS => {
-            return SampleResolution::Failed;
+            table.retain(|_, state| {
+                !matches!(state, UrlState::Failed { at } if at.elapsed() >= FAILED_RETRY_AFTER)
+            });
+            if table.len() >= MAX_TIME_STRETCH_VARIANTS {
+                return SampleResolution::Failed;
+            }
         }
         None => {}
     }
@@ -133,11 +138,10 @@ pub(super) fn ensure_stretched_shared(
         Err(error) => {
             table.insert(key, UrlState::Failed { at: Instant::now() });
             drop(table);
-            shared
-                .failures
-                .lock()
-                .expect("sample failures")
-                .push(format!("{url} {stretch}: {error}").into());
+            let mut failures = shared.failures.lock().expect("sample failures");
+            if failures.len() < MAX_QUEUED_SAMPLE_FAILURES {
+                failures.push(format!("{url} {stretch}: {error}").into());
+            }
             return SampleResolution::Failed;
         }
     };

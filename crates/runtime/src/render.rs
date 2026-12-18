@@ -1066,7 +1066,9 @@ pub(crate) fn plays_outside_the_voice(onset: &OnsetEventJson) -> bool {
     matches!(&onset.value, crate::ValueJson::Raw(value)
         if crate::csound::plays_csound(value)
             || value.get("vst").is_some()
-            || value.get("vsti").is_some())
+            || value.get("vsti").is_some()
+            || value.get("sc_synth").is_some()
+            || value.get("scsynth").is_some())
 }
 
 /// True when a note of `onsets` plays a Csound score event.

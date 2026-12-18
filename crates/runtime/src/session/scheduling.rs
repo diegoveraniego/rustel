@@ -665,6 +665,9 @@ impl Session {
     /// Disabled by default so ordinary playback and exports pay no cost.
     pub fn set_lane_tracking_enabled(&mut self, enabled: bool) {
         self.js.set_lane_tagging(enabled);
+        if let Some(own) = self.parked_own_js.as_ref() {
+            own.set_lane_tagging(enabled);
+        }
     }
 
     /// Whether score evaluations tag haps with their lane id.

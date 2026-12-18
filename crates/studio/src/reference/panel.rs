@@ -356,6 +356,15 @@ impl ReferencePanel {
         }
     }
 
+    /// Set whether web-Strudel compatibility ordering is active and refresh
+    /// the Samples tab when the setting changed.
+    pub fn set_web_strudel_compat(&mut self, enabled: bool) {
+        if self.web_strudel_compat != enabled {
+            self.web_strudel_compat = enabled;
+            self.refresh_sounds();
+        }
+    }
+
     pub(crate) fn refresh(&mut self, reference: &Reference) {
         if let Some(vocabulary) = &self.vocabulary {
             let count = vocabulary

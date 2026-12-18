@@ -38,11 +38,14 @@ impl<'r> GraphBuilder<'r> {
                         _ => None,
                     })
                     .map(|name| {
-                        let ch = args
-                            .get(1)
-                            .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                            .unwrap_or(1.0)
-                            .clamp(1.0, 16.0) as usize;
+                        let ch = clamp_count(
+                            args.get(1)
+                                .and_then(|a| self.eval_const_num_in_graph(&a.value))
+                                .unwrap_or(1.0),
+                            1,
+                            16,
+                            1,
+                        );
                         (name, ch)
                     })
             } else if let ExprKind::Call {
@@ -58,11 +61,14 @@ impl<'r> GraphBuilder<'r> {
                         _ => None,
                     })
                     .map(|name| {
-                        let ch = args
-                            .first()
-                            .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                            .unwrap_or(1.0)
-                            .clamp(1.0, 16.0) as usize;
+                        let ch = clamp_count(
+                            args.first()
+                                .and_then(|a| self.eval_const_num_in_graph(&a.value))
+                                .unwrap_or(1.0),
+                            1,
+                            16,
+                            1,
+                        );
                         (name, ch)
                     })
             } else {
@@ -86,10 +92,9 @@ impl<'r> GraphBuilder<'r> {
                     )?;
                     ids.push(id);
                 }
-                return Ok(GraphVal::Sig(if ids.len() == 1 {
-                    Signal::Mono(ids[0])
-                } else {
-                    Signal::Multi(ids)
+                return Ok(GraphVal::Sig(match Signal::from_ids(ids) {
+                    Some(s) => s,
+                    None => Signal::Mono(self.push_const(0.0, span)?),
                 }));
             }
         }
@@ -99,9 +104,9 @@ impl<'r> GraphBuilder<'r> {
             let env_val = if is_env_expr(receiver) {
                 Some(*EnvVal::new(self.parse_env_shape_in_graph(receiver)?))
             } else if let Some(name) = ident_name(receiver)
-                && let Some(GraphVal::Env(ev)) = self.locals.get(name)
+                && let Some(GraphVal::Env(ev)) = self.lookup_var(name, receiver.span)?
             {
-                Some((**ev).clone())
+                Some(*ev)
             } else {
                 None
             };
@@ -113,11 +118,14 @@ impl<'r> GraphBuilder<'r> {
 
         // `{ ... }.dup(N)`
         if method == "dup" && matches!(receiver.kind, ExprKind::Block { .. }) {
-            let count = args
-                .first()
-                .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                .unwrap_or(2.0)
-                .clamp(1.0, MAX_DUP_VOICES as f64) as usize;
+            let count = clamp_count(
+                args.first()
+                    .and_then(|a| self.eval_const_num_in_graph(&a.value))
+                    .unwrap_or(2.0),
+                1,
+                MAX_DUP_VOICES,
+                2,
+            );
             return self.eval_dup(receiver, count, span);
         }
 
@@ -195,7 +203,7 @@ impl<'r> GraphBuilder<'r> {
                         .first()
                         .and_then(|a| self.eval_const_num_in_graph(&a.value))
                         .unwrap_or(0.0);
-                    if raw_count > MAX_DUP_VOICES as f64 {
+                    if raw_count.is_finite() && raw_count > MAX_DUP_VOICES as f64 {
                         return Err(Diagnostic {
                             message: format!(
                                 "supercollider: Array.fill count {} exceeds voice limit ({MAX_DUP_VOICES})",
@@ -204,20 +212,41 @@ impl<'r> GraphBuilder<'r> {
                             offset: Some(span.start),
                         });
                     }
-                    let count = raw_count.max(0.0) as usize;
+                    let count = clamp_count(raw_count, 0, MAX_DUP_VOICES, 0);
                     let mut out = Vec::with_capacity(count);
                     if let Some(fn_arg) = args.get(1) {
                         let func = self.eval_val(&fn_arg.value)?;
-                        for i in 0..count {
-                            let idx_val =
-                                GraphVal::Sig(Signal::Mono(self.push_const(i as f64, span)?));
-                            let item = match &func {
-                                GraphVal::Closure { .. } | GraphVal::Composed(_, _) => {
-                                    self.call_graph_val(func.clone(), vec![idx_val], span)?
+                        let is_callable =
+                            matches!(func, GraphVal::Closure { .. } | GraphVal::Composed(_, _));
+                        if !is_callable {
+                            let elem_w = graph_val_weight(&func);
+                            if count > 0
+                                && (1usize.saturating_add(elem_w.saturating_mul(count))
+                                    > MAX_EVAL_VALUES
+                                    || graph_val_depth(&func) >= MAX_GRAPH_VAL_DEPTH)
+                            {
+                                return Err(value_limit_err(span));
+                            }
+                            self.charge_budget(elem_w.saturating_mul(count), span)?;
+                            for i in 0..count {
+                                let _ = self.push_const(i as f64, span)?;
+                                out.push(func.clone());
+                            }
+                        } else {
+                            let mut weight = 1usize;
+                            for i in 0..count {
+                                let idx_val =
+                                    GraphVal::Sig(Signal::Mono(self.push_const(i as f64, span)?));
+                                let item =
+                                    self.call_graph_val(func.clone(), vec![idx_val], span)?;
+                                weight = weight.saturating_add(graph_val_weight(&item));
+                                if weight > MAX_EVAL_VALUES
+                                    || graph_val_depth(&item) >= MAX_GRAPH_VAL_DEPTH
+                                {
+                                    return Err(value_limit_err(span));
                                 }
-                                other => other.clone(),
-                            };
-                            out.push(item);
+                                out.push(item);
+                            }
                         }
                     }
                     return Ok(GraphVal::List(out));
@@ -331,12 +360,14 @@ impl<'r> GraphBuilder<'r> {
                 }
                 ("RunningSum", "rms") => {
                     let input = self.arg_or_const(args, 0, "in", 0.0, span)?;
-                    let numsamp = args
-                        .get(1)
-                        .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                        .unwrap_or(40.0)
-                        .round()
-                        .clamp(1.0, 65_536.0) as usize;
+                    let numsamp = clamp_count(
+                        args.get(1)
+                            .and_then(|a| self.eval_const_num_in_graph(&a.value))
+                            .unwrap_or(40.0),
+                        1,
+                        65_536,
+                        40,
+                    );
                     let sq = self.map_unary_at(&input, Rate::Audio, span, |i| UgenOp::Mul(i, i))?;
                     let sum =
                         self.map_unary_at(&sq, Rate::Audio, span, |i| UgenOp::RunningSum {
@@ -354,7 +385,7 @@ impl<'r> GraphBuilder<'r> {
                         .first()
                         .and_then(|a| self.eval_const_num_in_graph(&a.value))
                         .unwrap_or(0.0);
-                    if raw_count > MAX_DUP_VOICES as f64 {
+                    if raw_count.is_finite() && raw_count > MAX_DUP_VOICES as f64 {
                         return Err(Diagnostic {
                             message: format!(
                                 "supercollider: Mix.fill count {} exceeds voice limit ({MAX_DUP_VOICES})",
@@ -363,7 +394,7 @@ impl<'r> GraphBuilder<'r> {
                             offset: Some(span.start),
                         });
                     }
-                    let count = raw_count.max(0.0) as usize;
+                    let count = clamp_count(raw_count, 0, MAX_DUP_VOICES, 0);
                     if count == 0 {
                         return Ok(GraphVal::Sig(Signal::Mono(self.push_const(0.0, span)?)));
                     }
@@ -380,15 +411,21 @@ impl<'r> GraphBuilder<'r> {
                                 other => other.clone(),
                             };
                             if let Some(sig) = item.into_signal() {
-                                channels.push(sig.channels());
+                                let chs = sig.channels();
+                                if !chs.is_empty() {
+                                    channels.push(chs);
+                                }
                             }
                         }
                     }
                     if channels.is_empty() {
                         return Ok(GraphVal::Sig(Signal::Mono(self.push_const(0.0, span)?)));
                     }
-                    let width = channels.iter().map(Vec::len).max().unwrap_or(1);
-                    let mut summed = Vec::with_capacity(width);
+                    let width = channels.iter().map(Vec::len).max().unwrap_or(0);
+                    if width == 0 {
+                        return Ok(GraphVal::Sig(Signal::Mono(self.push_const(0.0, span)?)));
+                    }
+                    let mut summed = Vec::with_capacity(width.min(crate::ugen::MAX_GRAPH_NODES));
                     for ch in 0..width {
                         let mut acc = channels[0][ch % channels[0].len()];
                         for voice_chs in channels.iter().skip(1) {
@@ -397,10 +434,9 @@ impl<'r> GraphBuilder<'r> {
                         }
                         summed.push(acc);
                     }
-                    return Ok(GraphVal::Sig(if summed.len() == 1 {
-                        Signal::Mono(summed[0])
-                    } else {
-                        Signal::Multi(summed)
+                    return Ok(GraphVal::Sig(match Signal::from_ids(summed) {
+                        Some(s) => s,
+                        None => Signal::Mono(self.push_const(0.0, span)?),
                     }));
                 }
                 _ => {}
@@ -466,19 +502,15 @@ impl<'r> GraphBuilder<'r> {
                 other => vec![other],
             };
             if let Some(block_arg) = args.first() {
-                let is_block = matches!(block_arg.value.kind, ExprKind::Block { .. });
-                let mut out = Vec::with_capacity(items.len());
-                if is_block {
-                    let func = self.eval_val(&block_arg.value)?;
-                    for (i, item) in items.into_iter().enumerate() {
-                        let idx_val = GraphVal::Sig(Signal::Mono(self.push_const(i as f64, span)?));
-                        out.push(self.call_graph_val(func.clone(), vec![item, idx_val], span)?);
-                    }
-                } else {
+                let is_partial = !matches!(block_arg.value.kind, ExprKind::Block { .. })
+                    && eval::expr_mentions_name(&block_arg.value, "_", None, 0);
+                let mut out = Vec::with_capacity(items.len().min(MAX_EVAL_VALUES));
+                let mut weight = 1usize;
+                if is_partial {
                     // Partial application expression like `_.digit` or `_.midicps`
                     for item in items {
                         let saved = self.locals.insert("_".to_owned(), item);
-                        let res = self.eval_val(&block_arg.value)?;
+                        let res = self.eval_val(&block_arg.value);
                         match saved {
                             Some(prev) => {
                                 self.locals.insert("_".to_owned(), prev);
@@ -487,10 +519,48 @@ impl<'r> GraphBuilder<'r> {
                                 self.locals.remove("_");
                             }
                         }
-                        out.push(res);
+                        let val = res?;
+                        weight = weight.saturating_add(graph_val_weight(&val));
+                        if weight > MAX_EVAL_VALUES || graph_val_depth(&val) >= MAX_GRAPH_VAL_DEPTH
+                        {
+                            return Err(value_limit_err(span));
+                        }
+                        out.push(val);
+                    }
+                } else {
+                    let func = self.eval_val(&block_arg.value)?;
+                    let is_callable =
+                        matches!(func, GraphVal::Closure { .. } | GraphVal::Composed(_, _));
+                    if !is_callable {
+                        let elem_w = graph_val_weight(&func);
+                        if !items.is_empty()
+                            && (1usize.saturating_add(elem_w.saturating_mul(items.len()))
+                                > MAX_EVAL_VALUES
+                                || graph_val_depth(&func) >= MAX_GRAPH_VAL_DEPTH)
+                        {
+                            return Err(value_limit_err(span));
+                        }
+                        self.charge_budget(elem_w.saturating_mul(items.len()), span)?;
+                        for _ in items {
+                            out.push(func.clone());
+                        }
+                    } else {
+                        for (i, item) in items.into_iter().enumerate() {
+                            let idx_val =
+                                GraphVal::Sig(Signal::Mono(self.push_const(i as f64, span)?));
+                            let val =
+                                self.call_graph_val(func.clone(), vec![item, idx_val], span)?;
+                            weight = weight.saturating_add(graph_val_weight(&val));
+                            if weight > MAX_EVAL_VALUES
+                                || graph_val_depth(&val) >= MAX_GRAPH_VAL_DEPTH
+                            {
+                                return Err(value_limit_err(span));
+                            }
+                            out.push(val);
+                        }
                     }
                 }
-                return checked_list(out, span);
+                return Ok(GraphVal::List(out));
             }
             return checked_list(items, span);
         }
@@ -555,12 +625,13 @@ impl<'r> GraphBuilder<'r> {
             let raw = args
                 .first()
                 .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                .unwrap_or(0.0) as isize;
+                .unwrap_or(0.0)
+                .clamp(-1e15, 1e15) as i64;
             let pick_idx = |len: usize| -> usize {
                 if len == 0 {
                     return 0;
                 }
-                let l = len as isize;
+                let l = len as i64;
                 match method {
                     "clipAt" => raw.clamp(0, l - 1) as usize,
                     _ => raw.rem_euclid(l) as usize,
@@ -604,22 +675,30 @@ impl<'r> GraphBuilder<'r> {
                 .and_then(|a| self.eval_const_num_in_graph(&a.value))
                 .unwrap_or(4.0)
                 .clamp(0.0, 10.0) as usize;
-            // Sturmian/L-system string rewriting (bounded to 64 chars)
+            // Sturmian/L-system string rewriting (bounded to 64 UTF-8 bytes)
             for _ in 0..level {
-                let mut next = String::with_capacity((cur.len() * 2).min(64));
+                let mut next = String::with_capacity(cur.len().saturating_mul(2).min(64));
                 for ch in cur.chars() {
-                    if next.len() >= 64 {
+                    let (piece, add_len) = match ch {
+                        '0' => ("01", 2),
+                        '1' => ("0", 1),
+                        other => {
+                            let len = other.len_utf8();
+                            if next.len().saturating_add(len) > 64 {
+                                break;
+                            }
+                            next.push(other);
+                            continue;
+                        }
+                    };
+                    if next.len().saturating_add(add_len) > 64 {
                         break;
                     }
-                    match ch {
-                        '0' => next.push_str("01"),
-                        '1' => next.push('0'),
-                        other => next.push(other),
-                    }
+                    next.push_str(piece);
                 }
                 cur = next;
                 if cur.len() >= 64 {
-                    cur.truncate(64);
+                    cur.truncate(cur.floor_char_boundary(64));
                     break;
                 }
             }
@@ -713,11 +792,14 @@ impl<'r> GraphBuilder<'r> {
         }
 
         if method == "clump" {
-            let size = args
-                .first()
-                .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                .unwrap_or(2.0)
-                .clamp(1.0, 32.0) as usize;
+            let size = clamp_count(
+                args.first()
+                    .and_then(|a| self.eval_const_num_in_graph(&a.value))
+                    .unwrap_or(2.0),
+                1,
+                32,
+                2,
+            );
             let recv_val = self.eval_val(receiver)?;
             let flat: Vec<GraphVal> = match recv_val {
                 GraphVal::List(items) => items,
@@ -728,59 +810,103 @@ impl<'r> GraphBuilder<'r> {
                     .collect(),
                 other => vec![other],
             };
-            let chunks = flat
-                .chunks(size)
-                .map(|c| {
-                    let sigs: Vec<usize> = c
-                        .iter()
-                        .filter_map(|v| v.clone().into_signal().map(|s| s.first()))
-                        .collect();
-                    if sigs.len() == c.len() && !sigs.is_empty() {
-                        GraphVal::Sig(if sigs.len() == 1 {
-                            Signal::Mono(sigs[0])
-                        } else {
-                            Signal::Multi(sigs)
+            let chunk_count = flat.len().div_ceil(size);
+            let base_weight = flat
+                .iter()
+                .fold(1usize, |acc, v| acc.saturating_add(graph_val_weight(v)));
+            if base_weight.saturating_add(chunk_count) > MAX_EVAL_VALUES {
+                return Err(value_limit_err(span));
+            }
+            let mut chunks = Vec::with_capacity(chunk_count);
+            let mut iter = flat.into_iter();
+            loop {
+                let mut group = Vec::with_capacity(size);
+                for _ in 0..size {
+                    let Some(item) = iter.next() else {
+                        break;
+                    };
+                    group.push(item);
+                }
+                if group.is_empty() {
+                    break;
+                }
+                let all_mono = group
+                    .iter()
+                    .all(|v| matches!(v, GraphVal::Sig(Signal::Mono(_))));
+                if all_mono {
+                    let sigs: Vec<usize> = group
+                        .into_iter()
+                        .filter_map(|v| match v {
+                            GraphVal::Sig(Signal::Mono(id)) => Some(id),
+                            _ => None,
                         })
-                    } else {
-                        GraphVal::List(c.to_vec())
+                        .collect();
+                    if let Some(sig) = Signal::from_ids(sigs) {
+                        chunks.push(GraphVal::Sig(sig));
                     }
-                })
-                .collect();
-            return Ok(GraphVal::List(chunks));
+                } else {
+                    chunks.push(checked_list(group, span)?);
+                }
+            }
+            return checked_list(chunks, span);
         }
 
         if method == "reverse" || method == "scramble" || method == "rotate" {
             let recv_val = self.eval_val(receiver)?;
-            let mut items: Vec<usize> = match &recv_val {
-                GraphVal::Sig(sig) => sig.channels(),
-                _ => return Ok(recv_val),
+            let rotate_amount = if method == "rotate" {
+                args.first()
+                    .and_then(|a| self.eval_const_num_in_graph(&a.value))
+                    .unwrap_or(1.0)
+                    .clamp(-1e15, 1e15)
+                    .round() as i64
+            } else {
+                0
             };
-            if !items.is_empty() {
-                match method {
-                    "reverse" => items.reverse(),
-                    "scramble" => {
-                        for i in (1..items.len()).rev() {
-                            let j = (self.rng.next_u64() as usize) % (i + 1);
-                            items.swap(i, j);
+            match recv_val {
+                GraphVal::Sig(sig) => {
+                    let mut items = sig.channels();
+                    if !items.is_empty() {
+                        match method {
+                            "reverse" => items.reverse(),
+                            "scramble" => {
+                                for i in (1..items.len()).rev() {
+                                    let j = (self.rng.next_u64() % ((i + 1) as u64)) as usize;
+                                    items.swap(i, j);
+                                }
+                            }
+                            "rotate" => {
+                                let k = rotate_amount.rem_euclid(items.len() as i64) as usize;
+                                items.rotate_right(k);
+                            }
+                            _ => {}
                         }
                     }
-                    "rotate" => {
-                        let n = args
-                            .first()
-                            .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                            .unwrap_or(1.0)
-                            .round() as isize;
-                        let k = n.rem_euclid(items.len() as isize) as usize;
-                        items.rotate_right(k);
-                    }
-                    _ => {}
+                    return Ok(GraphVal::Sig(match Signal::from_ids(items) {
+                        Some(s) => s,
+                        None => Signal::Mono(self.push_const(0.0, span)?),
+                    }));
                 }
+                GraphVal::List(mut items) => {
+                    if !items.is_empty() {
+                        match method {
+                            "reverse" => items.reverse(),
+                            "scramble" => {
+                                for i in (1..items.len()).rev() {
+                                    let j = (self.rng.next_u64() % ((i + 1) as u64)) as usize;
+                                    items.swap(i, j);
+                                }
+                            }
+                            "rotate" => {
+                                let k = rotate_amount.rem_euclid(items.len() as i64) as usize;
+                                items.rotate_right(k);
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Ok(GraphVal::List(items));
+                }
+                other => return Ok(other),
             }
-            return Ok(GraphVal::Sig(if items.len() == 1 {
-                Signal::Mono(items[0])
-            } else {
-                Signal::Multi(items)
-            }));
         }
 
         if method == "choose" {
@@ -788,7 +914,7 @@ impl<'r> GraphBuilder<'r> {
             if let GraphVal::List(ref items) = recv_val
                 && !items.is_empty()
             {
-                let idx = (self.rng.next_u64() as usize) % items.len();
+                let idx = (self.rng.next_u64() % (items.len() as u64)) as usize;
                 return Ok(items[idx].clone());
             }
             return Ok(recv_val);
@@ -801,18 +927,15 @@ impl<'r> GraphBuilder<'r> {
 
         let recv_val = self.eval_val(receiver)?;
         if let GraphVal::Demand(spec) = recv_val {
+            let inner = (*spec).clone();
             let wrapped = match method {
-                "midicps" => DemandSpec::MidiCps(spec),
-                "midiratio" => DemandSpec::MidiRatio(spec),
-                "dbamp" => DemandSpec::DbAmp(spec),
-                "neg" => DemandSpec::Affine {
-                    inner: spec,
-                    mul: -1.0,
-                    add: 0.0,
-                },
-                _ => *spec,
+                "midicps" => DemandSpec::MidiCps(Box::new(inner)),
+                "midiratio" => DemandSpec::MidiRatio(Box::new(inner)),
+                "dbamp" => DemandSpec::DbAmp(Box::new(inner)),
+                "neg" => DemandSpec::with_affine(inner, -1.0, 0.0),
+                _ => inner,
             };
-            return Ok(GraphVal::Demand(Box::new(wrapped)));
+            return Ok(GraphVal::Demand(checked_demand(wrapped, span)?));
         }
         if let GraphVal::Env(ev) = recv_val {
             let ev = *ev;
@@ -823,44 +946,65 @@ impl<'r> GraphBuilder<'r> {
                 }
                 "range" | "exprange" => {
                     let is_exp = method == "exprange";
-                    let lo_expr = find_arg(args, 0, "lo");
-                    let hi_expr = find_arg(args, 1, "hi");
-                    let lo_const = lo_expr.and_then(|e| self.eval_const_num_in_graph(e));
-                    let hi_const = hi_expr.and_then(|e| self.eval_const_num_in_graph(e));
-                    if (lo_expr.is_none() || lo_const.is_some())
-                        && (hi_expr.is_none() || hi_const.is_some())
+                    let default_lo = if is_exp { 0.01 } else { 0.0 };
+                    let lo_sig = self.arg_or_const(args, 0, "lo", default_lo, span)?;
+                    let hi_sig = self.arg_or_const(args, 1, "hi", 1.0, span)?;
+                    let lo_const = match lo_sig {
+                        Signal::Mono(id) => self.const_val(id),
+                        Signal::Multi(_) => None,
+                    };
+                    let hi_const = match hi_sig {
+                        Signal::Mono(id) => self.const_val(id),
+                        Signal::Multi(_) => None,
+                    };
+                    if let (Some(lo), Some(hi)) = (lo_const, hi_const)
+                        && !env_has_dynamic_levels(&ev.shape)
                     {
-                        let lo = lo_const.unwrap_or(if is_exp { 0.01 } else { 0.0 });
-                        let hi = hi_const.unwrap_or(1.0);
                         Ok(GraphVal::Env(EnvVal::new(rescale_env_shape(
-                            ev.shape, lo, hi, is_exp,
+                            (*ev.shape).clone(),
+                            lo,
+                            hi,
+                            is_exp,
                         ))))
                     } else {
-                        let lo_sig = self.arg_or_const(
-                            args,
-                            0,
-                            "lo",
-                            if is_exp { 0.01 } else { 0.0 },
-                            span,
-                        )?;
-                        let hi_sig = self.arg_or_const(args, 1, "hi", 1.0, span)?;
+                        let base_shape = if env_has_dynamic_levels(&ev.shape) {
+                            ev.shape
+                        } else {
+                            Arc::new(rescale_env_shape((*ev.shape).clone(), 0.0, 1.0, false))
+                        };
                         Ok(GraphVal::Env(Box::new(EnvVal {
-                            shape: rescale_env_shape(ev.shape, 0.0, 1.0, false),
+                            shape: base_shape,
                             dyn_range: Some((lo_sig, hi_sig, is_exp)),
                         })))
                     }
                 }
                 "delay" => {
+                    if ev.shape.segment_count() >= MAX_ENV_SEGMENTS {
+                        return Err(Diagnostic {
+                            message: format!(
+                                "supercollider: Env segment count exceeds {MAX_ENV_SEGMENTS}"
+                            ),
+                            offset: Some(span.start),
+                        });
+                    }
                     let delay = find_arg(args, 0, "delay")
                         .and_then(|e| self.eval_const_num_in_graph(e))
                         .unwrap_or(0.0)
                         .max(0.0);
                     Ok(GraphVal::Env(Box::new(EnvVal {
-                        shape: delay_env_shape(ev.shape, delay),
+                        shape: Arc::new(delay_env_shape((*ev.shape).clone(), delay)),
                         dyn_range: ev.dyn_range,
                     })))
                 }
                 "circle" => {
+                    if ev.shape.segment_count() >= MAX_ENV_SEGMENTS {
+                        return Err(Diagnostic {
+                            message: format!(
+                                "supercollider: Env segment count exceeds {MAX_ENV_SEGMENTS}"
+                            ),
+                            offset: Some(span.start),
+                        });
+                    }
                     let time_wrap = find_arg(args, 0, "timeFromLastToFirst")
                         .and_then(|e| self.eval_const_num_in_graph(e))
                         .unwrap_or(0.0)
@@ -869,7 +1013,11 @@ impl<'r> GraphBuilder<'r> {
                         .map(|e| self.parse_env_curve(e))
                         .unwrap_or(EnvCurve::Linear);
                     Ok(GraphVal::Env(Box::new(EnvVal {
-                        shape: circle_env_shape(ev.shape, time_wrap, curve_wrap),
+                        shape: Arc::new(circle_env_shape(
+                            (*ev.shape).clone(),
+                            time_wrap,
+                            curve_wrap,
+                        )),
                         dyn_range: ev.dyn_range,
                     })))
                 }
@@ -919,27 +1067,33 @@ impl<'r> GraphBuilder<'r> {
                 self.map_binary(&recv, &other, span, UgenOp::Max)?
             }
             "dup" => {
-                let count = args
-                    .first()
-                    .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                    .filter(|n| n.is_finite())
-                    .unwrap_or(2.0)
-                    .clamp(1.0, 16.0) as usize;
-                let base = recv.first();
-                Signal::Multi(vec![base; count])
-            }
-            "reverse" => {
-                let mut chs = recv.channels();
-                chs.reverse();
-                if chs.len() == 1 {
-                    Signal::Mono(chs[0])
-                } else {
-                    Signal::Multi(chs)
+                let count = clamp_count(
+                    args.first()
+                        .and_then(|a| self.eval_const_num_in_graph(&a.value))
+                        .unwrap_or(2.0),
+                    1,
+                    16,
+                    2,
+                );
+                match recv {
+                    Signal::Mono(id) => {
+                        Signal::from_ids(vec![id; count]).unwrap_or(Signal::Mono(id))
+                    }
+                    Signal::Multi(ids) => {
+                        let single = GraphVal::Sig(Signal::Multi(ids));
+                        if graph_val_weight(&single).saturating_mul(count) > MAX_EVAL_VALUES {
+                            return Err(value_limit_err(span));
+                        }
+                        return checked_list(vec![single; count], span);
+                    }
                 }
             }
             "sum" => {
                 let chs = recv.channels();
-                let mut acc = chs.first().copied().unwrap_or(0);
+                let mut acc = match chs.first().copied() {
+                    Some(id) => id,
+                    None => self.push_const(0.0, span)?,
+                };
                 for &ch in chs.iter().skip(1) {
                     acc = self.push(Rate::Audio, UgenOp::Add(acc, ch), span)?;
                 }
@@ -947,7 +1101,10 @@ impl<'r> GraphBuilder<'r> {
             }
             "product" => {
                 let chs = recv.channels();
-                let mut acc = chs.first().copied().unwrap_or(0);
+                let mut acc = match chs.first().copied() {
+                    Some(id) => id,
+                    None => self.push_const(1.0, span)?,
+                };
                 for &ch in chs.iter().skip(1) {
                     acc = self.push(Rate::Audio, UgenOp::Mul(acc, ch), span)?;
                 }
@@ -1082,20 +1239,12 @@ impl<'r> GraphBuilder<'r> {
             }
             "postln" | "post" | "poll" => recv,
             "range" | "exprange" => {
-                let lo = self.arg_or_const(args, 0, "lo", 0.0, span)?;
-                let hi = self.arg_or_const(args, 1, "hi", 1.0, span)?;
                 let exp = method == "exprange";
+                let lo = self.arg_or_const(args, 0, "lo", if exp { 0.01 } else { 0.0 }, span)?;
+                let hi = self.arg_or_const(args, 1, "hi", 1.0, span)?;
                 let lo_id = lo.first();
                 let hi_id = hi.first();
-                let is_unipolar = recv.channels().iter().all(|&id| {
-                    matches!(
-                        self.graph.nodes.get(id).map(|n| &n.op),
-                        Some(
-                            UgenOp::LfPulse { .. } | UgenOp::EnvGen { .. } | UgenOp::Impulse { .. }
-                        )
-                    )
-                });
-                if is_unipolar {
+                if self.is_unipolar_signal(&recv) {
                     let src_lo = self.push_const(0.0, span)?;
                     let src_hi = self.push_const(1.0, span)?;
                     self.map_unary(&recv, span, |input| {
@@ -1256,23 +1405,46 @@ impl<'r> GraphBuilder<'r> {
                 let mul = self.arg_or_const(args, 0, "mul", 1.0, span)?;
                 let zero = self.push_const(0.0, span)?;
                 let hi = mul.first();
-                self.map_unary(&recv, span, |input| UgenOp::Range {
-                    input,
-                    lo: zero,
-                    hi,
-                    exp: false,
-                })?
+                if self.is_unipolar_signal(&recv) {
+                    let one = self.push_const(1.0, span)?;
+                    self.map_unary(&recv, span, |input| UgenOp::LinLin {
+                        input,
+                        srclo: zero,
+                        srchi: one,
+                        dstlo: zero,
+                        dsthi: hi,
+                    })?
+                } else {
+                    self.map_unary(&recv, span, |input| UgenOp::Range {
+                        input,
+                        lo: zero,
+                        hi,
+                        exp: false,
+                    })?
+                }
             }
             "bipolar" => {
                 let mul = self.arg_or_const(args, 0, "mul", 1.0, span)?;
                 let hi = mul.first();
-                let lo = self.push(Rate::Control, UgenOp::Neg(hi), span)?;
-                self.map_unary(&recv, span, |input| UgenOp::Range {
-                    input,
-                    lo,
-                    hi,
-                    exp: false,
-                })?
+                let lo = self.push_inferred(UgenOp::Neg(hi), span)?;
+                if self.is_unipolar_signal(&recv) {
+                    let zero = self.push_const(0.0, span)?;
+                    let one = self.push_const(1.0, span)?;
+                    self.map_unary(&recv, span, |input| UgenOp::LinLin {
+                        input,
+                        srclo: zero,
+                        srchi: one,
+                        dstlo: lo,
+                        dsthi: hi,
+                    })?
+                } else {
+                    self.map_unary(&recv, span, |input| UgenOp::Range {
+                        input,
+                        lo,
+                        hi,
+                        exp: false,
+                    })?
+                }
             }
             "floor" => self.map_unary(&recv, span, UgenOp::Floor)?,
             "ceil" => self.map_unary(&recv, span, UgenOp::Ceil)?,
@@ -1319,5 +1491,39 @@ impl<'r> GraphBuilder<'r> {
             }
         };
         Ok(GraphVal::Sig(out))
+    }
+
+    fn is_unipolar_signal(&self, sig: &Signal) -> bool {
+        let chs = sig.channels();
+        !chs.is_empty()
+            && chs.iter().all(|&id| {
+                matches!(
+                    self.graph.nodes.get(id).map(|n| &n.op),
+                    Some(
+                        UgenOp::LfPulse { .. }
+                            | UgenOp::LfGauss { .. }
+                            | UgenOp::EnvGen { .. }
+                            | UgenOp::Linen { .. }
+                            | UgenOp::Impulse { .. }
+                            | UgenOp::Dust { .. }
+                            | UgenOp::Decay { .. }
+                            | UgenOp::Decay2 { .. }
+                            | UgenOp::ToggleFF { .. }
+                            | UgenOp::SetResetFF { .. }
+                            | UgenOp::Trig { .. }
+                            | UgenOp::TDelay { .. }
+                            | UgenOp::CoinGate { .. }
+                            | UgenOp::InRange { .. }
+                            | UgenOp::Schmidt { .. }
+                            | UgenOp::DetectSilence { .. }
+                            | UgenOp::Changed { .. }
+                            | UgenOp::Amplitude { .. }
+                            | UgenOp::Peak { .. }
+                            | UgenOp::PeakFollower { .. }
+                            | UgenOp::T2K { .. }
+                            | UgenOp::T2A { .. }
+                    )
+                )
+            })
     }
 }

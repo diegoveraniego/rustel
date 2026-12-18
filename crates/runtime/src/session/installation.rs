@@ -261,7 +261,7 @@ impl Session {
         let hub = crate::websocket::WebSocketHub::new(self.config.score_websocket_access.clone());
         let provider: Arc<dyn rustel_core::host_value::WebSocketProvider> =
             Arc::clone(&hub) as Arc<dyn rustel_core::host_value::WebSocketProvider>;
-        self.js
+        self.own_js()
             .set_websocket_bus(Some(rustel_core::host_value::WebSocketBus::new(provider)));
         self.websocket_hub = Some(hub);
     }
@@ -272,7 +272,9 @@ impl Session {
     pub(super) fn ensure_bindings(&mut self) -> Result<(), RuntimeError> {
         self.sync_sample_duration_lookup();
         self.sync_soundfont_loader();
-        self.ensure_websocket_bus();
+        if !self.is_shared_js_active() {
+            self.ensure_websocket_bus();
+        }
         self.js.ensure_surface().map_err(RuntimeError::Js)
     }
 
@@ -321,6 +323,20 @@ impl Session {
     }
 
     pub(super) fn set_pattern_at(
+        &mut self,
+        pattern: Pattern,
+        now: f64,
+        restart_transport: bool,
+    ) -> Result<(), RuntimeError> {
+        self.next_origin = ScoreOrigin::Own;
+        self.with_score_runtime(|session| {
+            let result = session.set_pattern_at_inner(pattern, now, restart_transport);
+            let ok = result.is_ok();
+            (result, ok)
+        })
+    }
+
+    fn set_pattern_at_inner(
         &mut self,
         pattern: Pattern,
         now: f64,

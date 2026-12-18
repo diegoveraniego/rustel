@@ -1000,7 +1000,7 @@ impl ExportJob {
 fn render(
     score: &ExportScore,
     settings: ExportSettings,
-    config: SessionConfig,
+    mut config: SessionConfig,
     target: &Path,
     progress: &Progress,
     finish: &Arc<AtomicBool>,
@@ -1009,10 +1009,17 @@ fn render(
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
+    let shared = score.origin == rustel_runtime::ScoreOrigin::Shared;
+    if shared {
+        config.set_folder = None;
+        config.score_sample_access = config.score_sample_access.for_shared();
+    }
     let mut session = Session::with_config(config).map_err(|error| error.to_string())?;
     let audio = settings.format.is_audio();
-    // Seed cached files before setups can request them again.
-    session.restore_csound_snapshot(&score.csound);
+    if !shared {
+        // Seed cached files before setups can request them again.
+        session.restore_csound_snapshot(&score.csound);
+    }
     if audio {
         session.set_export_limiter(settings.limiter_enabled.then_some(settings.limiter));
         session.set_stems_export(settings.stems);
@@ -1020,30 +1027,32 @@ fn render(
         // cannot be reached leaves the synths sounding, and the export fails
         // on each sample it lacks.
         let _ = session.enable_default_samples();
-        if let Some(library) = session.sample_library() {
+        if !shared && let Some(library) = session.sample_library() {
             score
                 .samples
                 .adopt(library, &session.config().score_sample_access);
         }
     }
-    // What play runs, the bounce runs: the two setups first, so a score can
-    // call by name what its set taught the heap. A setup the engine refuses
-    // stops the bounce naming itself, not the score line that misses it.
-    // Only a setup emptied down to nothing is nothing to run.
-    for (scope, setup) in PrebakeScope::ALL.iter().zip(&score.prebakes) {
-        if prebake::is_blank(setup) {
-            continue;
+    if !shared {
+        // What play runs, the bounce runs: the two setups first, so a score can
+        // call by name what its set taught the heap. A setup the engine refuses
+        // stops the bounce naming itself, not the score line that misses it.
+        // Only a setup emptied down to nothing is nothing to run.
+        for (scope, setup) in PrebakeScope::ALL.iter().zip(&score.prebakes) {
+            if prebake::is_blank(setup) {
+                continue;
+            }
+            session
+                .evaluate_prebake(setup)
+                .map_err(|error| format!("prebake ({}): {error}", scope.label()))?;
         }
-        session
-            .evaluate_prebake(setup)
-            .map_err(|error| format!("prebake ({}): {error}", scope.label()))?;
+        // Keep setup additions, with accepted definitions taking precedence.
+        let mut csound = session.csound_snapshot();
+        csound
+            .merge(&score.csound)
+            .map_err(|error| error.to_string())?;
+        session.restore_csound_snapshot(&csound);
     }
-    // Keep setup additions, with accepted definitions taking precedence.
-    let mut csound = session.csound_snapshot();
-    csound
-        .merge(&score.csound)
-        .map_err(|error| error.to_string())?;
-    session.restore_csound_snapshot(&csound);
     // A score that defines no pattern is refused, as the CLI export refuses
     // it, rather than written as a silent file.
     session.set_next_origin(score.origin);

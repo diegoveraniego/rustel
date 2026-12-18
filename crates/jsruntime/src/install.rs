@@ -60,20 +60,34 @@ fn extract_tagged_source_and_offset<'js>(
     if let Some(array) = first.as_array()
         && array.as_object().contains_key("raw")?
     {
+        if js_array_len(array)? != args.len() {
+            return Err(throw_type_error(
+                ctx,
+                &format!("{label}: template substitutions do not match"),
+            ));
+        }
         let mut source = String::new();
-        for idx in 0..array.len() {
+        for idx in 0..args.len() {
             let part: rquickjs::Value = array.get(idx)?;
             if !part.is_null() && !part.is_undefined() {
-                source.push_str(&rquickjs::Coerced::<String>::from_js(ctx, part)?.0);
+                let text = rquickjs::Coerced::<String>::from_js(ctx, part)?.0;
+                if source.len().saturating_add(text.len()) > max_bytes {
+                    return Err(rquickjs::Exception::throw_range(
+                        ctx,
+                        &format!("{label}: source exceeds {max_bytes} bytes"),
+                    ));
+                }
+                source.push_str(&text);
             }
-            if let Some(expr) = args.get(idx + 1) {
-                source.push_str(&rquickjs::Coerced::<String>::from_js(ctx, expr.clone())?.0);
-            }
-            if source.len() > max_bytes {
-                return Err(rquickjs::Exception::throw_range(
-                    ctx,
-                    &format!("{label}: source exceeds {max_bytes} bytes"),
-                ));
+            if let Some(sub) = args.get(idx + 1) {
+                let text = rquickjs::Coerced::<String>::from_js(ctx, sub.clone())?.0;
+                if source.len().saturating_add(text.len()) > max_bytes {
+                    return Err(rquickjs::Exception::throw_range(
+                        ctx,
+                        &format!("{label}: source exceeds {max_bytes} bytes"),
+                    ));
+                }
+                source.push_str(&text);
             }
         }
         return Ok((source, None));

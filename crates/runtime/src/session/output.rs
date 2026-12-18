@@ -216,7 +216,7 @@ impl Session {
     /// Not feature-gated: the tables are dependency-free atomics, and a build
     /// without the `midi` feature simply leaves them at zero.
     pub fn midi_input_bus(&self) -> std::sync::Arc<rustel_core::midi_in::InputBus> {
-        self.js.midi_input_bus()
+        self.own_js().midi_input_bus()
     }
 
     /// Take the MIDI intents from the last scheduling pass.

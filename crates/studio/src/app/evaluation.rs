@@ -570,9 +570,13 @@ impl App {
         // A score whose `@lang` names another language is read in that one,
         // and its file takes the language only once the text is clean in it:
         // the evaluation that follows reads the language off the file.
-        let declared = (update.write_scene && !update.is_replay)
-            .then(|| self.declared_language(update.scene, &update.source))
-            .flatten();
+        let from_room = update.source_kind == collab::FROM_THE_ROOM;
+        let declared = (update.write_scene
+            && !update.is_replay
+            && !from_room
+            && !self.collab_sessions.contains_key(&update.scene))
+        .then(|| self.declared_language(update.scene, &update.source))
+        .flatten();
         let language = declared.unwrap_or_else(|| {
             self.scenes
                 .get(update.scene)
@@ -611,7 +615,7 @@ impl App {
                 }
             }
             self.save_replay_tab(scene);
-        } else if update.write_scene {
+        } else if update.write_scene && !from_room {
             // The file this write lands on may be about to take its name from
             // the score's `@title`, which is why the name is settled first:
             // the rename must never leave a save in flight to the path the
@@ -668,6 +672,7 @@ impl App {
             // rather than being blocked as unchanged.
             if !update.is_replay
                 && !rewinding
+                && matches!(update.request.launch, Launch::Now)
                 && !caps.in_room
                 && (self.layout_generation.is_none() || self.evaluated_origin == caps.origin)
                 && self.install_would_be_redundant(scene, &update.source)

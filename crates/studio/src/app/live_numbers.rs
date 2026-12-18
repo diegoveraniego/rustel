@@ -616,7 +616,7 @@ impl App {
         };
         // This update carries the edit the typing pause would.
         self.auto_evaluate_due = false;
-        self.queue_evaluation_for(scene, revision, Arc::from(source), true);
+        self.queue_installed_score(scene, revision, Arc::from(source), self.evaluated_origin);
         true
     }
 

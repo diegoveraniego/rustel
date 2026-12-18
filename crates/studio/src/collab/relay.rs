@@ -80,8 +80,8 @@ impl Session for CollabSession {
         CollabSession::redo(self)
     }
 
-    fn publish_evaluation(&mut self, body: &str) {
-        CollabSession::publish_evaluation(self, body);
+    fn publish_evaluation(&mut self, body: &str) -> bool {
+        CollabSession::publish_evaluation(self, body)
     }
 
     fn leave(self: Box<Self>) {
@@ -118,7 +118,14 @@ impl Session for CollabSession {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut details = vec![("pane", self.state().pane_id().unwrap_or("…").to_owned())];
+        let mut details = vec![(
+            "pane",
+            self.state()
+                .pane_id()
+                .map(room::shown_name)
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "…".to_owned()),
+        )];
         if self.target.pubsub_url.is_none() {
             details.push(("server", "y-websocket only, with no evaluations".to_owned()));
         }

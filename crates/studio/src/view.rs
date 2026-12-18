@@ -1805,15 +1805,21 @@ pub(crate) fn draw_sheet(buffer: &mut Buffer, area: Rect, theme: &Theme) {
 /// each side, in bold `accent`. The title stops at the room inside the
 /// corners.
 pub(crate) fn draw_sheet_title(buffer: &mut Buffer, area: Rect, title: &str, theme: &Theme) {
+    let start = area.x.saturating_add(2);
+    let end = area.right().saturating_sub(2).min(buffer.area.right());
+    if area.height == 0 || start >= end || !buffer.area.contains((start, area.y).into()) {
+        return;
+    }
     let style = Style::default()
         .fg(theme.accent)
         .add_modifier(Modifier::BOLD);
-    let end = area.right().saturating_sub(2);
-    let mut x = area.x.saturating_add(2);
+    let mut x = start;
     for part in [" ", title, " "] {
-        x = buffer
-            .set_stringn(x, area.y, part, usize::from(end.saturating_sub(x)), style)
-            .0;
+        let room = usize::from(end.saturating_sub(x));
+        if room == 0 {
+            break;
+        }
+        x = buffer.set_stringn(x, area.y, part, room, style).0;
     }
 }
 
@@ -1831,7 +1837,11 @@ pub(crate) fn draw_hint_line<S: AsRef<str>>(
     segments: impl IntoIterator<Item = S>,
     theme: &Theme,
 ) {
-    if y < area.y || y >= area.bottom() || area.width == 0 {
+    if y < area.y
+        || y >= area.bottom()
+        || area.width == 0
+        || !buffer.area.contains((area.x, y).into())
+    {
         return;
     }
     let room = usize::from(area.width);
@@ -3787,5 +3797,31 @@ mod tests {
         assert_eq!(ellipsize_front("~/sets/first.wav", 10), "…first.wav");
         assert_eq!(ellipsize_front("曲/first.wav", 11), "…/first.wav");
         assert_eq!(ellipsize_front("first.wav", 9), "first.wav");
+    }
+
+    /// `draw_sheet_title` skips zero-height, narrow, and out-of-bounds areas
+    /// without panicking, and still writes and clips titles that fit.
+    #[test]
+    fn draw_sheet_title_handles_empty_narrow_and_oob_areas() {
+        let mut empty = Buffer::empty(Rect::new(0, 0, 10, 0));
+        draw_sheet_title(&mut empty, Rect::new(0, 0, 10, 0), "title", &theme());
+
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 4));
+        for area in [
+            Rect::new(0, 0, 12, 0),
+            Rect::new(0, 4, 12, 3),
+            Rect::new(0, 15, 20, 5),
+            Rect::new(0, 0, 4, 3),
+            Rect::new(u16::MAX, 0, 6, 3),
+        ] {
+            draw_sheet_title(&mut buffer, area, "title", &theme());
+        }
+        assert_eq!(buffer, Buffer::empty(Rect::new(0, 0, 12, 4)));
+
+        draw_sheet_title(&mut buffer, Rect::new(1, 0, 10, 3), "quick", &theme());
+        let row: String = (0..12)
+            .map(|x| buffer.cell((x, 0)).unwrap().symbol())
+            .collect();
+        assert_eq!(&row[3..9], " quick");
     }
 }

@@ -74,16 +74,17 @@ macro_rules! delegate_sample_lookup_methods {
         }
     };
     (@one $field:tt, has_supercollider_synth) => {
-        fn has_supercollider_synth(&self, name: &str) -> bool {
-            self.$field.has_supercollider_synth(name)
+        fn has_supercollider_synth(&self, name: &str, target_time: f64) -> bool {
+            self.$field.has_supercollider_synth(name, target_time)
         }
     };
     (@one $field:tt, supercollider_consumed_controls) => {
         fn supercollider_consumed_controls(
             &self,
             value: &serde_json::Map<String, serde_json::Value>,
+            target_time: f64,
         ) -> rustel_voice::ScConsumedControls {
-            self.$field.supercollider_consumed_controls(value)
+            self.$field.supercollider_consumed_controls(value, target_time)
         }
     };
 }

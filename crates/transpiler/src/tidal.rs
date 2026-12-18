@@ -625,16 +625,21 @@ impl Parser {
         if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::KwWhere)) {
             return Ok(base_expr);
         }
+        self.enter()?;
         self.bump(); // 'where'
-        let bindings = self.parse_binding_block()?;
-        if bindings.is_empty() {
-            return Err("tidal: expected at least one binding after 'where'".into());
-        }
-        self.count_node()?;
-        Ok(Expr::Let {
-            bindings,
-            body: Box::new(base_expr),
-        })
+        let result = (|| {
+            self.count_node()?;
+            let bindings = self.parse_binding_block()?;
+            if bindings.is_empty() {
+                return Err("tidal: expected at least one binding after 'where'".into());
+            }
+            Ok(Expr::Let {
+                bindings,
+                body: Box::new(base_expr),
+            })
+        })();
+        self.leave();
+        result
     }
 
     fn parse_binding_block(&mut self) -> Result<Vec<(String, Vec<String>, Expr)>, String> {
@@ -1234,4 +1239,21 @@ pub fn parse_tidal(source: &str) -> Result<TidalProgram, TidalError> {
         offset: parser.stopped_at(),
     })?;
     Ok(TidalProgram { stmts })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deeply_nested_where_clauses_hit_depth_limit_instead_of_overflowing() {
+        assert!(parse_tidal("1 where a = 1 where b = 2").is_ok());
+
+        let deep = format!("1{}", " where a = 1".repeat(200));
+        let error = parse_tidal(&deep).expect_err("deep where nesting must be rejected");
+        assert!(
+            error.message.contains("nesting exceeds limit"),
+            "unexpected error: {error}"
+        );
+    }
 }

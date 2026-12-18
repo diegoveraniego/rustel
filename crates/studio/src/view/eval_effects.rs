@@ -99,24 +99,65 @@ fn collect_text_spans(map: &ScreenMap, area: Rect) -> Vec<TextSpan> {
         let ScreenRow::Text(row) = row else {
             continue;
         };
-        let Some(last_cell) = row.cells.last() else {
+        let (Some(first_cell), Some(last_cell)) = (row.cells.first(), row.cells.last()) else {
             continue;
         };
         if row.screen_y < area.y || row.screen_y >= area.bottom() {
             continue;
         }
+        let x_start = first_cell.screen_x.start.max(area.x);
         let x_end = last_cell.screen_x.end.min(area.right());
-        if x_end <= area.x {
+        if x_end <= x_start {
             continue;
         }
         rows.push(TextSpan {
             line: row.line,
             screen_y: row.screen_y,
-            x_start: area.x,
+            x_start,
             x_end,
         });
     }
     rows
+}
+
+fn trailing_columns_before(buffer: &Buffer, x: u16, y: u16) -> u16 {
+    if x <= buffer.area.x {
+        return 0;
+    }
+    buffer
+        .cell((x - 1, y))
+        .map_or(0, |cell| (cell.symbol().width() as u16).saturating_sub(1))
+}
+
+fn snapshot_row(buffer: &Buffer, span: TextSpan, theme: &Theme) -> Vec<CellSnapshot> {
+    let mut skip_trailing = trailing_columns_before(buffer, span.x_start, span.screen_y);
+    (span.x_start..span.x_end)
+        .map(|x| {
+            if skip_trailing > 0 {
+                skip_trailing -= 1;
+                return CellSnapshot {
+                    symbol: String::new(),
+                    fg: theme.foreground,
+                    bg: theme.background,
+                    modifier: Modifier::empty(),
+                    wide: true,
+                };
+            }
+            buffer
+                .cell((x, span.screen_y))
+                .map(|cell| {
+                    skip_trailing = (cell.symbol().width() as u16).saturating_sub(1);
+                    CellSnapshot::from_cell(cell)
+                })
+                .unwrap_or_else(|| CellSnapshot {
+                    symbol: " ".to_owned(),
+                    fg: theme.foreground,
+                    bg: theme.background,
+                    modifier: Modifier::empty(),
+                    wide: false,
+                })
+        })
+        .collect()
 }
 
 /// `Shockwave`: 2D aspect-corrected radial acoustic wavefront expanding from
@@ -143,15 +184,24 @@ fn render_shockwave(rows: &[TextSpan], theme: &Theme, pulse: EvaluationPulse, bu
 
     for span in rows {
         let y = span.screen_y;
+        let mut skip_trailing = trailing_columns_before(buffer, span.x_start, y);
         for x in span.x_start..span.x_end {
+            if skip_trailing > 0 {
+                skip_trailing -= 1;
+                continue;
+            }
             let Some(cell) = buffer.cell_mut((x, y)) else {
                 continue;
             };
+            let cell_width = cell.symbol().width();
+            if cell_width > 1 {
+                skip_trailing = (cell_width - 1) as u16;
+            }
             let dx = (f32::from(x) - cx) * 0.5;
             let dy = f32::from(y) - cy;
             let dist = dx.hypot(dy);
             let delta = dist - radius;
-            let is_blank = cell.symbol().trim().is_empty();
+            let is_blank = cell_width == 1 && cell.symbol().trim().is_empty();
 
             // Leading / primary sub-pixel Braille ring across blank cells.
             if is_blank && delta.abs() <= 0.85 {
@@ -246,23 +296,13 @@ fn render_prism(rows: &[TextSpan], theme: &Theme, pulse: EvaluationPulse, buffer
         if width == 0 {
             continue;
         }
-        let snapshot: Vec<CellSnapshot> = (span.x_start..span.x_end)
-            .map(|x| {
-                buffer
-                    .cell((x, span.screen_y))
-                    .map(CellSnapshot::from_cell)
-                    .unwrap_or_else(|| CellSnapshot {
-                        symbol: " ".to_owned(),
-                        fg: theme.foreground,
-                        bg: theme.background,
-                        modifier: Modifier::empty(),
-                        wide: false,
-                    })
-            })
-            .collect();
+        let snapshot = snapshot_row(buffer, *span, theme);
         let row_frac = row_idx as f32 / row_count.max(1) as f32;
 
         for col in 0..width {
+            if snapshot[col].wide && snapshot[col].symbol.is_empty() {
+                continue;
+            }
             let x = span.x_start + col as u16;
             let Some(cell) = buffer.cell_mut((x, span.screen_y)) else {
                 continue;
@@ -276,6 +316,7 @@ fn render_prism(rows: &[TextSpan], theme: &Theme, pulse: EvaluationPulse, buffer
                 if let (Some(back), Some(front)) = (bg_rgb, fg_rgb) {
                     let ruby = (255u8, 72u8, 108u8);
                     if snapshot[col].is_blank()
+                        && !snapshot[col].wide
                         && col > 0
                         && !snapshot[col - 1].is_blank()
                         && !snapshot[col - 1].wide
@@ -326,6 +367,7 @@ fn render_prism(rows: &[TextSpan], theme: &Theme, pulse: EvaluationPulse, buffer
                 let spectrum = hsl_to_rgb(t * 300.0, 0.92, 0.62);
                 if let (Some(back), Some(front)) = (bg_rgb, fg_rgb) {
                     if snapshot[col].is_blank()
+                        && !snapshot[col].wide
                         && col + 1 < width
                         && !snapshot[col + 1].is_blank()
                         && !snapshot[col + 1].wide
@@ -368,13 +410,23 @@ fn render_decipher(rows: &[TextSpan], theme: &Theme, pulse: EvaluationPulse, buf
 
     for (row_idx, span) in rows.iter().enumerate() {
         let width = (span.x_end - span.x_start).max(1) as f32;
+        let mut skip_trailing = trailing_columns_before(buffer, span.x_start, span.screen_y);
         for x in span.x_start..span.x_end {
+            if skip_trailing > 0 {
+                skip_trailing -= 1;
+                continue;
+            }
             let Some(cell) = buffer.cell_mut((x, span.screen_y)) else {
                 continue;
             };
             let sym = cell.symbol();
+            let cell_width = sym.width();
+            if cell_width > 1 {
+                skip_trailing = (cell_width - 1) as u16;
+                continue;
+            }
             // Keep whitespace and wide characters untouched so indentation & layout never jitter.
-            if sym.trim().is_empty() || sym.width() > 1 {
+            if sym.trim().is_empty() || cell_width == 0 {
                 continue;
             }
             let col = x - span.x_start;
@@ -437,16 +489,25 @@ fn render_thermal(rows: &[TextSpan], theme: &Theme, pulse: EvaluationPulse, buff
         let row_frac = row_idx as f32 / row_count;
         let convection = (1.0 - row_frac) * 0.18 * pulse.intensity;
 
+        let mut skip_trailing = trailing_columns_before(buffer, span.x_start, span.screen_y);
         for x in span.x_start..span.x_end {
+            if skip_trailing > 0 {
+                skip_trailing -= 1;
+                continue;
+            }
             let Some(cell) = buffer.cell_mut((x, span.screen_y)) else {
                 continue;
             };
+            let cell_width = cell.symbol().width();
+            if cell_width > 1 {
+                skip_trailing = (cell_width - 1) as u16;
+            }
             let col = x - span.x_start;
             let noise = (cell_noise(span.line, col, flicker_step) % 100) as f32 / 100.0;
             let heat = (pulse.intensity + convection + (noise - 0.5) * 0.14 * pulse.intensity)
                 .clamp(0.0, 1.0);
 
-            if cell.symbol().trim().is_empty() {
+            if cell_width == 1 && cell.symbol().trim().is_empty() {
                 // Sparse upward-drifting Braille ember sparks inside blank gaps.
                 if heat > 0.14 {
                     let drift_pick = cell_noise(span.line.wrapping_add(drift_rows), col, 0xE3B7);
@@ -508,20 +569,7 @@ fn render_elastic(rows: &[TextSpan], theme: &Theme, pulse: EvaluationPulse, buff
         if width == 0 {
             continue;
         }
-        let snapshot: Vec<CellSnapshot> = (span.x_start..span.x_end)
-            .map(|x| {
-                buffer
-                    .cell((x, span.screen_y))
-                    .map(CellSnapshot::from_cell)
-                    .unwrap_or_else(|| CellSnapshot {
-                        symbol: " ".to_owned(),
-                        fg: theme.foreground,
-                        bg: theme.background,
-                        modifier: Modifier::empty(),
-                        wide: false,
-                    })
-            })
-            .collect();
+        let snapshot = snapshot_row(buffer, *span, theme);
 
         // Skip horizontal displacement on rows containing wide grapheme clusters
         // to avoid splitting multi-column cells; apply a clean kinetic flash instead.
@@ -895,6 +943,65 @@ mod tests {
             );
             // Must never panic or leave empty/broken cells on non-RGB themes.
             assert!(buf.cell((0, 0)).is_some());
+        }
+    }
+
+    #[test]
+    fn shaders_spare_gutter_and_wide_glyph_trailing_cells() {
+        let mut editor = Editor::new("  中a").expect("editor");
+        let area = Rect::new(0, 0, 14, 1);
+        let gutter = 4u16;
+        let grid = GridRect {
+            x: gutter,
+            y: 0,
+            width: area.width - gutter,
+            height: 1,
+        };
+        editor.set_view_size(usize::from(grid.width), 1);
+        let map = editor.screen_map(grid).expect("screen map");
+        let theme = Theme::built_in_default();
+        let style = Style::default().fg(theme.foreground).bg(theme.background);
+        let mut baseline = Buffer::empty(area);
+        baseline.set_style(area, style);
+        baseline.set_string(0, 0, "  1 ", style);
+        baseline.set_string(gutter, 0, "  中a", style);
+        let trailing_x = gutter + 3;
+        assert_eq!(baseline.cell((gutter + 2, 0)).unwrap().symbol(), "中");
+        assert_eq!(baseline.cell((trailing_x, 0)).unwrap().symbol(), " ");
+
+        for animation in [
+            EvalAnimation::Shockwave,
+            EvalAnimation::Prism,
+            EvalAnimation::Decipher,
+            EvalAnimation::Thermal,
+            EvalAnimation::Elastic,
+        ] {
+            for step in 1..20 {
+                let mut buf = baseline.clone();
+                render(
+                    &map,
+                    &theme,
+                    EvaluationPulse {
+                        animation,
+                        progress: step as f32 / 20.0,
+                        intensity: 1.0,
+                    },
+                    area,
+                    &mut buf,
+                );
+                for x in 0..gutter {
+                    assert_eq!(
+                        buf.cell((x, 0)),
+                        baseline.cell((x, 0)),
+                        "{animation:?} touched gutter column {x} at step {step}"
+                    );
+                }
+                assert_eq!(
+                    buf.cell((trailing_x, 0)),
+                    baseline.cell((trailing_x, 0)),
+                    "{animation:?} touched wide-glyph trailing cell at step {step}"
+                );
+            }
         }
     }
 }

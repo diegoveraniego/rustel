@@ -14,7 +14,7 @@ impl ProgramCompiler {
             "SynthDef" => {
                 if let Some(def) = self.compile_synthdef_args(args, span)? {
                     self.post(format!("-> a SynthDef('{}')", def.name));
-                    self.register_synth_def(def);
+                    self.register_synth_def(def, span)?;
                 }
                 Ok(TopVal::Nil)
             }
@@ -64,9 +64,10 @@ impl ProgramCompiler {
                                     Some("Ppar" | "Ptpar" | "Pspawner" | "Pseq" | "Pn")
                                 )
                         ) {
-                            let lane = self.compile_playable_pattern(&pat_arg.value, 0)?;
+                            let (lane, weight) =
+                                self.compile_playable_pattern_weighted(&pat_arg.value, 0)?;
                             self.jit.pdefs.remove(&pdef_name);
-                            self.pdef_composites.insert(pdef_name, lane);
+                            self.insert_pdef_composite(pdef_name, lane, weight, span)?;
                             return Ok(TopVal::Nil);
                         }
                         let mut spec = self.compile_event_pattern(&pat_arg.value, 0)?;
@@ -74,7 +75,8 @@ impl ProgramCompiler {
                             spec.quant = Some(q);
                         }
                         self.pdef_composites.remove(&pdef_name);
-                        self.jit.pdefs.insert(pdef_name.clone(), spec.clone());
+                        self.pdef_composite_weights.remove(&pdef_name);
+                        self.insert_pdef(pdef_name.clone(), spec.clone(), span)?;
                         return Ok(TopVal::EventPattern(spec));
                     }
                     if let Some(existing) = self.jit.pdefs.get(&pdef_name).cloned() {
@@ -88,7 +90,7 @@ impl ProgramCompiler {
                     && let Some(val_arg) = args.get(1)
                 {
                     let stream = self.compile_value_stream(&val_arg.value, 0)?;
-                    self.pdefns.insert(name.clone(), stream);
+                    self.insert_pdefn(name.clone(), stream, span)?;
                     self.post(format!("-> Pdefn('{name}')"));
                 }
                 Ok(TopVal::Nil)
@@ -101,7 +103,7 @@ impl ProgramCompiler {
                     if let Some(&q) = self.jit.pdef_quants.get(&pdef_name) {
                         spec.quant = Some(q);
                     }
-                    self.jit.pdefs.insert(pdef_name, spec.clone());
+                    self.insert_pdef(pdef_name, spec.clone(), span)?;
                     return Ok(TopVal::EventPattern(spec));
                 }
                 Ok(TopVal::Nil)
@@ -112,7 +114,7 @@ impl ProgramCompiler {
                         && let ExprKind::Block { body, .. } = &block_arg.value.kind
                     {
                         let events = self.unroll_routine_block(body, span)?;
-                        self.jit.tdefs.insert(tdef_name.clone(), events.clone());
+                        self.insert_tdef(tdef_name.clone(), events.clone(), span)?;
                         return Ok(TopVal::RoutineEvents(events));
                     }
                     if let Some(existing) = self.jit.tdefs.get(&tdef_name).cloned() {
@@ -148,8 +150,8 @@ impl ProgramCompiler {
                             .fold(4.0_f64, f64::max);
                         let lane =
                             self.materialized_events_to_pattern(events, loop_beats, 0.0, false);
-                        self.lanes.push(lane);
-                        self.source_spans.push((span.start, span.end));
+                        self.push_lane(lane, span)?;
+                        self.push_span(span);
                     }
                 }
                 Ok(TopVal::Nil)
@@ -189,13 +191,23 @@ impl ProgramCompiler {
                     .get(1)
                     .map(|a| infer_callback_target(&a.value))
                     .unwrap_or((None, None));
-                self.jit.osc_defs.push(OscDefSpec {
-                    name: def_name.clone(),
-                    path: path.clone(),
-                    port: None,
-                    target_synth,
-                    target_param,
-                });
+                if let Some(existing) = self.jit.osc_defs.iter_mut().find(|d| d.name == def_name) {
+                    *existing = OscDefSpec {
+                        name: def_name.clone(),
+                        path: path.clone(),
+                        port: None,
+                        target_synth,
+                        target_param,
+                    };
+                } else if self.jit.osc_defs.len() < MAX_BRIDGE_DEFS {
+                    self.jit.osc_defs.push(OscDefSpec {
+                        name: def_name.clone(),
+                        path: path.clone(),
+                        port: None,
+                        target_synth,
+                        target_param,
+                    });
+                }
                 self.post(format!("-> OSCdef('{def_name}', '{path}')"));
                 Ok(TopVal::Nil)
             }
@@ -208,19 +220,23 @@ impl ProgramCompiler {
                     .get(1)
                     .and_then(|a| self.eval_sym_or_str(&a.value))
                     .unwrap_or_else(|| "/rustel".to_owned());
-                self.jit.osc_defs.push(OscDefSpec {
-                    name: format!("oscfunc_{}", self.jit.osc_defs.len()),
-                    path,
-                    port: None,
-                    target_synth,
-                    target_param,
-                });
+                if self.jit.osc_defs.len() < MAX_BRIDGE_DEFS {
+                    self.jit.osc_defs.push(OscDefSpec {
+                        name: format!("oscfunc_{}", self.jit.osc_defs.len()),
+                        path,
+                        port: None,
+                        target_synth,
+                        target_param,
+                    });
+                }
                 Ok(TopVal::Nil)
             }
             "postln" | "post" => {
                 if let Some(arg) = args.first() {
                     let val = self.eval_top_value(&arg.value)?;
-                    self.post(val.format_post());
+                    if !self.post_full() {
+                        self.post(val.format_post());
+                    }
                     return Ok(val);
                 }
                 Ok(TopVal::Nil)
@@ -229,8 +245,14 @@ impl ProgramCompiler {
                 if let Some(fmt_arg) = args.first()
                     && let Some(fmt) = self.eval_sym_or_str(&fmt_arg.value)
                 {
-                    let formatted = self.format_postf(&fmt, &args[1..])?;
-                    self.post(formatted);
+                    if self.post_full() {
+                        for a in &args[1..] {
+                            let _ = self.eval_top_value(&a.value)?;
+                        }
+                    } else {
+                        let formatted = self.format_postf(&fmt, &args[1..], span)?;
+                        self.post(formatted);
+                    }
                 }
                 Ok(TopVal::Nil)
             }
@@ -342,7 +364,7 @@ impl ProgramCompiler {
                                 self.vars.insert(p.name.clone(), TopVal::Num(iter as f64)),
                             )
                         });
-                        last = self.eval_block_stmts_in_scope(body)?;
+                        let res = self.eval_block_stmts_in_scope(body);
                         for saved in [saved_p1, saved_p0].into_iter().flatten() {
                             match saved.1 {
                                 Some(prev) => {
@@ -353,6 +375,7 @@ impl ProgramCompiler {
                                 }
                             }
                         }
+                        last = res?;
                     } else {
                         last = self.eval_block_or_value(&body_arg.value)?;
                     }

@@ -108,6 +108,9 @@ impl App {
                     let Some((_, picker)) = &mut self.set_prompt else {
                         return false;
                     };
+                    if picker.choice_only {
+                        return true;
+                    }
                     picker.paste_text(text);
                     true
                 }

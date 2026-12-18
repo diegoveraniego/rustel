@@ -77,25 +77,35 @@ pub(super) fn lookup_layered<T>(
 
 /// Visit every unambiguous local filename stem [`lookup`] can resolve.
 pub(super) fn visit_names(shared: &Shared, mut visit: impl FnMut(&str)) {
-    let custom = shared.custom_file_names.read().expect("custom filenames");
-    let global = shared.global_file_names.read().expect("global filenames");
-    for (name, custom_bank) in custom.iter() {
-        let Some(a) = custom_bank else {
-            continue;
-        };
-        let unambiguous = match global.get(name) {
-            None => true,
-            Some(Some(b)) => same_file(a, b),
-            Some(None) => false,
-        };
-        if unambiguous {
-            visit(name);
+    // Collect names before calling `visit` so callbacks like `provenance_of`
+    // do not acquire `custom`/`global` bank locks while holding file-name
+    // locks (which would invert the lock order of `manifests.rs`).
+    let names = {
+        let custom = shared.custom_file_names.read().expect("custom filenames");
+        let global = shared.global_file_names.read().expect("global filenames");
+        let mut names = Vec::with_capacity(custom.len() + global.len());
+        for (name, custom_bank) in custom.iter() {
+            let Some(a) = custom_bank else {
+                continue;
+            };
+            let unambiguous = match global.get(name) {
+                None => true,
+                Some(Some(b)) => same_file(a, b),
+                Some(None) => false,
+            };
+            if unambiguous {
+                names.push(name.clone());
+            }
         }
-    }
-    for (name, global_bank) in global.iter() {
-        if global_bank.is_some() && !custom.contains_key(name) {
-            visit(name);
+        for (name, global_bank) in global.iter() {
+            if global_bank.is_some() && !custom.contains_key(name) {
+                names.push(name.clone());
+            }
         }
+        names
+    };
+    for name in &names {
+        visit(name);
     }
 }
 

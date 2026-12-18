@@ -21,7 +21,7 @@ impl ProgramCompiler {
             } => {
                 let base = self.compile_event_pattern(right, depth + 1)?;
                 let overrides = self.compile_event_pattern(left, depth + 1)?;
-                Ok(base.chain_override(overrides))
+                self.checked_chain_override(base, overrides, expr.span)
             }
             ExprKind::Call { callee, args } => {
                 let class = ident_name(callee).unwrap_or("");
@@ -60,7 +60,7 @@ impl ProgramCompiler {
                             if let Some(&q) = self.jit.pdef_quants.get(&name) {
                                 spec.quant = Some(q);
                             }
-                            self.jit.pdefs.insert(name, spec.clone());
+                            self.insert_pdef(name, spec.clone(), expr.span)?;
                             Ok(spec)
                         } else {
                             Ok(self.jit.pdefs.get(&name).cloned().unwrap_or_default())
@@ -72,7 +72,7 @@ impl ProgramCompiler {
                             && let Some(val_arg) = args.get(1)
                         {
                             let stream = self.compile_value_stream(&val_arg.value, 0)?;
-                            self.pdefns.insert(name.clone(), stream);
+                            self.insert_pdefn(name.clone(), stream, expr.span)?;
                             self.post(format!("-> Pdefn('{name}')"));
                         }
                         Ok(EventPatternSpec::default())
@@ -89,7 +89,7 @@ impl ProgramCompiler {
                         if let Some(&q) = self.jit.pdef_quants.get(&name) {
                             spec.quant = Some(q);
                         }
-                        self.jit.pdefs.insert(name, spec.clone());
+                        self.insert_pdef(name, spec.clone(), expr.span)?;
                         Ok(spec)
                     }
                     "Pchain" => {
@@ -97,7 +97,7 @@ impl ProgramCompiler {
                         let mut acc = EventPatternSpec::default();
                         for arg in args.iter().rev() {
                             let next = self.compile_event_pattern(&arg.value, depth + 1)?;
-                            acc = acc.chain_override(next);
+                            acc = self.checked_chain_override(acc, next, expr.span)?;
                         }
                         Ok(acc)
                     }
@@ -161,7 +161,7 @@ impl ProgramCompiler {
                         if args.len() > 1 {
                             let mut overrides = EventPatternSpec::default();
                             self.apply_kv_pairs_to_spec(&mut overrides, &args[1..])?;
-                            Ok(base.chain_override(overrides))
+                            self.checked_chain_override(base, overrides, expr.span)
                         } else {
                             Ok(base)
                         }
@@ -183,7 +183,9 @@ impl ProgramCompiler {
                         };
                         let combined = match class {
                             "Padd" | "Paddp" => {
-                                if let Some(existing) = base.pairs.iter().find(|(k, _)| k == &key) {
+                                if let Some(existing) =
+                                    base.pairs.iter().rev().find(|(k, _)| k == &key)
+                                {
                                     ValueStream::Binary {
                                         op: StreamBinOp::Add,
                                         left: Box::new(existing.1.clone()),
@@ -194,7 +196,9 @@ impl ProgramCompiler {
                                 }
                             }
                             "Pmul" | "Pmulp" => {
-                                if let Some(existing) = base.pairs.iter().find(|(k, _)| k == &key) {
+                                if let Some(existing) =
+                                    base.pairs.iter().rev().find(|(k, _)| k == &key)
+                                {
                                     ValueStream::Binary {
                                         op: StreamBinOp::Mul,
                                         left: Box::new(existing.1.clone()),
@@ -206,11 +210,13 @@ impl ProgramCompiler {
                             }
                             _ => val_stream,
                         };
-                        if let Some(slot) = base.pairs.iter_mut().find(|(k, _)| k == &key) {
+                        Self::ensure_stream(&combined, expr.span)?;
+                        if let Some(slot) = base.pairs.iter_mut().rev().find(|(k, _)| k == &key) {
                             slot.1 = combined;
                         } else {
                             base.pairs.push((key, combined));
                         }
+                        Self::ensure_pattern_spec(&base, expr.span)?;
                         Ok(base)
                     }
                     "Ppar" | "Ptpar" => {
@@ -233,13 +239,22 @@ impl ProgramCompiler {
                             if let Some(inner) = args.first() {
                                 return self.compile_event_pattern(&inner.value, depth + 1);
                             }
-                        } else if let Some(list_arg) = args.first()
-                            && let ExprKind::Array(items) = &list_arg.value.kind
-                            && let Some(first) = items.first()
-                        {
-                            return self.compile_event_pattern(first, depth + 1);
+                        } else if let Some(list_arg) = args.first() {
+                            if let ExprKind::Array(items) = &list_arg.value.kind {
+                                if let Some(first) = items.first() {
+                                    return self.compile_event_pattern(first, depth + 1);
+                                }
+                            } else if let Ok(TopVal::Array(items)) =
+                                self.eval_top_value(&list_arg.value)
+                                && let Some(TopVal::EventPattern(spec)) = items.first()
+                            {
+                                return Ok(spec.clone());
+                            }
                         }
-                        Ok(EventPatternSpec::default())
+                        Err(Diagnostic {
+                            message: format!("supercollider: `{class}` contains no event pattern"),
+                            offset: Some(expr.span.start),
+                        })
                     }
                     "Pstretch" | "Pstretchp" => {
                         let scale = args
@@ -252,21 +267,24 @@ impl ProgramCompiler {
                         } else {
                             EventPatternSpec::default()
                         };
-                        let dur_stream =
-                            if let Some(existing) = base.pairs.iter().find(|(k, _)| k == "dur") {
-                                ValueStream::Binary {
-                                    op: StreamBinOp::Mul,
-                                    left: Box::new(existing.1.clone()),
-                                    right: Box::new(scale),
-                                }
-                            } else {
-                                scale
-                            };
-                        if let Some(slot) = base.pairs.iter_mut().find(|(k, _)| k == "dur") {
+                        let dur_stream = if let Some(existing) =
+                            base.pairs.iter().rev().find(|(k, _)| k == "dur")
+                        {
+                            ValueStream::Binary {
+                                op: StreamBinOp::Mul,
+                                left: Box::new(existing.1.clone()),
+                                right: Box::new(scale),
+                            }
+                        } else {
+                            scale
+                        };
+                        Self::ensure_stream(&dur_stream, expr.span)?;
+                        if let Some(slot) = base.pairs.iter_mut().rev().find(|(k, _)| k == "dur") {
                             slot.1 = dur_stream;
                         } else {
                             base.pairs.push(("dur".to_owned(), dur_stream));
                         }
+                        Self::ensure_pattern_spec(&base, expr.span)?;
                         Ok(base)
                     }
                     "PfadeIn" | "PfadeOut" => {
@@ -293,25 +311,28 @@ impl ProgramCompiler {
                             src_exp: false,
                             dst_exp: false,
                         };
-                        let amp_stream =
-                            if let Some(existing) = base.pairs.iter().find(|(k, _)| k == "amp") {
-                                ValueStream::Binary {
-                                    op: StreamBinOp::Mul,
-                                    left: Box::new(existing.1.clone()),
-                                    right: Box::new(ramp),
-                                }
-                            } else {
-                                ValueStream::Binary {
-                                    op: StreamBinOp::Mul,
-                                    left: Box::new(ValueStream::Const(PatVal::Num(0.2))),
-                                    right: Box::new(ramp),
-                                }
-                            };
-                        if let Some(slot) = base.pairs.iter_mut().find(|(k, _)| k == "amp") {
+                        let amp_stream = if let Some(existing) =
+                            base.pairs.iter().rev().find(|(k, _)| k == "amp")
+                        {
+                            ValueStream::Binary {
+                                op: StreamBinOp::Mul,
+                                left: Box::new(existing.1.clone()),
+                                right: Box::new(ramp),
+                            }
+                        } else {
+                            ValueStream::Binary {
+                                op: StreamBinOp::Mul,
+                                left: Box::new(ValueStream::Const(PatVal::Num(0.2))),
+                                right: Box::new(ramp),
+                            }
+                        };
+                        Self::ensure_stream(&amp_stream, expr.span)?;
+                        if let Some(slot) = base.pairs.iter_mut().rev().find(|(k, _)| k == "amp") {
                             slot.1 = amp_stream;
                         } else {
                             base.pairs.push(("amp".to_owned(), amp_stream));
                         }
+                        Self::ensure_pattern_spec(&base, expr.span)?;
                         Ok(base)
                     }
                     "Psym" => {
@@ -455,6 +476,24 @@ impl ProgramCompiler {
         }
     }
 
+    fn checked_chain_override(
+        &self,
+        base: EventPatternSpec,
+        overrides: EventPatternSpec,
+        span: Span,
+    ) -> Result<EventPatternSpec, Diagnostic> {
+        if base.pairs.len().saturating_add(overrides.pairs.len()) > MAX_PATTERN_PAIRS {
+            return Err(value_limit_err(span));
+        }
+        let total_nodes = base
+            .stream_node_count_capped(MAX_PATTERN_STREAM_NODES + 1)
+            .saturating_add(overrides.stream_node_count_capped(MAX_PATTERN_STREAM_NODES + 1));
+        if total_nodes > MAX_PATTERN_STREAM_NODES {
+            return Err(value_limit_err(span));
+        }
+        Ok(base.chain_override(overrides))
+    }
+
     pub(super) fn apply_kv_pairs_to_spec(
         &mut self,
         spec: &mut EventPatternSpec,
@@ -489,12 +528,17 @@ impl ProgramCompiler {
                     .filter_map(|e| self.eval_sym_or_str(e))
                     .collect();
                 let stream = self.compile_value_stream(&args[i + 1].value, 0)?;
+                // Remove any earlier entries for the projected keys so `hidden_key` is always
+                // evaluated before every projection in the same event.
+                for key in &keys {
+                    spec.pairs.retain(|(k, _)| k != key);
+                }
                 let hidden_key = format!("__tuple_{}", spec.pairs.len());
                 spec.pairs.push((hidden_key.clone(), stream));
                 for (k_idx, key) in keys.into_iter().enumerate() {
                     let src_key = hidden_key.clone();
                     let proj = ValueStream::Func {
-                        func: Arc::new(move |ev, _| match ev.get(&src_key) {
+                        func: Arc::new(move |ev, _, _, _| match ev.get(&src_key) {
                             Some(PatVal::Array(arr)) => arr
                                 .get(k_idx)
                                 .cloned()
@@ -509,12 +553,9 @@ impl ProgramCompiler {
                         repeats: usize::MAX,
                         input: None,
                     };
-                    if let Some(existing) = spec.pairs.iter_mut().find(|(k, _)| k == &key) {
-                        existing.1 = proj;
-                    } else {
-                        spec.pairs.push((key, proj));
-                    }
+                    spec.pairs.push((key, proj));
                 }
+                Self::ensure_pattern_spec(spec, args[i].span)?;
                 i += 2;
                 continue;
             }
@@ -530,6 +571,7 @@ impl ProgramCompiler {
             } else {
                 spec.pairs.push((key, stream));
             }
+            Self::ensure_pattern_spec(spec, args[i].span)?;
             i += 2;
         }
         Ok(())

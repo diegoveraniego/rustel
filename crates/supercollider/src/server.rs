@@ -117,7 +117,11 @@ impl BufferRequest {
     /// Build a standalone default `ScBuffer` without external I/O (used directly
     /// for `Alloc`, `Collection`, `SineTable`, and as fallback for unresolved `Read`).
     pub fn materialize_local(&self, sample_rate: f64) -> ScBuffer {
-        let sr = sample_rate.max(1.0);
+        let sr = if sample_rate.is_finite() {
+            sample_rate.clamp(1.0, 384_000.0)
+        } else {
+            48_000.0
+        };
         match self {
             Self::Alloc {
                 frames, channels, ..
@@ -136,13 +140,18 @@ impl BufferRequest {
                 for (i, out) in data.iter_mut().enumerate() {
                     let phase = TAU * (i as f64) / (len as f64);
                     let mut v = 0.0;
-                    for (h, &a) in amps.iter().enumerate() {
-                        v += a * (phase * (h + 1) as f64).sin();
+                    for (h, &a) in amps.iter().take(MAX_WAVETABLE_HARMONICS).enumerate() {
+                        if a.is_finite() {
+                            v += a * libm::sin(phase * (h + 1) as f64);
+                        }
+                    }
+                    if !v.is_finite() {
+                        v = 0.0;
                     }
                     peak = peak.max(v.abs());
                     *out = v as f32;
                 }
-                if peak > 1e-6 {
+                if peak > 1e-6 && peak.is_finite() {
                     let norm = (1.0 / peak) as f32;
                     for s in &mut data {
                         *s *= norm;
@@ -160,7 +169,7 @@ impl BufferRequest {
                     // Evaluate Chebyshev polynomials T_1(x), T_2(x), ... via recurrence.
                     let mut t_prev = 1.0;
                     let mut t_curr = x;
-                    for (h, &a) in amps.iter().enumerate() {
+                    for (h, &a) in amps.iter().take(MAX_WAVETABLE_HARMONICS).enumerate() {
                         let t_k = if h == 0 {
                             t_curr
                         } else {
@@ -169,12 +178,17 @@ impl BufferRequest {
                             t_curr = next;
                             next
                         };
-                        v += a * t_k;
+                        if a.is_finite() {
+                            v += a * t_k;
+                        }
+                    }
+                    if !v.is_finite() {
+                        v = 0.0;
                     }
                     peak = peak.max(v.abs());
                     *out = v as f32;
                 }
-                if peak > 1e-6 {
+                if peak > 1e-6 && peak.is_finite() {
                     let norm = (1.0 / peak) as f32;
                     for s in &mut data {
                         *s *= norm;
@@ -185,12 +199,12 @@ impl BufferRequest {
             Self::Read { .. } => {
                 // Default synthetic percussion impulse fallback if host does not
                 // resolve an external sample (runtime replaces this via SampleLibrary).
-                let len = (sr * 0.25) as usize;
+                let len = ((sr * 0.25) as usize).min(48_000 * 10);
                 let mut data = Vec::with_capacity(len);
                 for i in 0..len {
                     let t = i as f64 / sr;
-                    let env = (-t * 18.0).exp();
-                    let s = (TAU * (120.0 + 280.0 * (-t * 40.0).exp()) * t).sin() * env;
+                    let env = libm::exp(-t * 18.0);
+                    let s = libm::sin(TAU * (120.0 + 280.0 * libm::exp(-t * 40.0)) * t) * env;
                     data.push(s as f32);
                 }
                 ScBuffer::from_mono(sr, data)
@@ -201,10 +215,18 @@ impl BufferRequest {
 
 /// Hard cap on allocated buffers per `.scd` program to prevent memory exhaustion.
 pub const MAX_BUFFERS: usize = 32;
+/// Hard cap on harmonic partials in `Buffer.sine1` / `Buffer.cheby` tables.
+pub const MAX_WAVETABLE_HARMONICS: usize = 256;
 /// Hard cap on cumulative local buffer samples allocated per `.scd` program.
 const MAX_TOTAL_BUFFER_SAMPLES: usize = 2_000_000;
 /// Hard cap on persistent server nodes per `.scd` program.
 pub const MAX_PERSISTENT_NODES: usize = 64;
+/// Hard cap on server groups tracked per `.scd` program.
+const MAX_GROUPS: usize = 128;
+/// Hard cap on stored parameters per persistent synth node.
+const MAX_NODE_PARAMS: usize = 128;
+/// Hard cap on scheduled top-level MIDI/OSC/clock events.
+pub(crate) const MAX_SCHEDULED_EVENTS: usize = 1_024;
 
 /// Node in the ordered server execution tree (either a `Group` with children or a leaf `Synth`).
 #[derive(Clone, Debug)]
@@ -303,8 +325,15 @@ impl ServerState {
                 let max_frames = (budget / ch).max(16);
                 *frames = (*frames).min(max_frames);
             }
-            BufferRequest::SineTable { frames, .. } | BufferRequest::ChebyTable { frames, .. } => {
+            BufferRequest::SineTable { frames, amps, .. }
+            | BufferRequest::ChebyTable { frames, amps, .. } => {
                 *frames = (*frames).min(budget.max(64));
+                amps.truncate(MAX_WAVETABLE_HARMONICS);
+                for a in amps.iter_mut() {
+                    if !a.is_finite() {
+                        *a = 0.0;
+                    }
+                }
             }
             BufferRequest::Collection { samples, .. } => {
                 if samples.len() > budget.max(64) {
@@ -446,6 +475,13 @@ impl ServerState {
     }
 
     pub fn create_group(&mut self, target_id: Option<usize>, action: AddAction) -> GroupHandle {
+        if self.groups.len() >= MAX_GROUPS {
+            return self
+                .groups
+                .get(&1)
+                .cloned()
+                .unwrap_or(GroupHandle { id: 1, order: 0 });
+        }
         let id = self.next_node_id;
         self.next_node_id += 1;
         let handle = GroupHandle { id, order: 0 };
@@ -467,24 +503,38 @@ impl ServerState {
         &mut self,
         synth_name: String,
         graph: SynthGraph,
-        params: Vec<(String, f64)>,
+        mut params: Vec<(String, f64)>,
         target_id: Option<usize>,
         action: AddAction,
     ) -> usize {
         let id = self.next_node_id;
         self.next_node_id += 1;
-        let state = if self.synths.len() >= MAX_PERSISTENT_NODES {
-            NodeState::Freed
-        } else {
-            NodeState::Running
-        };
+        if self.synths.len() >= MAX_PERSISTENT_NODES {
+            let mut freed_any = false;
+            self.synths.retain(|node_id, s| {
+                let keep = s.state != NodeState::Freed;
+                if !keep {
+                    freed_any = true;
+                    if let Some(parent) = self.parent_of.remove(node_id)
+                        && let Some(grp) = self.group_children.get_mut(&parent)
+                    {
+                        grp.children.retain(|c| c != node_id);
+                    }
+                }
+                keep
+            });
+            if !freed_any || self.synths.len() >= MAX_PERSISTENT_NODES {
+                return id;
+            }
+        }
+        params.truncate(MAX_NODE_PARAMS);
         let handle = SynthNodeHandle {
             id,
             synth_name,
             graph,
             params,
             order: 0,
-            state,
+            state: NodeState::Running,
         };
         self.synths.insert(id, handle);
         self.insert_into_tree(id, target_id, action);
@@ -496,7 +546,7 @@ impl ServerState {
             for (k, v) in updates {
                 if let Some(existing) = node.params.iter_mut().find(|(name, _)| name == k) {
                     existing.1 = *v;
-                } else {
+                } else if node.params.len() < MAX_NODE_PARAMS {
                     node.params.push((k.clone(), *v));
                 }
             }
@@ -559,7 +609,9 @@ pub fn lace<T: Clone>(arrays: &[Vec<T>], length: Option<usize>) -> Vec<T> {
     if max_len == 0 {
         return Vec::new();
     }
-    let total = length.unwrap_or(max_len * arrays.len()).min(1024);
+    let total = length
+        .unwrap_or_else(|| max_len.saturating_mul(arrays.len()))
+        .min(1024);
     let mut out = Vec::with_capacity(total);
     let mut i = 0usize;
     while out.len() < total {
@@ -569,7 +621,7 @@ pub fn lace<T: Clone>(arrays: &[Vec<T>], length: Option<usize>) -> Vec<T> {
             out.push(sub[elem_idx].clone());
         }
         i += 1;
-        if i > total * 4 {
+        if i > total.saturating_mul(4) {
             break;
         }
     }
@@ -615,7 +667,7 @@ pub fn mirror<T: Clone>(items: &[T]) -> Vec<T> {
     if items.len() <= 1 {
         return items.to_vec();
     }
-    let mut out = Vec::with_capacity(items.len() * 2 - 1);
+    let mut out = Vec::with_capacity(items.len().saturating_mul(2).saturating_sub(1));
     out.extend_from_slice(items);
     for item in items[..items.len() - 1].iter().rev() {
         out.push(item.clone());

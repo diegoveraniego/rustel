@@ -3,14 +3,15 @@ use super::*;
 impl ProgramCompiler {
     pub(super) fn unroll_prout_values(&mut self, expr: &Expr) -> (Vec<PatVal>, bool) {
         let ExprKind::Block { body, .. } = &expr.kind else {
-            return (vec![PatVal::Num(0.0)], false);
+            return (Vec::new(), false);
+        };
+        let Ok(saved_vars) = self.snapshot_vars(expr.span) else {
+            return (Vec::new(), false);
         };
         let mut out = Vec::new();
         let mut looped = false;
-        self.collect_yields(body, &mut out, &mut looped);
-        if out.is_empty() {
-            out.push(PatVal::Num(0.0));
-        }
+        self.collect_yields(body, &mut out, &mut looped, 0);
+        self.vars = saved_vars;
         (out, looped)
     }
 
@@ -19,8 +20,9 @@ impl ProgramCompiler {
         stmts: &[Stmt],
         out: &mut Vec<PatVal>,
         looped: &mut bool,
+        depth: usize,
     ) {
-        if out.len() >= 128 || self.eval_steps > MAX_EVAL_STEPS {
+        if depth > 16 || out.len() >= 128 || self.eval_steps > MAX_EVAL_STEPS {
             return;
         }
         for s in stmts {
@@ -75,7 +77,7 @@ impl ProgramCompiler {
                                     if let Some(p1) = params.get(1) {
                                         self.vars.insert(p1.name.clone(), TopVal::Num(i as f64));
                                     }
-                                    self.collect_yields(body, out, looped);
+                                    self.collect_yields(body, out, looped, depth + 1);
                                     if out.len() >= 128 {
                                         break;
                                     }
@@ -86,7 +88,7 @@ impl ProgramCompiler {
                             if let ExprKind::Block { body, .. } = &receiver.kind {
                                 *looped = true;
                                 for _ in 0..16 {
-                                    self.collect_yields(body, out, looped);
+                                    self.collect_yields(body, out, looped, depth + 1);
                                     if out.len() >= 128 {
                                         break;
                                     }
@@ -101,7 +103,7 @@ impl ProgramCompiler {
                         {
                             *looped = true;
                             for _ in 0..16 {
-                                self.collect_yields(body, out, looped);
+                                self.collect_yields(body, out, looped, depth + 1);
                                 if out.len() >= 128 {
                                     break;
                                 }
@@ -123,7 +125,7 @@ impl ProgramCompiler {
     ) -> Result<Vec<MaterializedEvent>, Diagnostic> {
         let mut events = Vec::new();
         let mut beat = 0.0_f64;
-        let saved_vars = self.vars.clone();
+        let saved_vars = self.snapshot_vars(span)?;
         let res = self.exec_routine_stmts(stmts, &mut beat, &mut events, 0, span);
         self.vars = saved_vars;
         res?;
@@ -138,7 +140,7 @@ impl ProgramCompiler {
         depth: usize,
         span: Span,
     ) -> Result<TopVal, Diagnostic> {
-        if depth > 8 || events.len() >= MAX_ROUTINE_STEPS || *beat >= 16.0 {
+        if depth > 8 || events.len() >= MAX_ROUTINE_STEPS || !beat.is_finite() || *beat >= 16.0 {
             return Ok(TopVal::Nil);
         }
         let mut last_val = TopVal::Nil;
@@ -262,11 +264,15 @@ impl ProgramCompiler {
                     } => match method.as_str() {
                         "postln" | "post" | "postcs" => {
                             let val = self.eval_top_value(receiver)?;
-                            self.post(val.format_post());
+                            if !self.post_full() {
+                                self.post(val.format_post());
+                            }
                         }
                         "postf" => {
-                            if let Some(fmt) = self.eval_sym_or_str(receiver) {
-                                let formatted = self.format_postf(&fmt, args)?;
+                            if !self.post_full()
+                                && let Some(fmt) = self.eval_sym_or_str(receiver)
+                            {
+                                let formatted = self.format_postf(&fmt, args, span)?;
                                 self.post(formatted);
                             }
                         }
@@ -274,8 +280,9 @@ impl ProgramCompiler {
                             let dt = self
                                 .eval_top_value(receiver)?
                                 .as_num()
+                                .filter(|v| v.is_finite())
                                 .unwrap_or(0.25)
-                                .max(0.01);
+                                .clamp(0.01, 1_024.0);
                             if let Some(last) = events.last_mut()
                                 && (last.start_beat - *beat).abs() < 1e-6
                             {
@@ -287,14 +294,21 @@ impl ProgramCompiler {
                             if matches!(receiver.kind, ExprKind::Block { .. }) {
                                 let _ = self.emit_playable(receiver, span, None);
                             } else if let TopVal::Event(map) = self.eval_top_value(receiver)? {
-                                let mut ev = self.event_map_to_materialized(&map);
-                                ev.start_beat = *beat;
-                                events.push(ev);
+                                for mut ev in self.event_map_to_materialized_list(&map) {
+                                    if events.len() >= MAX_ROUTINE_STEPS {
+                                        break;
+                                    }
+                                    ev.start_beat += *beat;
+                                    events.push(ev);
+                                }
                             } else if let Ok(spec) = self.compile_event_pattern(receiver, 0) {
                                 let target = spec.max_dur.unwrap_or(4.0);
                                 let (evs, _, _) =
                                     materialize_event_pattern_ex(&spec, target, &mut self.pat_rng);
                                 for mut ev in evs {
+                                    if events.len() >= MAX_ROUTINE_STEPS {
+                                        break;
+                                    }
                                     ev.start_beat += *beat;
                                     events.push(ev);
                                 }
@@ -305,6 +319,7 @@ impl ProgramCompiler {
                                 .first()
                                 .and_then(|a| self.eval_top_value(&a.value).ok())
                                 .and_then(|v| v.as_num())
+                                .filter(|v| v.is_finite())
                                 .unwrap_or(0.0)
                                 .max(0.0);
                             if let Some(b) = args.get(1)
@@ -338,21 +353,28 @@ impl ProgramCompiler {
                         }
                         "put" => {
                             if let (Some(idx_arg), Some(val_arg)) = (args.first(), args.get(1)) {
-                                let idx_num = self
-                                    .eval_top_value(&idx_arg.value)
-                                    .ok()
-                                    .and_then(|v| v.as_num());
+                                let idx_val = self.eval_top_value(&idx_arg.value)?;
                                 let v = self.eval_top_value(&val_arg.value)?;
+                                let val_weight = top_val_weight(&v);
+                                let val_depth = top_val_depth(&v);
                                 let slot = match &receiver.kind {
                                     ExprKind::Ident(n) => self.vars.get_mut(n),
                                     ExprKind::EnvVar(n) => self.env_vars.get_mut(n),
                                     _ => None,
                                 };
-                                if let (Some(TopVal::Array(arr)), Some(i)) = (slot, idx_num) {
-                                    let idx = i.max(0.0) as usize;
-                                    if idx < arr.len() {
-                                        arr[idx] = v;
-                                    }
+                                if let Some(TopVal::Array(arr)) = slot
+                                    && let Some(idx) = checked_array_index(&idx_val, arr.len())
+                                {
+                                    let cur_weight: usize = arr.iter().fold(1usize, |acc, item| {
+                                        acc.saturating_add(top_val_weight(item))
+                                    });
+                                    let old_weight = top_val_weight(&arr[idx]);
+                                    let new_weight = cur_weight
+                                        .saturating_sub(old_weight)
+                                        .saturating_add(val_weight);
+                                    Self::ensure_weight(new_weight, 1, span)?;
+                                    Self::ensure_depth(val_depth.saturating_add(1), span)?;
+                                    arr[idx] = v;
                                 }
                             }
                         }
@@ -370,8 +392,10 @@ impl ProgramCompiler {
                                 let mut i = 0;
                                 while i + 1 < args.len() {
                                     if let Some(k) = self.eval_sym_or_str(&args[i].value)
-                                        && let Some(val) =
-                                            self.eval_top_value(&args[i + 1].value)?.as_num()
+                                        && let Some(val) = self
+                                            .eval_top_value(&args[i + 1].value)?
+                                            .as_num()
+                                            .filter(|v| v.is_finite())
                                     {
                                         match k.as_str() {
                                             "freq" => {
@@ -380,9 +404,11 @@ impl ProgramCompiler {
                                                     crate::units::cps_midi(next_ev.freq_hz);
                                             }
                                             "midinote" => {
-                                                next_ev.midi_note = val;
-                                                next_ev.freq_hz =
-                                                    440.0 * libm::pow(2.0, (val - 69.0) / 12.0);
+                                                let midi = val.clamp(-24.0, 140.0);
+                                                next_ev.midi_note = midi;
+                                                next_ev.freq_hz = (440.0
+                                                    * libm::pow(2.0, (midi - 69.0) / 12.0))
+                                                .clamp(8.0, 20_000.0);
                                             }
                                             "amp" => {
                                                 next_ev.amp = val.max(0.0);
@@ -398,7 +424,7 @@ impl ProgramCompiler {
                                                     .find(|(ek, _)| ek == &k)
                                                 {
                                                     slot.1 = val;
-                                                } else {
+                                                } else if next_ev.extra_params.len() < 128 {
                                                     next_ev.extra_params.push((k, val));
                                                 }
                                             }
@@ -453,8 +479,12 @@ impl ProgramCompiler {
                                     osc_path: Some(path),
                                     ..MaterializedEvent::default()
                                 };
-                                for (i, a) in args.iter().skip(1).enumerate() {
-                                    if let Some(n) = self.eval_top_value(&a.value)?.as_num() {
+                                for (i, a) in args.iter().skip(1).take(128).enumerate() {
+                                    if let Some(n) = self
+                                        .eval_top_value(&a.value)?
+                                        .as_num()
+                                        .filter(|v| v.is_finite())
+                                    {
                                         ev.extra_params.push((format!("arg{i}"), n));
                                     }
                                 }
@@ -492,21 +522,25 @@ impl ProgramCompiler {
                                     };
                                     let mut i = 5;
                                     while i + 1 < msg_items.len() {
-                                        if let (TopVal::Sym(k) | TopVal::Str(k), Some(val)) =
-                                            (&msg_items[i], msg_items[i + 1].as_num())
-                                        {
+                                        if let (TopVal::Sym(k) | TopVal::Str(k), Some(val)) = (
+                                            &msg_items[i],
+                                            msg_items[i + 1].as_num().filter(|v| v.is_finite()),
+                                        ) {
                                             match k.as_str() {
                                                 "freq" => {
-                                                    ev.freq_hz = val;
+                                                    ev.freq_hz = val.clamp(8.0, 20_000.0);
                                                     ev.midi_note =
-                                                        crate::units::cps_midi(val.max(1.0));
+                                                        crate::units::cps_midi(ev.freq_hz);
                                                 }
                                                 "amp" => {
-                                                    ev.amp = val;
+                                                    ev.amp = val.max(0.0);
                                                     ev.explicit_amp = true;
                                                 }
-                                                "pan" => ev.pan = Some(val),
-                                                _ => ev.extra_params.push((k.clone(), val)),
+                                                "pan" => ev.pan = Some(val.clamp(-1.0, 1.0)),
+                                                _ if ev.extra_params.len() < 128 => {
+                                                    ev.extra_params.push((k.clone(), val));
+                                                }
+                                                _ => {}
                                             }
                                         }
                                         i += 2;
@@ -634,26 +668,34 @@ impl ProgramCompiler {
             ..MaterializedEvent::default()
         };
         for (k, v) in params {
+            if !v.is_finite() {
+                continue;
+            }
             match k.as_str() {
                 "freq" if v > 0.0 => {
-                    ev.freq_hz = v;
-                    ev.midi_note = crate::units::cps_midi(v);
+                    ev.freq_hz = v.clamp(8.0, 20_000.0);
+                    ev.midi_note = crate::units::cps_midi(ev.freq_hz);
+                    ev.explicit_pitch = true;
                 }
                 "midinote" => {
-                    ev.midi_note = v;
-                    ev.freq_hz = 440.0 * libm::pow(2.0, (v - 69.0) / 12.0);
+                    let midi = v.clamp(-24.0, 140.0);
+                    ev.midi_note = midi;
+                    ev.freq_hz =
+                        (440.0 * libm::pow(2.0, (midi - 69.0) / 12.0)).clamp(8.0, 20_000.0);
+                    ev.explicit_pitch = true;
                 }
                 "amp" => {
-                    ev.amp = v;
+                    ev.amp = v.max(0.0);
                     ev.explicit_amp = true;
                 }
                 "db" => {
-                    ev.amp = libm::pow(10.0, v / 20.0);
+                    ev.amp = libm::pow(10.0, v.clamp(-120.0, 24.0) / 20.0);
                     ev.explicit_amp = true;
                 }
-                "pan" => ev.pan = Some(v),
-                "sustain" | "legato" => ev.legato = Some(v),
-                _ => ev.extra_params.push((k, v)),
+                "pan" => ev.pan = Some(v.clamp(-1.0, 1.0)),
+                "sustain" | "legato" => ev.legato = Some(v.clamp(0.0, 64.0)),
+                _ if ev.extra_params.len() < 128 => ev.extra_params.push((k, v)),
+                _ => {}
             }
         }
         Ok(ev)
@@ -663,17 +705,21 @@ impl ProgramCompiler {
         &self,
         map: &HashMap<String, TopVal>,
     ) -> Vec<MaterializedEvent> {
-        let base = self.event_map_to_materialized(map);
         let pat_map: HashMap<String, PatVal> = map
             .iter()
             .map(|(k, v)| (k.clone(), top_val_to_pat_val(v.clone())))
             .collect();
+        let base = self.event_map_to_materialized_with_pat(map, &pat_map);
+        if base.is_rest {
+            return vec![base];
+        }
         let pitches = crate::pattern::resolve_event_pitches(&pat_map);
         let strum = map
             .get("strum")
             .and_then(TopVal::as_num)
+            .filter(|v| v.is_finite())
             .unwrap_or(0.0)
-            .max(0.0);
+            .clamp(0.0, 64.0);
         if pitches.len() <= 1 {
             let mut single = base;
             if let Some(&(hz, midi)) = pitches.first() {
@@ -684,6 +730,7 @@ impl ProgramCompiler {
         }
         pitches
             .into_iter()
+            .take(MAX_ROUTINE_STEPS)
             .enumerate()
             .map(|(i, (hz, midi))| {
                 let mut ev = base.clone();
@@ -695,9 +742,10 @@ impl ProgramCompiler {
             .collect()
     }
 
-    pub(super) fn event_map_to_materialized(
+    fn event_map_to_materialized_with_pat(
         &self,
         map: &HashMap<String, TopVal>,
+        pat_map: &HashMap<String, PatVal>,
     ) -> MaterializedEvent {
         let mut ev = MaterializedEvent::default();
         if let Some(inst) = map.get("instrument").and_then(TopVal::as_str_or_sym) {
@@ -706,24 +754,46 @@ impl ProgramCompiler {
         if let Some(t) = map.get("type").and_then(TopVal::as_str_or_sym) {
             ev.event_type = t.to_owned();
         }
-        if let Some(d) = map.get("dur").and_then(TopVal::as_num) {
-            ev.dur_beats = d.max(0.05);
+        if let Some(d) = map
+            .get("dur")
+            .and_then(TopVal::as_num)
+            .filter(|v| v.is_finite())
+        {
+            ev.dur_beats = d.clamp(0.05, 1_024.0);
         }
-        if let Some(a) = map.get("amp").and_then(TopVal::as_num) {
-            ev.amp = a;
-            ev.explicit_amp = true;
-        } else if let Some(db) = map.get("db").and_then(TopVal::as_num) {
-            ev.amp = libm::pow(10.0, db / 20.0);
-            ev.explicit_amp = true;
+        if ev.event_type == "rest"
+            || ["dur", "freq", "midinote", "note", "degree"]
+                .iter()
+                .any(|k| pat_map.get(*k).is_some_and(PatVal::is_rest))
+        {
+            ev.is_rest = true;
         }
-        if let Some(p) = map.get("pan").and_then(TopVal::as_num) {
-            ev.pan = Some(p);
-        }
-        let pat_map: HashMap<String, PatVal> = map
+        ev.explicit_pitch = ["freq", "midinote", "note", "degree"]
             .iter()
-            .map(|(k, v)| (k.clone(), top_val_to_pat_val(v.clone())))
-            .collect();
-        if let Some((hz, midi)) = crate::pattern::resolve_event_pitches(&pat_map)
+            .any(|k| pat_map.contains_key(*k));
+        if let Some(a) = map
+            .get("amp")
+            .and_then(TopVal::as_num)
+            .filter(|v| v.is_finite())
+        {
+            ev.amp = a.max(0.0);
+            ev.explicit_amp = true;
+        } else if let Some(db) = map
+            .get("db")
+            .and_then(TopVal::as_num)
+            .filter(|v| v.is_finite())
+        {
+            ev.amp = libm::pow(10.0, db.clamp(-120.0, 24.0) / 20.0);
+            ev.explicit_amp = true;
+        }
+        if let Some(p) = map
+            .get("pan")
+            .and_then(TopVal::as_num)
+            .filter(|v| v.is_finite())
+        {
+            ev.pan = Some(p.clamp(-1.0, 1.0));
+        }
+        if let Some((hz, midi)) = crate::pattern::resolve_event_pitches(pat_map)
             .into_iter()
             .next()
         {
@@ -756,10 +826,12 @@ impl ProgramCompiler {
             ) {
                 continue;
             }
-            if let Some(n) = v.as_num() {
+            if let Some(n) = v.as_num().filter(|v| v.is_finite()) {
                 ev.extra_params.push((k.clone(), n));
             }
         }
+        ev.extra_params.sort_by(|a, b| a.0.cmp(&b.0));
+        ev.extra_params.truncate(128);
         ev
     }
 }

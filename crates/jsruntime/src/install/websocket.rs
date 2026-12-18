@@ -52,6 +52,15 @@ pub(super) fn install<'js>(
     let func = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, addr: rquickjs::Value<'js>| -> NativeResult<'js> {
+            let effects = host_effect_boundary(&ctx)?;
+            let policy = effects.policy.get();
+            if !policy.allows(EffectPolicy::WEBSOCKET) {
+                return Err(throw_effect_policy(
+                    &ctx,
+                    &effects.refusal,
+                    policy.refusal("websocket() is not allowed outside score evaluation"),
+                ));
+            }
             let Some(text) = addr.as_string() else {
                 return Err(throw_type_error(
                     &ctx,
@@ -127,10 +136,17 @@ mod tests {
     fn non_ascii_urls_splitting_byte_five_return_type_error_without_panicking() {
         let rt = JsRuntime::new().expect("js runtime");
         let opts = rustel_transpiler::TranspileOptions::default();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
         for src in [r#"websocket("aaaaé")"#, r#"websocket("ééé")"#] {
             let err = rt
-                .evaluate_score(src, &opts)
-                .expect_err("non-ws url must fail");
+                .evaluate_score_with_effects_cancellable(
+                    src,
+                    &opts,
+                    std::time::Duration::from_secs(5),
+                    &cancelled,
+                )
+                .expect_err("non-ws url must fail")
+                .to_string();
             assert!(err.contains("ws://"), "unexpected error for {src}: {err}");
             rt.raise_caught_native_panic();
         }

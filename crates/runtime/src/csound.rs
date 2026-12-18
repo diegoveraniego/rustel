@@ -823,18 +823,22 @@ impl SampleLookup for Lookup<'_> {
     }
 
     #[cfg(feature = "supercollider")]
-    fn has_supercollider_synth(&self, name: &str) -> bool {
-        self.state.supercollider_state().snapshot().has_synth(name)
+    fn has_supercollider_synth(&self, name: &str, target_time: f64) -> bool {
+        self.state
+            .supercollider_state()
+            .registry_at(target_time)
+            .has_synth(name)
     }
 
     #[cfg(feature = "supercollider")]
     fn supercollider_consumed_controls(
         &self,
         value: &serde_json::Map<String, serde_json::Value>,
+        target_time: f64,
     ) -> rustel_voice::ScConsumedControls {
         self.state
             .supercollider_state()
-            .snapshot()
+            .registry_at(target_time)
             .synth_consumed_controls(value)
     }
 }
@@ -893,8 +897,19 @@ impl SampleLookup for ValidationLookup<'_> {
     }
 
     #[cfg(feature = "supercollider")]
-    fn has_supercollider_synth(&self, name: &str) -> bool {
-        self.staged_sc_synths.iter().any(|s| s == name) || self.inner.has_supercollider_synth(name)
+    fn has_supercollider_synth(&self, name: &str, target_time: f64) -> bool {
+        self.staged_sc_synths.iter().any(|s| s == name)
+            || self.inner.has_supercollider_synth(name, target_time)
+    }
+
+    #[cfg(feature = "supercollider")]
+    fn supercollider_consumed_controls(
+        &self,
+        value: &serde_json::Map<String, serde_json::Value>,
+        target_time: f64,
+    ) -> rustel_voice::ScConsumedControls {
+        self.inner
+            .supercollider_consumed_controls(value, target_time)
     }
 }
 

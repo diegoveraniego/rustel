@@ -3685,16 +3685,69 @@ pub(crate) fn query_stack_pure_flat_bars_sorted_onto(
                     max_abs_cycle.saturating_mul(16_384).saturating_add(65_536) < i32::MAX as u64;
                 let use_precut =
                     tbl.cut_bar_cycle_base.len() == tbl.bars.len() && cut_cycles && bounds_safe;
+                #[inline]
+                fn is_dyadic_denom(d: std::num::NonZeroU16) -> bool {
+                    let dv = d.get();
+                    dv <= 256 && dv.is_power_of_two()
+                }
+                #[inline]
+                fn is_dyadic_unit(n: u16, d: std::num::NonZeroU16) -> bool {
+                    is_dyadic_denom(d) && n <= d.get()
+                }
                 if tbl.equal_bars {
-                    count_t = (tbl.bars[lb - 1].atom_end - tbl.bars[fb].atom_start) as usize;
+                    let a0 = tbl.bars[fb].atom_start as usize;
+                    let a1 = tbl.bars[lb - 1].atom_end as usize;
+                    if a1 < a0 || a1 > tbl.atoms.len() {
+                        return false;
+                    }
+                    let mut prev_end = tbl.bars[fb].atom_start;
+                    for bar in &tbl.bars[fb..lb] {
+                        if bar.end_cycle.checked_sub(bar.start_cycle) != Some(1)
+                            || bar.atom_start != prev_end
+                            || bar.atom_end < bar.atom_start
+                        {
+                            return false;
+                        }
+                        prev_end = bar.atom_end;
+                    }
+                    if tbl.dyadic_256
+                        && tbl.atoms[a0..a1]
+                            .iter()
+                            .any(|s| !is_dyadic_unit(s.bn, s.bd) || !is_dyadic_unit(s.en, s.ed))
+                    {
+                        return false;
+                    }
+                    count_t = a1 - a0;
                 } else {
+                    let mut prev_bar_end = 0u32;
                     for (bi_rel, bar) in tbl.bars[fb..lb].iter().enumerate() {
+                        if bar.end_cycle <= bar.start_cycle
+                            || bar.start_cycle < prev_bar_end
+                            || bar.end_cycle <= rel_b
+                            || bar.start_cycle >= rel_e
+                            || bar.atom_end < bar.atom_start
+                            || (bar.atom_end as usize) > tbl.atoms.len()
+                        {
+                            return false;
+                        }
+                        prev_bar_end = bar.end_cycle;
                         if bar.atom_start == bar.atom_end {
                             continue;
                         }
                         let bar_len = (bar.atom_end - bar.atom_start) as usize;
                         if bar.end_cycle - bar.start_cycle == 1 {
-                            count_t += bar_len;
+                            let atoms = &tbl.atoms[bar.atom_start as usize..bar.atom_end as usize];
+                            if tbl.dyadic_256
+                                && atoms.iter().any(|s| {
+                                    !is_dyadic_unit(s.bn, s.bd) || !is_dyadic_unit(s.en, s.ed)
+                                })
+                            {
+                                return false;
+                            }
+                            let Some(updated) = count_t.checked_add(bar_len) else {
+                                return false;
+                            };
+                            count_t = updated;
                         } else {
                             let base = if use_precut {
                                 tbl.cut_bar_cycle_base[fb + bi_rel]
@@ -3704,17 +3757,57 @@ pub(crate) fn query_stack_pure_flat_bars_sorted_onto(
                             if base != u32::MAX {
                                 let base = base as usize;
                                 let span = (bar.end_cycle - bar.start_cycle) as usize;
-                                if base + span >= tbl.cut_cycle_starts.len() {
+                                if base
+                                    .checked_add(span)
+                                    .is_none_or(|end| end >= tbl.cut_cycle_starts.len())
+                                {
                                     return false;
                                 }
                                 let lo_rel = rel_b.saturating_sub(bar.start_cycle) as usize;
                                 let hi_rel = (rel_e.min(bar.end_cycle) - bar.start_cycle) as usize;
-                                let s0 = tbl.cut_cycle_starts[base + lo_rel];
-                                let s1 = tbl.cut_cycle_starts[base + hi_rel];
-                                if s1 < s0 || (s1 as usize) > tbl.cut_atoms.len() {
+                                let starts = &tbl.cut_cycle_starts[base + lo_rel..=base + hi_rel];
+                                let mut prev_s = starts[0];
+                                for &next_s in &starts[1..] {
+                                    if next_s < prev_s {
+                                        return false;
+                                    }
+                                    prev_s = next_s;
+                                }
+                                let s0 = starts[0] as usize;
+                                let s1 = prev_s as usize;
+                                if s1 > tbl.cut_atoms.len() {
                                     return false;
                                 }
-                                count_t += (s1 - s0) as usize;
+                                let Ok(shift32) = i32::try_from(shift) else {
+                                    return false;
+                                };
+                                for cs in &tbl.cut_atoms[s0..s1] {
+                                    if usize::from(cs.value) >= val_len
+                                        || cs.pbd.get() > 16_384
+                                        || cs.ped.get() > 16_384
+                                        || cs.wbd.get() > 16_384
+                                        || cs.wed.get() > 16_384
+                                        || cs.pbn > cs.pbd.get()
+                                        || cs.pen > cs.ped.get()
+                                        || shift32
+                                            .checked_mul(i32::from(cs.wbd.get()))
+                                            .and_then(|off| cs.wbn.checked_add(off))
+                                            .is_none()
+                                        || shift32
+                                            .checked_mul(i32::from(cs.wed.get()))
+                                            .and_then(|off| cs.wen.checked_add(off))
+                                            .is_none()
+                                        || (tbl.dyadic_256
+                                            && (!is_dyadic_unit(cs.pbn, cs.pbd)
+                                                || !is_dyadic_unit(cs.pen, cs.ped)))
+                                    {
+                                        return false;
+                                    }
+                                }
+                                let Some(updated) = count_t.checked_add(s1 - s0) else {
+                                    return false;
+                                };
+                                count_t = updated;
                             } else {
                                 if !cut_cycles || !bounds_safe || bar_len > MAX_MULTI_BAR_ATOMS {
                                     return false;
@@ -3723,7 +3816,12 @@ pub(crate) fn query_stack_pure_flat_bars_sorted_onto(
                                 let atoms =
                                     &tbl.atoms[bar.atom_start as usize..bar.atom_end as usize];
                                 for s in atoms {
-                                    if s.en == 0 || s.bd.get() > 16_384 || s.ed.get() > 16_384 {
+                                    if s.en == 0
+                                        || s.bd.get() > 16_384
+                                        || s.ed.get() > 16_384
+                                        || (tbl.dyadic_256
+                                            && (!is_dyadic_denom(s.bd) || !is_dyadic_denom(s.ed)))
+                                    {
                                         return false;
                                     }
                                     let bd = u32::from(s.bd.get());
@@ -3731,9 +3829,14 @@ pub(crate) fn query_stack_pure_flat_bars_sorted_onto(
                                     let a_c0 = bar.start_cycle + u32::from(s.bn) / bd;
                                     let a_c1 = bar.start_cycle + (u32::from(s.en) - 1) / ed;
                                     let lo_c = a_c0.max(rel_b);
-                                    let hi_c = (a_c1 + 1).min(rel_e);
+                                    let hi_c = (a_c1 + 1).min(rel_e).min(bar.end_cycle);
                                     if lo_c < hi_c {
-                                        count_t += (hi_c - lo_c) as usize;
+                                        let Some(updated) =
+                                            count_t.checked_add((hi_c - lo_c) as usize)
+                                        else {
+                                            return false;
+                                        };
+                                        count_t = updated;
                                     }
                                 }
                             }
@@ -3754,7 +3857,10 @@ pub(crate) fn query_stack_pure_flat_bars_sorted_onto(
                 let mut found = false;
                 for slot in &mut unique_ptrs[..n_unique] {
                     if slot.0 == lptr {
-                        slot.1 += count_t;
+                        let Some(updated) = slot.1.checked_add(count_t) else {
+                            return false;
+                        };
+                        slot.1 = updated;
                         found = true;
                         break;
                     }
@@ -3774,7 +3880,10 @@ pub(crate) fn query_stack_pure_flat_bars_sorted_onto(
                     layer_idx: own_li,
                     use_precut,
                 };
-                total_haps += count_t;
+                let Some(updated) = total_haps.checked_add(count_t) else {
+                    return false;
+                };
+                total_haps = updated;
                 nt += 1;
             }
             _ => return false,
@@ -4104,7 +4213,7 @@ pub(crate) fn query_stack_pure_flat_bars_sorted_onto(
                     let ci = base + (rel_c - bar.start_cycle) as usize;
                     let s0 = *t.tbl.cut_cycle_starts.get_unchecked(ci);
                     let s1 = *t.tbl.cut_cycle_starts.get_unchecked(ci + 1);
-                    if s0 == s1 {
+                    if s0 >= s1 {
                         continue;
                     }
                     let cs = *t.tbl.cut_atoms.get_unchecked(s0 as usize);
@@ -4275,7 +4384,7 @@ pub(crate) fn query_stack_pure_flat_bars_sorted_onto(
                                     break;
                                 }
                             }
-                            if head.cur == head.end {
+                            if head.cur >= head.end {
                                 for m in 0..ak - 1 {
                                     order[m] = order[m + 1];
                                 }
@@ -4330,7 +4439,7 @@ pub(crate) fn query_stack_pure_flat_bars_sorted_onto(
                             dst = dst.add(1);
                             emitted += 1;
                             head.cur += 1;
-                            if head.cur == head.end {
+                            if head.cur >= head.end {
                                 for m in 0..ak - 1 {
                                     order[m] = order[m + 1];
                                 }
@@ -4373,7 +4482,7 @@ pub(crate) fn query_stack_pure_flat_bars_sorted_onto(
                             dst = dst.add(1);
                             emitted += 1;
                             head.cur += 1;
-                            if head.cur == head.end {
+                            if head.cur >= head.end {
                                 for m in 0..ak - 1 {
                                     order[m] = order[m + 1];
                                 }
@@ -4441,7 +4550,7 @@ pub(crate) fn query_stack_pure_flat_bars_sorted_onto(
                                     break;
                                 }
                             }
-                            if head.cur == head.end {
+                            if head.cur >= head.end {
                                 for m in 0..ak - 1 {
                                     order[m] = order[m + 1];
                                 }
@@ -4481,7 +4590,7 @@ pub(crate) fn query_stack_pure_flat_bars_sorted_onto(
                             dst = dst.add(1);
                             emitted += 1;
                             head.cur += 1;
-                            if head.cur == head.end {
+                            if head.cur >= head.end {
                                 for m in 0..ak - 1 {
                                     order[m] = order[m + 1];
                                 }
@@ -4521,7 +4630,7 @@ pub(crate) fn query_stack_pure_flat_bars_sorted_onto(
                             dst = dst.add(1);
                             emitted += 1;
                             head.cur += 1;
-                            if head.cur == head.end {
+                            if head.cur >= head.end {
                                 for m in 0..ak - 1 {
                                     order[m] = order[m + 1];
                                 }
@@ -4912,11 +5021,13 @@ fn query_small_grids_kway_direct(
         }
         let track_has_cuts = cuts.len() != 0;
         let cut_base = if track_has_cuts {
-            if unroll_q != 1
+            if cut_step_len
+                .checked_add(active.len())
+                .is_none_or(|n| n > MAX_CUT_STEPS)
+                || unroll_q != 1
                 || ticks > 16_384
                 || sb.unsigned_abs() > 16_384
                 || se.unsigned_abs() > 16_384
-                || cut_step_len + active.len() > MAX_CUT_STEPS
             {
                 return false;
             }
@@ -4989,7 +5100,10 @@ fn query_small_grids_kway_direct(
         let (before_p0, loc_slot_base) = if can_inline_locs {
             (simple_before_p0.unwrap_or(0), u16::MAX)
         } else {
-            if complex_step_len + active.len() > MAX_COMPLEX_STEPS {
+            if complex_step_len
+                .checked_add(active.len())
+                .is_none_or(|n| n > MAX_COMPLEX_STEPS)
+            {
                 return false;
             }
             let base = complex_step_len;
@@ -5043,12 +5157,21 @@ fn query_small_grids_kway_direct(
             u8::MAX
         };
         let n_reps = usize::from(end_rep - start_rep);
-        let track_super_haps = active.len() * n_reps * usize::from(unroll_q);
+        let Some(track_super_haps) = active
+            .len()
+            .checked_mul(n_reps)
+            .and_then(|n| n.checked_mul(usize::from(unroll_q)))
+        else {
+            return false;
+        };
         let lptr = own_layers.raw_ptr();
         let mut found = false;
         for slot in &mut unique_ptrs[..n_unique] {
             if slot.0 == lptr {
-                slot.1 += track_super_haps;
+                let Some(updated) = slot.1.checked_add(track_super_haps) else {
+                    return false;
+                };
+                slot.1 = updated;
                 found = true;
                 break;
             }
@@ -5076,14 +5199,25 @@ fn query_small_grids_kway_direct(
             layer_idx: own_li,
             ord: active_k as u8,
         };
-        period_haps += track_super_haps;
+        let Some(updated) = period_haps.checked_add(track_super_haps) else {
+            return false;
+        };
+        period_haps = updated;
         active_k += 1;
     }
 
     if period_haps == 0 {
         return true;
     }
-    let total_haps = period_haps * n_periods;
+    let Some(total_haps) = period_haps.checked_mul(n_periods) else {
+        return false;
+    };
+    for slot in &mut unique_ptrs[..n_unique] {
+        let Some(total_cnt) = slot.1.checked_mul(n_periods) else {
+            return false;
+        };
+        slot.1 = total_cnt;
+    }
     if !thread.charge(total_haps) {
         return true;
     }
@@ -5350,7 +5484,7 @@ fn query_small_grids_kway_direct(
         // SAFETY: `ptr` is live via `tracks` and the infallible write block
         // below transfers every pre-bumped reference into `out`.
         unsafe {
-            SharedLayers::add_strong_raw(ptr, cnt * n_periods);
+            SharedLayers::add_strong_raw(ptr, cnt);
         }
     }
     // SAFETY: `out` has reserved `total_haps` slots past `from`; all step
@@ -8723,5 +8857,148 @@ mod sorted_fast_path_tests {
             !hit,
             "multi-cycle bar exceeding MAX_MULTI_BAR_ATOMS must decline flat_bars fast path"
         );
+    }
+
+    #[test]
+    fn flat_bars_fast_path_rejects_invalid_precut_and_dyadic_tables() {
+        let vals: Arc<[Value]> = Arc::from([Value::F64(1.0)]);
+        let make = |source: TestFlatSource| {
+            named_n_cut(
+                sequence_of_sourced(SourcedLayer {
+                    period: Fraction::int(i128::from(source.total_cycles)),
+                    values: Arc::clone(&vals),
+                    in_cycles: false,
+                    steps: Arc::new(source),
+                })
+                .unwrap(),
+            )
+        };
+        let valid_cut = cut_step(0, 1, 1, 1, 0, 1, 2, 1, 0, true);
+        let base_bar = || FlatBarSpan {
+            start_cycle: 0,
+            end_cycle: 2,
+            atom_start: 0,
+            atom_end: 1,
+        };
+
+        let cases = [
+            (
+                "non-monotonic cut_cycle_starts",
+                TestFlatSource {
+                    total_cycles: 2,
+                    equal_bars: false,
+                    dyadic_256: true,
+                    has_crossing_cuts: true,
+                    bars: vec![base_bar()],
+                    atoms: vec![flat_step(0, 1, 2, 1, 0)],
+                    cut_bar_cycle_base: vec![0],
+                    cut_cycle_starts: vec![0, 5, 1],
+                    cut_atoms: vec![valid_cut],
+                },
+                0,
+                2,
+            ),
+            (
+                "overflowing cut_bar_cycle_base",
+                TestFlatSource {
+                    total_cycles: 2,
+                    equal_bars: false,
+                    dyadic_256: true,
+                    has_crossing_cuts: true,
+                    bars: vec![base_bar()],
+                    atoms: vec![flat_step(0, 1, 2, 1, 0)],
+                    cut_bar_cycle_base: vec![u32::MAX - 1],
+                    cut_cycle_starts: vec![0, 1, 1],
+                    cut_atoms: vec![valid_cut],
+                },
+                0,
+                2,
+            ),
+            (
+                "out-of-range CutFlatStep value",
+                TestFlatSource {
+                    total_cycles: 2,
+                    equal_bars: false,
+                    dyadic_256: true,
+                    has_crossing_cuts: true,
+                    bars: vec![base_bar()],
+                    atoms: vec![flat_step(0, 1, 2, 1, 0)],
+                    cut_bar_cycle_base: vec![0],
+                    cut_cycle_starts: vec![0, 1, 1],
+                    cut_atoms: vec![CutFlatStep {
+                        value: 1,
+                        ..valid_cut
+                    }],
+                },
+                0,
+                2,
+            ),
+            (
+                "overflowing CutFlatStep whole numerator with shift",
+                TestFlatSource {
+                    total_cycles: 2,
+                    equal_bars: false,
+                    dyadic_256: false,
+                    has_crossing_cuts: true,
+                    bars: vec![base_bar()],
+                    atoms: vec![flat_step(0, 1, 2, 1, 0)],
+                    cut_bar_cycle_base: vec![0],
+                    cut_cycle_starts: vec![0, 1, 1],
+                    cut_atoms: vec![CutFlatStep {
+                        wbn: i32::MAX,
+                        ..valid_cut
+                    }],
+                },
+                2,
+                4,
+            ),
+            (
+                "dyadic_256 denominator above 256",
+                TestFlatSource {
+                    total_cycles: 2,
+                    equal_bars: false,
+                    dyadic_256: true,
+                    has_crossing_cuts: true,
+                    bars: vec![base_bar()],
+                    atoms: vec![flat_step(0, 1, 2, 1, 0)],
+                    cut_bar_cycle_base: vec![0],
+                    cut_cycle_starts: vec![0, 1, 1],
+                    cut_atoms: vec![CutFlatStep {
+                        pbd: nz16(512),
+                        ..valid_cut
+                    }],
+                },
+                0,
+                2,
+            ),
+            (
+                "dyadic_256 non-power-of-two single-cycle denominator",
+                TestFlatSource {
+                    total_cycles: 1,
+                    equal_bars: true,
+                    dyadic_256: true,
+                    has_crossing_cuts: false,
+                    bars: vec![FlatBarSpan {
+                        start_cycle: 0,
+                        end_cycle: 1,
+                        atom_start: 0,
+                        atom_end: 1,
+                    }],
+                    atoms: vec![flat_step(1, 3, 2, 3, 0)],
+                    cut_bar_cycle_base: vec![],
+                    cut_cycle_starts: vec![],
+                    cut_atoms: vec![],
+                },
+                0,
+                1,
+            ),
+        ];
+
+        for (label, source, b, e) in cases {
+            let p = make(source);
+            let (hit, out) = run_flat_bars_fast(&[p.clone(), p], b, e);
+            assert!(!hit, "{label}: fast path must reject invalid table");
+            assert!(out.is_empty(), "{label}: rejected call must emit nothing");
+        }
     }
 }

@@ -25,13 +25,21 @@ const RUSTEL_ONLY_HOST_NAMES: &[&str] = &[
     "vsti",
     // Native Csound integration (unavailable on the Strudel web page)
     "loadCSound",
+    "loadCsound",
+    "loadcsound",
     "loadOrc",
     "csound",
     "csoundm",
+    // Native SuperCollider integration
+    "supercollider",
+    "scd",
+    "loadSuperCollider",
+    "scsynth",
     // Native broker and controller I/O. The Strudel web page that shared
     // sessions use loads `@strudel/serial`, so `serial` is not on this list.
     "mqtt",
     "gamepad",
+    "websocket",
     // Native voice brickwall limiter
     "limit",
     "limitchar",

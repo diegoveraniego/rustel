@@ -77,7 +77,6 @@ pub const METHOD_NAMES: &[&str] = &[
     "xset",
     "fin",
     "finDur",
-    "do",
 ];
 
 /// SuperCollider class/UGen names recognized by Studio syntax highlighting.
@@ -485,6 +484,18 @@ pub const UGEN_NAMES: &[&str] = &[
     "Plambda",
     "Plet",
     "Pget",
+    "BiPanB2",
+    "Dbufrd",
+    "DecodeB2",
+    "LeastChange",
+    "ModDif",
+    "MostChange",
+    "PanB2",
+    "Poll",
+    "SelectXFocus",
+    "SendTrig",
+    "SplayZ",
+    "Vibrato",
 ];
 
 /// Entry-point reference entries installed on the Strudel score surface (`scd` / `supercollider` / `sclang`).

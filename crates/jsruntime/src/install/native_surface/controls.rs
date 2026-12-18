@@ -44,7 +44,17 @@ pub(super) fn distort_free<'js>(
     args: rquickjs::function::Rest<rquickjs::Value<'js>>,
     algorithm: &'static str,
 ) -> NativeResult<'js> {
-    let (piped, args) = super::piped(&args.0);
+    let (piped, args) = if args.0.len() >= 3
+        || (args.0.len() == 2
+            && args
+                .0
+                .last()
+                .map_or(Ok(false), super::super::mondo::holds_controls)?)
+    {
+        super::piped(&args.0)
+    } else {
+        (None, args.0.as_slice())
+    };
     let (receiver, mut sidecars) = match piped {
         Some((pattern, sidecar)) => (pattern, vec![sidecar]),
         None => (

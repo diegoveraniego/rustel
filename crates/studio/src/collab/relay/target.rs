@@ -108,7 +108,7 @@ impl fmt::Display for ParseTargetError {
             Self::Empty => write!(f, "enter a session name or link"),
             Self::InvalidRoom(room) => write!(
                 f,
-                "invalid session name '{room}' (use letters, digits, '-' or '_')"
+                "invalid session name '{room}' (use letters, digits, '-', '_' or '.')"
             ),
             Self::InvalidUrl(err) => write!(f, "invalid session link: {err}"),
             Self::UnsupportedScheme(scheme) => {
@@ -141,10 +141,12 @@ pub fn parse_target(server: &str, raw: &str) -> Result<RelayTarget, ParseTargetE
 
     // Support shorthand `flok.cc/s/my-jam` without explicit scheme.
     if trimmed.contains('/') {
-        let with_scheme = if trimmed.starts_with("localhost")
-            || trimmed.starts_with("127.0.0.1")
-            || trimmed.starts_with("[::1]")
-        {
+        let authority = trimmed.split('/').next().unwrap_or(trimmed);
+        let is_loopback = matches!(authority, "localhost" | "127.0.0.1" | "[::1]")
+            || authority.starts_with("localhost:")
+            || authority.starts_with("127.0.0.1:")
+            || authority.starts_with("[::1]:");
+        let with_scheme = if is_loopback {
             format!("http://{trimmed}")
         } else {
             format!("https://{trimmed}")

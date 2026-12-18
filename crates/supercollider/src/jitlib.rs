@@ -11,8 +11,16 @@ use crate::ugen::SynthGraph;
 
 /// Maximum distinct `Ndef` proxies tracked per `.scd` score.
 const MAX_NDEFS: usize = 64;
+/// Maximum `\filter` slots per `Ndef` proxy.
+const MAX_NDEF_FILTERS: usize = 16;
+/// Maximum stored parameters per `Ndef` proxy.
+const MAX_NDEF_PARAMS: usize = 128;
+/// Maximum entries stored in JITLib pattern registries (`Pdef`, `Tdef`, `Pdefn`).
+pub(crate) const MAX_JIT_ENTRIES: usize = 128;
+/// Maximum `MIDIdef` or `OSCdef` registrations tracked per score.
+pub(crate) const MAX_BRIDGE_DEFS: usize = 64;
 /// Base execution order for `Ndef` nodes so they never collide with `ServerState` tree orders.
-const NDEF_ORDER_BASE: i32 = 20_000;
+pub(crate) const NDEF_ORDER_BASE: i32 = 20_000;
 
 /// One `Ndef(\name)` proxy slot supporting live `fadeTime` crossfading,
 /// indexed `\filter -> { |in| ... }` chains, and `<>>` audio-bus routing.
@@ -53,7 +61,7 @@ impl NdefEntry {
     pub fn set_filter(&mut self, slot: usize, graph: SynthGraph) {
         if let Some(existing) = self.filters.iter_mut().find(|(s, _)| *s == slot) {
             existing.1 = graph;
-        } else {
+        } else if self.filters.len() < MAX_NDEF_FILTERS {
             self.filters.push((slot, graph));
             self.filters.sort_by_key(|(s, _)| *s);
         }
@@ -67,7 +75,7 @@ impl NdefEntry {
         for (key, value) in updates {
             if let Some(existing) = self.params.iter_mut().find(|(k, _)| k == key) {
                 existing.1 = *value;
-            } else {
+            } else if self.params.len() < MAX_NDEF_PARAMS {
                 self.params.push((key.clone(), *value));
             }
         }

@@ -10,27 +10,68 @@ impl ProgramCompiler {
             ExprKind::String(s) => Ok(TopVal::Str(s.clone())),
             ExprKind::Nil => Ok(TopVal::Nil),
             ExprKind::Inf => Ok(TopVal::Num(f64::INFINITY)),
-            ExprKind::Ident(name) => Ok(self.vars.get(name).cloned().unwrap_or_else(|| {
-                if name == "pi" {
-                    TopVal::Num(std::f64::consts::PI)
+            ExprKind::Ident(name) => {
+                if let Some(val) = self.vars.get(name) {
+                    let w = top_val_weight(val);
+                    if w > 1 {
+                        self.charge_value_budget(w, expr.span)?;
+                    }
+                    Ok(self.vars[name].clone())
+                } else if name == "pi" {
+                    Ok(TopVal::Num(std::f64::consts::PI))
                 } else {
-                    TopVal::Expr(expr.clone())
+                    Ok(TopVal::Expr(expr.clone()))
                 }
-            })),
-            ExprKind::EnvVar(name) => Ok(self
-                .env_vars
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| TopVal::Expr(expr.clone()))),
-            ExprKind::Block { params, body } => Ok(TopVal::Closure {
-                params: Arc::from(params.as_slice()),
-                body: Arc::from(body.as_slice()),
-                env: Arc::new(self.vars.clone()),
-            }),
+            }
+            ExprKind::EnvVar(name) => {
+                if let Some(val) = self.env_vars.get(name) {
+                    let w = top_val_weight(val);
+                    if w > 1 {
+                        self.charge_value_budget(w, expr.span)?;
+                    }
+                    Ok(self.env_vars[name].clone())
+                } else {
+                    Ok(TopVal::Expr(expr.clone()))
+                }
+            }
+            ExprKind::Block { params, body } => {
+                let mut free: Vec<String> = collect_free_vars(params, body).into_iter().collect();
+                free.sort();
+                let mut captured = HashMap::new();
+                let mut env_weight = 1usize;
+                let mut max_depth = 0usize;
+                for name in free {
+                    if let Some(val) = self.vars.get(&name) {
+                        let w = top_val_weight(val);
+                        let d = top_val_depth(val);
+                        Self::ensure_depth(d.saturating_add(1), expr.span)?;
+                        env_weight = env_weight.saturating_add(1).saturating_add(w);
+                        Self::ensure_weight(env_weight, 1, expr.span)?;
+                        max_depth = max_depth.max(d);
+                        captured.insert(name, val.clone());
+                    }
+                }
+                let _ = max_depth;
+                if env_weight > 1 {
+                    self.charge_value_budget(env_weight, expr.span)?;
+                }
+                Ok(TopVal::Closure {
+                    params: Arc::from(params.as_slice()),
+                    body: Arc::from(body.as_slice()),
+                    env: Arc::new(captured),
+                })
+            }
             ExprKind::Event(entries) => {
                 let mut map = HashMap::with_capacity(entries.len());
+                let mut weight = 1usize;
                 for (k, v_expr) in entries {
-                    map.insert(k.clone(), self.eval_top_value(v_expr)?);
+                    let val = self.eval_top_value(v_expr)?;
+                    Self::ensure_depth(top_val_depth(&val).saturating_add(1), expr.span)?;
+                    weight = weight
+                        .saturating_add(1 + k.len() / 64)
+                        .saturating_add(top_val_weight(&val));
+                    Self::ensure_weight(weight, 1, expr.span)?;
+                    map.insert(k.clone(), val);
                 }
                 Ok(TopVal::Event(map))
             }
@@ -39,13 +80,9 @@ impl ProgramCompiler {
                 let mut weight = 1usize;
                 for item in items {
                     let val = self.eval_top_value(item)?;
+                    Self::ensure_depth(top_val_depth(&val).saturating_add(1), expr.span)?;
                     weight = weight.saturating_add(top_val_weight(&val));
-                    if weight > MAX_EVAL_VALUES {
-                        return Err(Diagnostic {
-                            message: "supercollider: expression value limit exceeded".to_owned(),
-                            offset: Some(expr.span.start),
-                        });
-                    }
+                    Self::ensure_weight(weight, 1, expr.span)?;
                     out.push(val);
                 }
                 Ok(TopVal::Array(out))
@@ -69,7 +106,8 @@ impl ProgramCompiler {
             }
             ExprKind::ListComp { body, clauses } => {
                 let mut out = Vec::new();
-                self.eval_list_comp_top(body, clauses, 0, &mut out, expr.span)?;
+                let mut weight = 1usize;
+                self.eval_list_comp_top(body, clauses, 0, &mut out, &mut weight, expr.span)?;
                 Ok(TopVal::Array(out))
             }
             ExprKind::Group(stmts) if stmts.len() == 1 => match &stmts[0] {
@@ -88,6 +126,20 @@ impl ProgramCompiler {
             }
             ExprKind::Binary { op, left, right } => {
                 let l = self.eval_top_value(left)?;
+                if *op == BinOp::CoalesceCall {
+                    if !matches!(l, TopVal::Nil | TopVal::Expr(_)) {
+                        return Ok(l);
+                    }
+                    if matches!(right.kind, ExprKind::Block { .. }) {
+                        return self.eval_block_or_value(right);
+                    }
+                    return match self.eval_top_value(right)? {
+                        TopVal::Closure { params, body, env } => {
+                            self.invoke_closure(&params, &body, &env, Vec::new(), expr.span)
+                        }
+                        other => Ok(other),
+                    };
+                }
                 let r = self.eval_top_value(right)?;
                 let stream_op = match op {
                     BinOp::Add => Some(StreamBinOp::Add),
@@ -112,11 +164,13 @@ impl ProgramCompiler {
                         TopVal::ValueStream(vs) => *vs,
                         other => ValueStream::Const(top_val_to_pat_val(other)),
                     };
-                    return Ok(TopVal::ValueStream(Box::new(ValueStream::Binary {
+                    let combined = ValueStream::Binary {
                         op: pat_op,
                         left: Box::new(ls),
                         right: Box::new(rs),
-                    })));
+                    };
+                    Self::ensure_stream(&combined, expr.span)?;
+                    return Ok(TopVal::ValueStream(Box::new(combined)));
                 }
                 eval_top_binary(*op, l, r, expr)
             }
@@ -145,16 +199,34 @@ impl ProgramCompiler {
                         expr.span,
                     )?;
                     let mut out = Vec::new();
+                    let mut total_weight = 1usize;
+                    let extra_depth = if *adverb == 't' { 2 } else { 1 };
                     for a in &l_items {
                         if *adverb == 't' {
                             let mut row = Vec::with_capacity(r_items.len());
+                            total_weight = total_weight.saturating_add(1);
+                            Self::ensure_weight(total_weight, 1, expr.span)?;
                             for b in &r_items {
-                                row.push(eval_top_binary(*op, a.clone(), b.clone(), expr)?);
+                                let cell = eval_top_binary(*op, a.clone(), b.clone(), expr)?;
+                                Self::ensure_depth(
+                                    top_val_depth(&cell).saturating_add(extra_depth),
+                                    expr.span,
+                                )?;
+                                total_weight = total_weight.saturating_add(top_val_weight(&cell));
+                                Self::ensure_weight(total_weight, 1, expr.span)?;
+                                row.push(cell);
                             }
                             out.push(TopVal::Array(row));
                         } else {
                             for b in &r_items {
-                                out.push(eval_top_binary(*op, a.clone(), b.clone(), expr)?);
+                                let cell = eval_top_binary(*op, a.clone(), b.clone(), expr)?;
+                                Self::ensure_depth(
+                                    top_val_depth(&cell).saturating_add(extra_depth),
+                                    expr.span,
+                                )?;
+                                total_weight = total_weight.saturating_add(top_val_weight(&cell));
+                                Self::ensure_weight(total_weight, 1, expr.span)?;
+                                out.push(cell);
                             }
                         }
                     }
@@ -169,7 +241,7 @@ impl ProgramCompiler {
                 args,
             } => {
                 if matches!(method.as_str(), "value" | "valueArray") {
-                    self.eval_value_method(receiver, args, expr)
+                    self.eval_value_method(receiver, args, method == "valueArray", expr)
                 } else {
                     self.eval_top_method_value(receiver, method, args, expr)
                 }
@@ -181,23 +253,25 @@ impl ProgramCompiler {
                     TopVal::Array(items) => match idx_val {
                         TopVal::Array(indices) => {
                             let mut out = Vec::with_capacity(indices.len());
-                            for iv in indices {
-                                if let Some(n) = iv.as_num() {
-                                    let i = n.floor() as isize;
-                                    if i >= 0 && (i as usize) < items.len() {
-                                        out.push(items[i as usize].clone());
-                                    }
+                            let mut weight = 1usize;
+                            for iv in &indices {
+                                if let Some(i) = checked_array_index(iv, items.len()) {
+                                    let w = top_val_weight(&items[i]);
+                                    weight = weight.saturating_add(w);
+                                    Self::ensure_weight(weight, 1, expr.span)?;
+                                    out.push(items[i].clone());
                                 }
                             }
                             Ok(TopVal::Array(out))
                         }
-                        other => {
-                            let idx = other.as_num().unwrap_or(0.0).max(0.0) as usize;
-                            Ok(items.get(idx).cloned().unwrap_or(TopVal::Nil))
-                        }
+                        other => Ok(checked_array_index(&other, items.len())
+                            .map(|idx| items[idx].clone())
+                            .unwrap_or(TopVal::Nil)),
                     },
                     TopVal::Event(map) => {
-                        if let Some(key) = self.eval_sym_or_str(index) {
+                        if let Some(key) = idx_val.as_str_or_sym() {
+                            Ok(map.get(key).cloned().unwrap_or(TopVal::Nil))
+                        } else if let Some(key) = self.eval_sym_or_str(index) {
                             Ok(map.get(&key).cloned().unwrap_or(TopVal::Nil))
                         } else {
                             Ok(TopVal::Nil)
@@ -216,14 +290,25 @@ impl ProgramCompiler {
         clauses: &[CompClause],
         idx: usize,
         out: &mut Vec<TopVal>,
+        weight: &mut usize,
         span: Span,
     ) -> Result<(), Diagnostic> {
+        if idx >= MAX_CALL_DEPTH {
+            return Err(Diagnostic {
+                message: "supercollider: list comprehension depth limit exceeded".to_owned(),
+                offset: Some(span.start),
+            });
+        }
         if out.len() >= 256 {
             return Ok(());
         }
         let Some(clause) = clauses.get(idx) else {
             self.bump_step(span)?;
-            out.push(self.eval_top_value(body)?);
+            let val = self.eval_top_value(body)?;
+            Self::ensure_depth(top_val_depth(&val).saturating_add(1), span)?;
+            *weight = weight.saturating_add(top_val_weight(&val));
+            Self::ensure_weight(*weight, 1, span)?;
+            out.push(val);
             return Ok(());
         };
         match clause {
@@ -237,7 +322,7 @@ impl ProgramCompiler {
                         break;
                     }
                     let saved = self.vars.insert(name.clone(), item);
-                    let res = self.eval_list_comp_top(body, clauses, idx + 1, out, span);
+                    let res = self.eval_list_comp_top(body, clauses, idx + 1, out, weight, span);
                     match saved {
                         Some(prev) => {
                             self.vars.insert(name.clone(), prev);
@@ -252,14 +337,14 @@ impl ProgramCompiler {
             }
             CompClause::Guard(cond) => {
                 if self.eval_top_value(cond)?.as_bool() {
-                    self.eval_list_comp_top(body, clauses, idx + 1, out, span)?;
+                    self.eval_list_comp_top(body, clauses, idx + 1, out, weight, span)?;
                 }
                 Ok(())
             }
             CompClause::Let { name, value } => {
                 let v = self.eval_top_value(value)?;
                 let saved = self.vars.insert(name.clone(), v);
-                let res = self.eval_list_comp_top(body, clauses, idx + 1, out, span);
+                let res = self.eval_list_comp_top(body, clauses, idx + 1, out, weight, span);
                 match saved {
                     Some(prev) => {
                         self.vars.insert(name.clone(), prev);
@@ -273,6 +358,73 @@ impl ProgramCompiler {
         }
     }
 
+    fn eval_bound_call_args(
+        &mut self,
+        args: &[Arg],
+        unpack_array: bool,
+    ) -> Result<Vec<TopVal>, Diagnostic> {
+        if unpack_array && args.len() == 1 {
+            return match self.eval_top_value(&args[0].value)? {
+                TopVal::Array(items) => Ok(items),
+                other => Ok(vec![other]),
+            };
+        }
+        let mut bound = Vec::with_capacity(args.len());
+        for a in args {
+            bound.push(self.eval_top_value(&a.value)?);
+        }
+        Ok(bound)
+    }
+
+    fn invoke_closure(
+        &mut self,
+        params: &[Param],
+        body: &[Stmt],
+        env: &HashMap<String, TopVal>,
+        bound: Vec<TopVal>,
+        span: Span,
+    ) -> Result<TopVal, Diagnostic> {
+        let mut saved: Vec<(String, Option<TopVal>)> = Vec::with_capacity(env.len());
+        for (k, v) in env {
+            // Preserve forward-declared recursive bindings (`var f; f = { f.value }`)
+            // where the capture snapshot saw `nil` before assignment of the closure.
+            if matches!(v, TopVal::Nil) && matches!(self.vars.get(k), Some(TopVal::Closure { .. }))
+            {
+                continue;
+            }
+            let w = top_val_weight(v);
+            if w > 1
+                && let Err(err) = self.charge_value_budget(w, span)
+            {
+                for (sk, sprev) in saved.into_iter().rev() {
+                    match sprev {
+                        Some(old) => {
+                            self.vars.insert(sk, old);
+                        }
+                        None => {
+                            self.vars.remove(&sk);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+            let prev = self.vars.insert(k.clone(), v.clone());
+            saved.push((k.clone(), prev));
+        }
+        let res = self.call_block(params, body, bound, span);
+        for (k, prev) in saved.into_iter().rev() {
+            match prev {
+                Some(old) => {
+                    self.vars.insert(k, old);
+                }
+                None => {
+                    self.vars.remove(&k);
+                }
+            }
+        }
+        res
+    }
+
     /// Fast, small-frame dispatcher for `.value` / `.valueArray` so recursive
     /// closure calls do not push the large `eval_top_method_value` frame per level.
     #[inline(never)]
@@ -280,40 +432,37 @@ impl ProgramCompiler {
         &mut self,
         receiver: &Expr,
         args: &[Arg],
+        unpack_array: bool,
         orig: &Expr,
     ) -> Result<TopVal, Diagnostic> {
+        if let ExprKind::Block { params, body } = &receiver.kind {
+            let bound = self.eval_bound_call_args(args, unpack_array)?;
+            return self.call_block(params, body, bound, orig.span);
+        }
         let recv_val = self.eval_top_value(receiver)?;
         match recv_val {
             TopVal::Expr(expr) => {
                 if let ExprKind::Block { params, body } = &expr.kind {
-                    let mut bound = Vec::with_capacity(args.len());
-                    for a in args {
-                        bound.push(self.eval_top_value(&a.value)?);
-                    }
+                    let bound = self.eval_bound_call_args(args, unpack_array)?;
                     self.call_block(params, body, bound, orig.span)
                 } else {
-                    self.eval_top_value(&expr)
+                    if self.call_depth >= MAX_CALL_DEPTH {
+                        return Err(Diagnostic {
+                            message: "supercollider: call depth limit exceeded".to_owned(),
+                            offset: Some(orig.span.start),
+                        });
+                    }
+                    self.call_depth += 1;
+                    let res = self.eval_top_value(&expr);
+                    self.call_depth -= 1;
+                    res
                 }
             }
             TopVal::Closure { params, body, env } => {
-                let mut bound = Vec::with_capacity(args.len());
-                for a in args {
-                    bound.push(self.eval_top_value(&a.value)?);
-                }
-                let mut injected: Vec<String> = Vec::new();
-                for (k, v) in env.iter() {
-                    if !self.vars.contains_key(k) {
-                        self.vars.insert(k.clone(), v.clone());
-                        injected.push(k.clone());
-                    }
-                }
-                let res = self.call_block(&params, &body, bound, orig.span);
-                for k in injected {
-                    self.vars.remove(&k);
-                }
-                res
+                let bound = self.eval_bound_call_args(args, unpack_array)?;
+                self.invoke_closure(&params, &body, &env, bound, orig.span)
             }
-            _ => Ok(TopVal::Expr(orig.clone())),
+            other => Ok(other),
         }
     }
 
@@ -420,17 +569,48 @@ impl ProgramCompiler {
         &mut self,
         body: &[Stmt],
     ) -> Result<TopVal, Diagnostic> {
-        let mut last = TopVal::Nil;
+        // Save any caller bindings shadowed by `var` declarations inside `body` so
+        // block-local declarations do not leak or overwrite caller variables on exit.
+        let mut declared: HashSet<String> = HashSet::new();
+        let mut saved_locals: Vec<(String, Option<TopVal>)> = Vec::new();
+        let mut res = Ok(TopVal::Nil);
         for (i, s) in body.iter().enumerate() {
             let is_last = i + 1 == body.len();
+            if let Stmt::VarDecl { bindings, .. } = s {
+                for (name, init) in bindings {
+                    let val = match init {
+                        Some(expr) => match self.eval_top_value(expr) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                res = Err(err);
+                                break;
+                            }
+                        },
+                        None => TopVal::Nil,
+                    };
+                    let prev = self.vars.insert(name.clone(), val);
+                    if declared.insert(name.clone()) {
+                        saved_locals.push((name.clone(), prev));
+                    }
+                }
+                if res.is_err() {
+                    break;
+                }
+                if is_last {
+                    res = Ok(TopVal::Nil);
+                }
+                continue;
+            }
             if !is_last {
-                self.eval_top_stmt(s)?;
+                if let Err(err) = self.eval_top_stmt(s) {
+                    res = Err(err);
+                    break;
+                }
                 continue;
             }
             match s {
                 Stmt::VarDecl { .. } => {
-                    self.eval_top_stmt(s)?;
-                    last = TopVal::Nil;
+                    res = self.eval_top_stmt(s).map(|()| TopVal::Nil);
                 }
                 Stmt::Expr(e) => match &e.kind {
                     ExprKind::Assign { .. }
@@ -438,8 +618,7 @@ impl ProgramCompiler {
                         op: BinOp::ProxyChain,
                         ..
                     } => {
-                        self.eval_top_expr(e)?;
-                        last = TopVal::Nil;
+                        res = self.eval_top_expr(e).map(|()| TopVal::Nil);
                     }
                     ExprKind::MethodCall { method, .. }
                         if matches!(
@@ -458,16 +637,25 @@ impl ProgramCompiler {
                                 | "do"
                         ) =>
                     {
-                        self.eval_top_expr(e)?;
-                        last = TopVal::Nil;
+                        res = self.eval_top_expr(e).map(|()| TopVal::Nil);
                     }
                     _ => {
-                        last = self.eval_top_value(e)?;
+                        res = self.eval_top_value(e);
                     }
                 },
             }
         }
-        Ok(last)
+        for (name, prev) in saved_locals.into_iter().rev() {
+            match prev {
+                Some(v) => {
+                    self.vars.insert(name, v);
+                }
+                None => {
+                    self.vars.remove(&name);
+                }
+            }
+        }
+        res
     }
 
     pub(super) fn exec_block_as_stmts(&mut self, expr: &Expr) -> Result<(), Diagnostic> {

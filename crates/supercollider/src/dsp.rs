@@ -23,12 +23,23 @@ static SIN_TABLE: LazyLock<[f64; SIN_TABLE_LEN + 1]> = LazyLock::new(|| {
 });
 
 #[inline(always)]
+fn finite_or(x: f64, fallback: f64) -> f64 {
+    if x.is_finite() { x } else { fallback }
+}
+
+#[inline(always)]
 fn fast_sin(rad: f64) -> f64 {
+    if !rad.is_finite() {
+        return 0.0;
+    }
     let table = &*SIN_TABLE;
     let mut turns = rad * INV_TAU;
     turns -= turns.floor();
+    if !turns.is_finite() || !(0.0..1.0).contains(&turns) {
+        turns = 0.0;
+    }
     let scaled = turns * (SIN_TABLE_LEN as f64);
-    let idx = (scaled as usize) & (SIN_TABLE_LEN - 1);
+    let idx = (scaled as usize).min(SIN_TABLE_LEN - 1);
     let frac = scaled - (idx as f64);
     let s0 = table[idx];
     s0 + (table[idx + 1] - s0) * frac
@@ -36,6 +47,9 @@ fn fast_sin(rad: f64) -> f64 {
 
 #[inline(always)]
 fn wrap_01(mut p: f64) -> f64 {
+    if !p.is_finite() {
+        return 0.0;
+    }
     if p >= 1.0 {
         p -= 1.0;
         if p >= 1.0 {
@@ -47,11 +61,14 @@ fn wrap_01(mut p: f64) -> f64 {
             p -= p.floor();
         }
     }
-    p
+    if !(0.0..1.0).contains(&p) { 0.0 } else { p }
 }
 
 #[inline(always)]
 fn wrap_tau(mut p: f64) -> f64 {
+    if !p.is_finite() {
+        return 0.0;
+    }
     if p >= TAU {
         p -= TAU;
         if p >= TAU {
@@ -63,7 +80,7 @@ fn wrap_tau(mut p: f64) -> f64 {
             p = p.rem_euclid(TAU);
         }
     }
-    p
+    if !(0.0..TAU).contains(&p) { 0.0 } else { p }
 }
 
 #[inline(always)]
@@ -140,6 +157,8 @@ pub struct DspGraph {
     sample_rate: f64,
     values: Vec<f64>,
     prev_values: Vec<f64>,
+    /// Last evaluated `.kr` target per node (unaffected by `.ar` fallback interpolation writes).
+    kr_targets: Vec<f64>,
     states: Vec<NodeState>,
     /// Precomputed node index lists for 64-sample block execution (`ir -> kr -> ar`).
     ir_nodes: Vec<usize>,
@@ -150,6 +169,8 @@ pub struct DspGraph {
     needs_buf: Vec<bool>,
     /// True when this graph can execute via the fast 64-sample block path.
     block_eligible: bool,
+    /// Optional parameter slot feeding a dynamic `"out"` bus on an otherwise block-eligible graph.
+    out_param_slot: Option<usize>,
     /// Dense parameter table indexed by node slot (`param_map[node_idx] -> param_slot`).
     param_names: Vec<String>,
     param_defaults: Vec<f64>,
@@ -161,6 +182,9 @@ pub struct DspGraph {
     /// Per-voice local feedback buffers (`LocalIn` / `LocalOut`).
     local_prev: [f64; MAX_LOCAL_CHANNELS],
     local_next: [f64; MAX_LOCAL_CHANNELS],
+    /// Separate control-rate local feedback buffers rotated only on `.kr` boundaries.
+    local_kr_prev: [f64; MAX_LOCAL_CHANNELS],
+    local_kr_next: [f64; MAX_LOCAL_CHANNELS],
     /// True once `Rate::Scalar` nodes have been initialized for the current voice trigger.
     scalar_initialized: bool,
     /// Control-rate sub-block sample counter (`0..CONTROL_BLOCK_SIZE`).
@@ -177,11 +201,26 @@ impl DspGraph {
         Self::new_with_budget(graph, sample_rate, &mut budget)
     }
 
-    fn new_with_budget(graph: SynthGraph, sample_rate: f64, delay_budget: &mut usize) -> Self {
+    fn new_with_budget(mut graph: SynthGraph, sample_rate: f64, delay_budget: &mut usize) -> Self {
         // Ensure static sine table is initialized off the audio thread.
         let _ = *SIN_TABLE;
-        let sr = sample_rate.clamp(8_000.0, MAX_SAMPLE_RATE);
+        let sr = finite_or(sample_rate, 48_000.0).clamp(8_000.0, MAX_SAMPLE_RATE);
+        // Validate public `SynthGraph` invariants (DAG order and node count cap).
+        let graph_valid = graph.nodes.len() <= crate::ugen::MAX_GRAPH_NODES
+            && graph.nodes.iter().enumerate().all(|(i, node)| {
+                let mut ok = true;
+                node.op.for_each_input(|inp| {
+                    if inp >= i {
+                        ok = false;
+                    }
+                });
+                ok
+            });
+        if !graph_valid {
+            graph = SynthGraph::new();
+        }
         let n = graph.nodes.len();
+        graph.outputs.retain(|&id| id < n);
         let mut param_names = Vec::new();
         let mut param_defaults = Vec::new();
         let mut param_map = vec![None; n];
@@ -191,6 +230,7 @@ impl DspGraph {
         let mut ar_nodes = Vec::new();
         let mut needs_buf = vec![false; n];
         let mut block_eligible = true;
+        let mut out_param_slot = None;
 
         for (idx, node) in graph.nodes.iter().enumerate() {
             if let UgenOp::Param { name, default } = &node.op {
@@ -199,10 +239,13 @@ impl DspGraph {
                 } else {
                     let pos = param_names.len();
                     param_names.push(name.clone());
-                    param_defaults.push(*default);
+                    param_defaults.push(sanitize_value(*default));
                     pos
                 };
                 param_map[idx] = Some(slot);
+                if name == "out" {
+                    out_param_slot = Some(slot);
+                }
             }
             match &node.op {
                 UgenOp::In { .. }
@@ -212,7 +255,9 @@ impl DspGraph {
                 | UgenOp::LocalOut { .. }
                 | UgenOp::RecordBuf { .. }
                 | UgenOp::BufWr { .. }
-                | UgenOp::FilterInput { .. } => {
+                | UgenOp::FilterInput { .. }
+                | UgenOp::T2K { .. }
+                | UgenOp::T2A { .. } => {
                     block_eligible = false;
                 }
                 UgenOp::OutBus {
@@ -221,7 +266,7 @@ impl DspGraph {
                     is_control,
                     ..
                 } => {
-                    if *is_control || *mode != BusOutMode::Add {
+                    if *is_control || *mode != BusOutMode::Add || node.rate != Rate::Audio {
                         block_eligible = false;
                     } else if let Some(bus_node) = graph.nodes.get(*bus) {
                         let is_bus_zero = matches!(
@@ -325,7 +370,11 @@ impl DspGraph {
                     | UgenOp::PlayBuf { done_action, .. }
                     | UgenOp::RecordBuf { done_action, .. }
                     | UgenOp::DetectSilence { done_action, .. }
+                    | UgenOp::Duty { done_action, .. }
                     if done_action >= 2
+            ) || matches!(
+                node.op,
+                UgenOp::FreeSelf { .. } | UgenOp::FreeSelfWhenDone { .. }
             )
         });
         let states = graph
@@ -339,6 +388,7 @@ impl DspGraph {
             sample_rate: sr,
             values: vec![0.0; n],
             prev_values: vec![0.0; n],
+            kr_targets: vec![0.0; n],
             states,
             ir_nodes,
             dynamic_scalar_nodes,
@@ -346,6 +396,7 @@ impl DspGraph {
             ar_nodes,
             needs_buf,
             block_eligible,
+            out_param_slot,
             param_names,
             param_defaults,
             param_values,
@@ -354,6 +405,8 @@ impl DspGraph {
             gate_override: None,
             local_prev: [0.0; MAX_LOCAL_CHANNELS],
             local_next: [0.0; MAX_LOCAL_CHANNELS],
+            local_kr_prev: [0.0; MAX_LOCAL_CHANNELS],
+            local_kr_next: [0.0; MAX_LOCAL_CHANNELS],
             scalar_initialized: false,
             kr_counter: 0,
             done: false,
@@ -401,10 +454,37 @@ impl DspGraph {
         self.has_done_action
     }
 
+    #[inline]
+    pub(super) fn out_is_zero(&self) -> bool {
+        self.out_param_slot
+            .and_then(|slot| self.param_values.get(slot).copied())
+            .is_none_or(|v| v == 0.0)
+    }
+
+    #[inline]
+    pub(super) fn uses_explicit_bus(&self) -> bool {
+        self.graph.writes_explicit_bus
+    }
+
+    #[inline]
+    pub(super) fn uses_replace_bus(&self) -> bool {
+        self.graph.nodes.iter().any(|node| {
+            matches!(
+                node.op,
+                UgenOp::OutBus {
+                    mode,
+                    is_control: false,
+                    ..
+                } if mode != BusOutMode::Add
+            )
+        })
+    }
+
     /// Reset all runtime states for a fresh note trigger without allocating.
     pub fn reset(&mut self) {
         self.values.fill(0.0);
         self.prev_values.fill(0.0);
+        self.kr_targets.fill(0.0);
         for (i, (st, node)) in self
             .states
             .iter_mut()
@@ -415,6 +495,8 @@ impl DspGraph {
         }
         self.local_prev = [0.0; MAX_LOCAL_CHANNELS];
         self.local_next = [0.0; MAX_LOCAL_CHANNELS];
+        self.local_kr_prev = [0.0; MAX_LOCAL_CHANNELS];
+        self.local_kr_next = [0.0; MAX_LOCAL_CHANNELS];
         self.scalar_initialized = false;
         self.kr_counter = 0;
         self.done = false;
@@ -437,8 +519,9 @@ impl DspGraph {
         buses: &mut BusMatrix,
         buffers: &mut [ScBuffer],
     ) -> [f64; 2] {
-        let eff_freq = self.freq_override.unwrap_or(freq_hz);
-        let eff_gate = self.gate_override.unwrap_or(gate);
+        let eff_freq = sanitize_value(self.freq_override.unwrap_or(freq_hz));
+        let eff_gate = sanitize_value(self.gate_override.unwrap_or(gate));
+        let voice_gain = sanitize(voice_gain);
         let sr = self.sample_rate;
         let inv_sr = 1.0 / sr;
         let eval_kr = self.kr_counter == 0;
@@ -447,6 +530,10 @@ impl DspGraph {
 
         self.local_prev = self.local_next;
         self.local_next = [0.0; MAX_LOCAL_CHANNELS];
+        if eval_kr {
+            self.local_kr_prev = self.local_kr_next;
+            self.local_kr_next = [0.0; MAX_LOCAL_CHANNELS];
+        }
         let mut wrote_audio_bus = false;
 
         let node_count = self.graph.nodes.len();
@@ -491,12 +578,12 @@ impl DspGraph {
             match self.graph.outputs.as_slice() {
                 [] => [0.0, 0.0],
                 [mono] => {
-                    let v = self.values[*mono] * voice_gain;
+                    let v = self.values.get(*mono).copied().unwrap_or(0.0) * voice_gain;
                     [v, v]
                 }
                 [left, right, ..] => [
-                    self.values[*left] * voice_gain,
-                    self.values[*right] * voice_gain,
+                    self.values.get(*left).copied().unwrap_or(0.0) * voice_gain,
+                    self.values.get(*right).copied().unwrap_or(0.0) * voice_gain,
                 ],
             }
         }
@@ -537,7 +624,7 @@ mod tests {
             .push(
                 Rate::Control,
                 UgenOp::EnvGen {
-                    shape: Box::new(EnvShape::Perc {
+                    shape: Arc::new(EnvShape::Perc {
                         attack: 0.005,
                         release: 0.02,
                         level: 1.0,
@@ -2576,5 +2663,206 @@ mod tests {
                 "{name} must render clean audible stereo audio, pk={pk}"
             );
         }
+    }
+
+    #[test]
+    fn fast_sin_and_wrap_helpers_handle_tiny_negatives_and_non_finite() {
+        // H5: tiny negative phases must not jump to +TAU.
+        assert!(fast_sin(-1e-20).abs() < 1e-12);
+        assert!(fast_sin(-1e-16).abs() < 1e-12);
+        assert_eq!(fast_sin(f64::NAN), 0.0);
+        assert_eq!(fast_sin(f64::INFINITY), 0.0);
+        assert!((0.0..1.0).contains(&wrap_01(-1e-17)));
+        assert_eq!(wrap_01(f64::INFINITY), 0.0);
+        assert!((0.0..TAU).contains(&wrap_tau(-1e-16)));
+        assert_eq!(wrap_tau(f64::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn audio_thread_guards_against_nan_clamps_dangling_outputs_and_reverb_budget() {
+        // C15: FreeVerb respects delay_budget and does not OOM.
+        let rv_src = "SynthDef(\\oom, { var z=0, m=0.5, o=1, x=z; 16.do { 16.do { x = FreeVerb.ar(x, m, m, m, o, z) } }; Out.ar(0, x) }).add; Pbind(\\instrument, \\oom).play;";
+        let rv_c = crate::compile(rv_src).expect("compile reverb graph");
+        let rv_graph = rv_c.synth_defs[0].graph.clone();
+        let mut small_budget = 30_000usize;
+        let dsp = DspGraph::new_with_budget(rv_graph, 48_000.0, &mut small_budget);
+        let allocated_reverbs = dsp.states.iter().filter(|s| s.reverb.is_some()).count();
+        assert!(
+            (1..=2).contains(&allocated_reverbs),
+            "expected budget-capped reverbs, got {allocated_reverbs}"
+        );
+        let mut rv_eng = ScVoiceEngine::new(&rv_c.programs[0], 48_000.0);
+        rv_eng.trigger_note(60.0, 0.5, 256, true);
+        let mut l = vec![0.0f32; 256];
+        let mut r = vec![0.0f32; 256];
+        rv_eng.process_block(&mut l, &mut r);
+        assert!(l.iter().chain(r.iter()).all(|s| s.is_finite()));
+
+        // C18 & C19 & H6 & H12: NaN clamp inputs, dangling node 0, VOsc inf, non-finite recovery.
+        for src in [
+            "{ Duty.ar(0, 0, Dbrown((-1) ** 0.5, 1, 0.1, inf)) }.play;",
+            "{ (0).clip2(\\x.ar((-1) ** 0.5)) }.play;",
+            "{ var x = WhiteNoise.ar + 1e9; 6.do { |i| x = x * x }; (0).clip2(x - x) }.play;",
+            "{ Gendy1.ar(1, 1, 1, 1, \\x.ar((-1) ** 0.5)) }.play;",
+            "{ [][undef] }.play;",
+            "{ VOsc.ar(\\x.ar(1e309), 440) }.play;",
+        ] {
+            let Ok(c) = crate::compile(src) else { continue };
+            for spec in &c.programs {
+                let mut eng = ScVoiceEngine::new(spec, 48_000.0);
+                l.fill(0.0);
+                r.fill(0.0);
+                eng.process_block(&mut l, &mut r);
+                assert!(
+                    l.iter().chain(r.iter()).all(|s| s.is_finite()),
+                    "non-finite output for {src}"
+                );
+            }
+        }
+
+        // H6: SinOsc recovers after transient overflow burst.
+        let rec_src = "{ var b = EnvGen.ar(Env([1, 0], [0.005])) * 1e9; 6.do { b = b * b }; SinOsc.ar(440 + b) * 0.2 }.play;";
+        let rec_c = crate::compile(rec_src).expect("compile recovery");
+        let mut rec_eng = ScVoiceEngine::new(&rec_c.programs[0], 48_000.0);
+        let mut bl = vec![0.0f32; 2048];
+        let mut br = vec![0.0f32; 2048];
+        rec_eng.process_block(&mut bl, &mut br);
+        let tail_pk = bl[1024..].iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(tail_pk > 0.1 && tail_pk.is_finite(), "tail_pk={tail_pk}");
+
+        // Low: public API sample_rate = NaN, invalid SynthGraph, ScBuffer::read_linear(NaN).
+        let mut bad = SynthGraph::new();
+        bad.nodes.push(crate::ugen::UgenNode {
+            rate: Rate::Audio,
+            op: UgenOp::Neg(99),
+        });
+        bad.outputs.push(99);
+        let mut bad_dsp = DspGraph::new(bad, f64::NAN);
+        assert_eq!(bad_dsp.tick(440.0, 1.0), [0.0, 0.0]);
+        let buf = ScBuffer::from_mono(f64::NAN, vec![0.5, -0.5]);
+        assert_eq!(buf.read_linear(f64::NAN, 0, true), 0.0);
+        assert_eq!(buf.read_linear(f64::INFINITY, 0, false), 0.0);
+    }
+
+    #[test]
+    fn dsp_correctness_hilbert_shelf_kr_bus_clone_and_out_routing() {
+        // H7: FreqShift shifts 240 Hz upward to 340 Hz (not down to 140 Hz).
+        let fs_c =
+            crate::compile("{ FreqShift.ar(SinOsc.ar(240), 100) }.play;").expect("freqshift");
+        let mut fs_eng = ScVoiceEngine::new(&fs_c.programs[0], 48_000.0);
+        let n = 4800usize;
+        let mut l = vec![0.0f32; n];
+        let mut r = vec![0.0f32; n];
+        fs_eng.process_block(&mut l, &mut r);
+        let energy_at = |freq: f64| -> f64 {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, &s) in l[1200..].iter().enumerate() {
+                let ang = TAU * freq * (i as f64) / 48_000.0;
+                re += f64::from(s) * ang.cos();
+                im += f64::from(s) * ang.sin();
+            }
+            (re * re + im * im).sqrt()
+        };
+        assert!(
+            energy_at(340.0) > energy_at(140.0) * 5.0,
+            "FreqShift must shift upward: e340={} e140={}",
+            energy_at(340.0),
+            energy_at(140.0)
+        );
+
+        // H9: ScVoiceEngine::clone preserves exclusive writable buffer ownership and reset restores.
+        let rec_c = crate::compile(
+            "~b = Buffer.alloc(s, 64, 1); { var out = BufRd.ar(1, ~b, Phasor.ar(0, 1, 0, 64)); RecordBuf.ar(DC.ar(0.5), ~b, loop: 0); out }.play;",
+        )
+        .expect("compile recordbuf");
+        let eng1 = ScVoiceEngine::new(&rec_c.programs[0], 48_000.0);
+        let mut eng2 = eng1.clone();
+        let mut a = vec![0.0f32; 128];
+        let mut b = vec![0.0f32; 128];
+        eng2.process_block(&mut a, &mut b);
+        assert!(a[64..].iter().any(|&s| (s - 0.5).abs() < 0.01));
+        eng2.reset();
+        let mut a2 = vec![0.0f32; 128];
+        let mut b2 = vec![0.0f32; 128];
+        eng2.process_block(&mut a2, &mut b2);
+        assert!(
+            a2[0].abs() < 1e-6,
+            "reset did not restore buffer: {}",
+            a2[0]
+        );
+
+        // H15: Out.kr does not accumulate unboundedly across control blocks.
+        let kr_c = crate::compile(
+            "~k = Bus.control(s, 1); { Out.kr(~k, 0.25) }.play; { SinOsc.ar(0, In.kr(~k) * 0.5pi) }.play;",
+        )
+        .expect("compile out.kr");
+        let mut kr_eng = ScVoiceEngine::new(&kr_c.programs[0], 48_000.0);
+        let mut kl = vec![0.0f32; 1024];
+        let mut kr = vec![0.0f32; 1024];
+        kr_eng.process_block(&mut kl, &mut kr);
+        let expected = (0.25 * FRAC_PI_2).sin() as f32;
+        assert!(
+            (kl[1023] - expected).abs() < 0.02,
+            "Out.kr drifted: got {}, expected {expected}",
+            kl[1023]
+        );
+
+        // H16: partial first chunk matches 64-sample chunk `.kr` filter output.
+        let filt_c = crate::compile_inline_synthdefs(
+            "SynthDef(\\f, { Out.ar(0, K2A.ar(Lag.kr(Line.kr(0, 1, 0.1), 0.05))) }).add;",
+        )
+        .expect("compile lag.kr");
+        let mut e_full = ScVoiceEngine::new(&filt_c.programs[0], 48_000.0);
+        let mut e_split = ScVoiceEngine::new(&filt_c.programs[0], 48_000.0);
+        e_full.trigger_note(60.0, 1.0, 2048, true);
+        e_split.trigger_note(60.0, 1.0, 2048, true);
+        let (mut fl, mut fr) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        e_full.process_block(&mut fl, &mut fr);
+        let (mut sl, mut sr_buf) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        for off in [0usize, 1, 18, 65, 130] {
+            let end = match off {
+                0 => 1,
+                1 => 18,
+                18 => 65,
+                65 => 130,
+                _ => 256,
+            };
+            e_split.process_block(&mut sl[off..end], &mut sr_buf[off..end]);
+        }
+        let max_diff = fl
+            .iter()
+            .zip(sl.iter())
+            .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(max_diff < 1e-5, "split chunk diverged by {max_diff}");
+
+        // H20: BLowShelf with rs=2.0, db=24 decays rather than self-oscillating.
+        let sh_c = crate::compile("{ BLowShelf.ar(Impulse.ar(0.01), 1000, 2.0, 24) * 0.1 }.play;")
+            .expect("compile blowshelf");
+        let mut sh_eng = ScVoiceEngine::new(&sh_c.programs[0], 48_000.0);
+        let (mut shl, mut shr) = (vec![0.0f32; 4800], vec![0.0f32; 4800]);
+        sh_eng.process_block(&mut shl, &mut shr);
+        let sh_tail = shl[4000..].iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(sh_tail < 1e-3, "BLowShelf must decay, tail={sh_tail}");
+
+        // M24: runtime `out = 2` override does not leak onto bus 0.
+        let out_c = crate::compile_inline_synthdefs(
+            "SynthDef(\\o, { |out = 0| Out.ar(out, DC.ar(0.5)) }).add;",
+        )
+        .expect("compile out");
+        let out_spec = &out_c.programs[0];
+        let out_idx = out_spec
+            .synth_def
+            .as_ref()
+            .expect("synthdef")
+            .graph
+            .param_names()
+            .into_iter()
+            .position(|(n, _)| n == "out")
+            .expect("out param") as u32;
+        let mut out_eng = ScVoiceEngine::new(out_spec, 48_000.0);
+        out_eng.trigger_note_with_params(60.0, 1.0, 128, true, &[(out_idx, 2.0)]);
+        let (mut ol, mut or) = (vec![0.0f32; 128], vec![0.0f32; 128]);
+        out_eng.process_block(&mut ol, &mut or);
+        assert!(ol.iter().all(|&s| s == 0.0), "out=2 leaked to bus 0");
     }
 }

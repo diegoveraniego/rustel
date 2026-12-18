@@ -90,6 +90,18 @@ impl Session {
         cancellation: Option<&std::sync::atomic::AtomicBool>,
         expected_error: Option<&str>,
     ) -> Result<(), RuntimeError> {
+        self.with_own_runtime(|session| {
+            session.evaluate_prebake_guarded_inner(source, budget, cancellation, expected_error)
+        })
+    }
+
+    fn evaluate_prebake_guarded_inner(
+        &mut self,
+        source: &str,
+        budget: std::time::Duration,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        expected_error: Option<&str>,
+    ) -> Result<(), RuntimeError> {
         #[cfg(any(test, feature = "test-support"))]
         self.panic_if_injected(SessionPanicPoint::Evaluation);
         self.claim_core_settings();
@@ -177,7 +189,12 @@ impl Session {
             true,
         )?;
         self.csound_commit(csound);
-        self.apply_sample_effects(effects.samples, effects.bank_aliases, effects.preload);
+        self.apply_sample_effects(
+            effects.samples,
+            effects.bank_aliases,
+            effects.preload,
+            ScoreOrigin::Own,
+        );
         self.retain_recovery_prebake(source, None);
         Ok(())
     }
@@ -325,7 +342,16 @@ impl Session {
                     }
                 };
                 self.csound_commit(csound);
-                self.apply_sample_effects(effects.samples, effects.bank_aliases, effects.preload);
+                let origin = match scope {
+                    ImportScope::Shared => ScoreOrigin::Own,
+                    ImportScope::Score => self.next_origin,
+                };
+                self.apply_sample_effects(
+                    effects.samples,
+                    effects.bank_aliases,
+                    effects.preload,
+                    origin,
+                );
             }
         }
         self.js.show_imports(&named);
@@ -590,32 +616,36 @@ impl Session {
         no_pattern: NoPatternPolicy,
         language: Language,
     ) -> Result<(), RuntimeError> {
-        // A restarting score reads cycle 0 while it evaluates. A candidate
-        // that fails leaves the score that keeps playing holding the window
-        // of the running timeline, until a restart or a stop clears it.
-        let prior_window = if restart_transport {
-            self.newest_window.take()
-        } else {
-            self.newest_window
-        };
-        let evaluated = match self.evaluate_score_cancellable(
-            source,
-            budget,
-            cancellation,
-            language,
-            no_pattern,
-        ) {
-            Ok(evaluated) => evaluated,
-            Err(error) => {
-                self.newest_window = prior_window;
-                return Err(error);
+        self.with_score_runtime(|session| {
+            // A restarting score reads cycle 0 while it evaluates. A candidate
+            // that fails leaves the score that keeps playing holding the window
+            // of the running timeline, until a restart or a stop clears it.
+            let prior_window = if restart_transport {
+                session.newest_window.take()
+            } else {
+                session.newest_window
+            };
+            let evaluated = match session.evaluate_score_cancellable(
+                source,
+                budget,
+                cancellation,
+                language,
+                no_pattern,
+            ) {
+                Ok(evaluated) => evaluated,
+                Err(error) => {
+                    session.newest_window = prior_window;
+                    return (Err(error), false);
+                }
+            };
+            let installed =
+                session.install_evaluated_score(evaluated, source, now, restart_transport);
+            let committed = installed.is_ok();
+            if !committed {
+                session.newest_window = prior_window;
             }
-        };
-        let installed = self.install_evaluated_score(evaluated, source, now, restart_transport);
-        if installed.is_err() {
-            self.newest_window = prior_window;
-        }
-        installed
+            (installed, committed)
+        })
     }
 
     pub(super) fn evaluate_score_cancellable(
@@ -681,7 +711,7 @@ impl Session {
         self.js.set_shared_score(shared);
         self.claim_core_settings();
         self.ensure_sample_library_for_durations(source);
-        if self.samples.is_none() && source.contains("loadSoundfont") {
+        if !shared && self.samples.is_none() && source.contains("loadSoundfont") {
             self.ensure_sample_library_for_soundfont();
         }
         // The score surface installs when JavaScript first runs: a score the
@@ -696,7 +726,7 @@ impl Session {
         {
             self.evaluated_cycle = cycle;
         }
-        let evaluated = if crate::native_language::is_native_language(language) {
+        let evaluated = if language != Language::Strudel {
             self.evaluate_loaded_score(source, budget, cancellation, language, no_pattern, seed)
         } else {
             self.load_script_imports(source, Some(cancellation), ImportScope::Score)
@@ -711,7 +741,7 @@ impl Session {
                     )
                 })
         };
-        self.js.set_shared_score(false);
+        self.js.set_shared_score(self.is_shared_js_active());
         if evaluated.is_err() {
             // The playing score keeps the names of its own imports.
             self.js.show_last_good_imports();
@@ -951,7 +981,8 @@ impl Session {
             .as_ref()
             .unwrap_or(&DEFAULT_SCORE_TRANSPILE_OPTIONS);
         let program = read.as_ref().map(|read| &read.program);
-        if self.websocket_hub.is_none()
+        if self.next_origin.reaches_host()
+            && self.websocket_hub.is_none()
             && (read.is_none() || self.js.script_engine_started() || source.contains("websocket"))
         {
             self.ensure_websocket_bus();
@@ -1734,7 +1765,7 @@ impl Session {
             // be a no-op at best and a second phase move at worst.
         }
         if let Some((samples, bank_aliases, preload)) = accepted_sample_effects {
-            self.apply_sample_effects(samples, bank_aliases, preload);
+            self.apply_sample_effects(samples, bank_aliases, preload, origin);
         }
         if self.last_text() != Some(source) {
             #[cfg(feature = "midi")]
@@ -2091,8 +2122,17 @@ impl Session {
         #[cfg(feature = "supercollider")] staged_sc_synths: &[String],
     ) -> Option<String> {
         let bundled = rustel_voice::BundledOnly;
-        let lookup: &dyn rustel_voice::SampleLookup =
+        let base: &dyn rustel_voice::SampleLookup =
             self.samples.as_deref().map_or(&bundled, |library| library);
+        let csound_lookup =
+            (self.csound_made() && !self.is_shared_js_active() && self.next_origin.reaches_host())
+                .then(|| crate::csound::Lookup {
+                    samples: base,
+                    state: self.csound(),
+                });
+        let lookup: &dyn rustel_voice::SampleLookup = csound_lookup
+            .as_ref()
+            .map_or(base, |lookup| lookup as &dyn rustel_voice::SampleLookup);
         #[cfg(feature = "supercollider")]
         let lookup = crate::csound::ValidationLookup::with_staged_sc(lookup, staged_sc_synths);
         #[cfg(not(feature = "supercollider"))]
@@ -2319,7 +2359,11 @@ impl Session {
                 &previous.csound,
                 previous.evaluated_cycle,
             )),
-        )?;
+        );
+        if !matches!(attempt, Ok(LiveScoreAttempt::Applied(_))) {
+            self.next_origin = ScoreOrigin::Own;
+        }
+        let attempt = attempt?;
         // A deferred attempt did not run score code, so retain the target for
         // the next recovery attempt.
         match attempt {
@@ -2419,44 +2463,57 @@ impl Session {
         let budget = match budget_now {
             Some(now) => match self.live_score_budget_at(now, continuation_reserve)? {
                 Some(budget) => budget,
-                None => return Ok(LiveScoreAttempt::Deferred),
+                None => {
+                    self.next_origin = ScoreOrigin::Own;
+                    return Ok(LiveScoreAttempt::Deferred);
+                }
             },
             None => SCORE_CPU_BUDGET,
         };
 
-        let evaluation_started = Instant::now();
-        let evaluated = self.evaluate_score_cancellable_seeded(
-            source,
-            budget,
-            cancellation,
-            language,
-            NoPatternPolicy::InstallSilence,
-            seed,
-        );
-        self.record_producer_phase(ProducerPhase::Evaluation, evaluation_started.elapsed());
-        let evaluated = evaluated?;
-        let csound = match (&evaluated, seed) {
-            (EvaluatedScore::Native { .. }, Some((_, snapshot, _))) => {
-                self.csound_stage_from(snapshot, &[])?
+        self.with_score_runtime(|session| {
+            let evaluation_started = Instant::now();
+            let evaluated = session.evaluate_score_cancellable_seeded(
+                source,
+                budget,
+                cancellation,
+                language,
+                NoPatternPolicy::InstallSilence,
+                seed,
+            );
+            session.record_producer_phase(ProducerPhase::Evaluation, evaluation_started.elapsed());
+            let evaluated = match evaluated {
+                Ok(evaluated) => evaluated,
+                Err(error) => return (Err(error), false),
+            };
+            let csound = match (&evaluated, seed) {
+                (EvaluatedScore::Native { .. }, Some((_, snapshot, _))) => {
+                    match session.csound_stage_from(snapshot, &[]) {
+                        Ok(staged) => staged,
+                        Err(error) => return (Err(error), false),
+                    }
+                }
+                _ => None,
+            };
+            if let Err(error) = session.install_evaluated_score_with_clock(
+                evaluated,
+                source,
+                budget_now,
+                false,
+                // A rollback, with its seed, does not wait for its plugin copies.
+                #[cfg(all(feature = "vst", feature = "device-audio"))]
+                seed.is_none(),
+                clock,
+            ) {
+                return (Err(error), false);
             }
-            _ => None,
-        };
-        self.install_evaluated_score_with_clock(
-            evaluated,
-            source,
-            budget_now,
-            false,
-            // A rollback, with its seed, does not wait for its plugin copies.
             #[cfg(all(feature = "vst", feature = "device-audio"))]
-            seed.is_none(),
-            clock,
-        )?;
-        #[cfg(all(feature = "vst", feature = "device-audio"))]
-        if self.holds_edit(source) {
-            return Ok(LiveScoreAttempt::Waiting);
-        }
-        self.csound_commit(csound);
-        Ok(LiveScoreAttempt::Applied(self.generation()))
+            if session.holds_edit(source) {
+                return (Ok(LiveScoreAttempt::Waiting), false);
+            }
+            session.csound_commit(csound);
+            (Ok(LiveScoreAttempt::Applied(session.generation())), true)
+        })
     }
 
     /// Replace the active source at a live scheduler clock position.
@@ -2660,22 +2717,28 @@ impl Session {
         #[cfg(feature = "vst")] hold: bool,
         clock: &mut dyn FnMut() -> f64,
     ) -> Result<u64, RuntimeError> {
-        let result = (|| {
+        let result = self.with_score_runtime(|session| {
+            let generation_before = session.generation();
             let started_at = takes_script_budget(language).then(&mut *clock);
-            if let Some(started_at) = started_at {
-                Self::validate_live_score_clock("budget", started_at)?;
+            if let Some(started_at) = started_at
+                && let Err(error) = Self::validate_live_score_clock("budget", started_at)
+            {
+                return (Err(error), false);
             }
             let evaluation_started = Instant::now();
-            let evaluated = self.evaluate_score_cancellable(
+            let evaluated = session.evaluate_score_cancellable(
                 source,
                 SCORE_CPU_BUDGET,
                 cancellation,
                 language,
                 NoPatternPolicy::InstallSilence,
             );
-            self.record_producer_phase(ProducerPhase::Evaluation, evaluation_started.elapsed());
-            let evaluated = evaluated?;
-            self.install_evaluated_score_with_clock(
+            session.record_producer_phase(ProducerPhase::Evaluation, evaluation_started.elapsed());
+            let evaluated = match evaluated {
+                Ok(evaluated) => evaluated,
+                Err(error) => return (Err(error), false),
+            };
+            if let Err(error) = session.install_evaluated_score_with_clock(
                 evaluated,
                 source,
                 started_at,
@@ -2683,9 +2746,12 @@ impl Session {
                 #[cfg(feature = "vst")]
                 hold,
                 clock,
-            )?;
-            Ok(self.generation())
-        })();
+            ) {
+                return (Err(error), false);
+            }
+            let generation_after = session.generation();
+            (Ok(generation_after), generation_after != generation_before)
+        });
         // Capacity only. A syntax error, a throw, a mini-notation
         // mistake: the last good score keeps playing, and that is not
         // the producer refusing work. Counting those as refusals paints
@@ -4841,5 +4907,66 @@ endin`";
             .reload_at_cancellable("$: s(\"hh\")", Language::Strudel, 4.0, &cancelled)
             .expect("own score after a refusal");
         assert!((session.cps() - 70.0 / 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_shared_score_cannot_read_prebakes_poison_own_realm_or_call_ws_or_sf2() {
+        let mut session = Session::new().expect("session");
+        let cancelled = AtomicBool::new(false);
+        session
+            .evaluate_prebake("globalThis.__hostSecret = 'kept';")
+            .expect("prebake");
+        // Shared score mutates Object.prototype and cannot see __hostSecret.
+        session.set_next_origin(ScoreOrigin::Shared);
+        session
+            .reload_at_cancellable(
+                "Object.prototype.__sharedPoison = 1; if (globalThis.__hostSecret) throw new Error('leak'); $: s('bd')",
+                Language::Strudel,
+                0.0,
+                &cancelled,
+            )
+            .expect("shared score isolated");
+        // Subsequent own score sees neither __sharedPoison nor loss of __hostSecret.
+        session
+            .reload_at_cancellable(
+                "if (({}).__sharedPoison) throw new Error('poisoned'); if (globalThis.__hostSecret !== 'kept') throw new Error('lost'); $: s('hh')",
+                Language::Strudel,
+                1.0,
+                &cancelled,
+            )
+            .expect("own realm stays clean");
+        // websocket() and loadSoundfont() refuse under Shared origin.
+        for text in [
+            "websocket('ws://127.0.0.1:8080'); $: s('bd')",
+            "await loadSoundfont('https://example.com/a.sf2'); $: s('bd')",
+        ] {
+            session.set_next_origin(ScoreOrigin::Shared);
+            let err = session
+                .reload_at_cancellable(text, Language::Strudel, 2.0, &cancelled)
+                .expect_err(text);
+            assert!(
+                err.to_string()
+                    .contains(rustel_jsruntime::SHARED_SCORE_POLICY),
+                "{text}: {err}"
+            );
+        }
+    }
+
+    #[cfg(feature = "supercollider")]
+    #[test]
+    fn shared_room_lint_skips_supercollider_and_escaped_backtick_utf8_does_not_panic() {
+        let room_ctx = crate::lint::LintContext {
+            room: true,
+            ..crate::lint::LintContext::default()
+        };
+        let huge = format!("scd`{}`", "#".repeat(40_000));
+        let diags = crate::lint::lint_with(&huge, Language::Strudel, None, &room_ctx);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains(rustel_jsruntime::SHARED_SCORE_POLICY))
+        );
+        let source = "scd`\"\\`\\`é\")`\n$: s(\"bd\")";
+        let _ = crate::lint::rejection(source, Language::Strudel, None);
     }
 }

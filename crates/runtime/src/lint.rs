@@ -244,6 +244,15 @@ fn lint_with_scan(
             web_strudel::check_non_strudel_language(source, language, &mut diagnostics);
             return diagnostics;
         }
+        if context.room {
+            diagnostics.push(Diagnostic {
+                level: Level::Value,
+                message: rustel_jsruntime::SHARED_SCORE_POLICY.to_owned(),
+                from: 0,
+                to: next_boundary(source, 0),
+            });
+            return diagnostics;
+        }
         if let Err(error) = rustel_supercollider::compile(source) {
             let (from, to) = character_at(source, error.offset.unwrap_or(0));
             diagnostics.push(Diagnostic {
@@ -406,6 +415,20 @@ fn lint_with_scan(
             Some("supercollider" | "scd" | "loadSuperCollider")
         );
         if is_inline_sc_tag || is_inline_sc_call {
+            if context.room {
+                if diagnostics.len() < MAX_DIAGNOSTICS {
+                    let from = clamp_boundary(source, quote_pos);
+                    let to = clamp_boundary(source, literal.content.end)
+                        .max(next_boundary(source, from));
+                    diagnostics.push(Diagnostic {
+                        level: Level::Value,
+                        message: rustel_jsruntime::SHARED_SCORE_POLICY.to_owned(),
+                        from,
+                        to,
+                    });
+                }
+                continue;
+            }
             let raw_content = &source[literal.content.clone()];
             if raw_content.contains("${") {
                 // Template contains JS `${...}` interpolation: scan declared `SynthDef(\name` /
@@ -417,15 +440,19 @@ fn lint_with_scan(
                 }
             } else {
                 let unescaped;
+                let unescaped_backticks;
                 let content = if !is_inline_sc_tag
                     && matches!(source.as_bytes().get(quote_pos), Some(b'"' | b'\''))
                 {
+                    unescaped_backticks = false;
                     unescaped = unescape_js_string(raw_content);
                     unescaped.as_str()
                 } else if raw_content.contains("\\`") {
+                    unescaped_backticks = true;
                     unescaped = raw_content.replace("\\`", "`");
                     unescaped.as_str()
                 } else {
+                    unescaped_backticks = false;
                     raw_content
                 };
                 match rustel_supercollider::compile_inline_synthdefs(content) {
@@ -440,11 +467,39 @@ fn lint_with_scan(
                         let (from, to) = match err.offset {
                             Some(offset) => {
                                 let (from, to) = character_at(content, offset);
-                                (literal.content.start + from, literal.content.start + to)
+                                let map_back = |pos: usize| {
+                                    if !unescaped_backticks {
+                                        return pos;
+                                    }
+                                    let bytes = raw_content.as_bytes();
+                                    let mut raw_i = 0;
+                                    let mut out_i = 0;
+                                    while raw_i < bytes.len() && out_i < pos {
+                                        if bytes[raw_i] == b'\\'
+                                            && bytes.get(raw_i + 1) == Some(&b'`')
+                                        {
+                                            raw_i += 2;
+                                        } else {
+                                            raw_i += 1;
+                                        }
+                                        out_i += 1;
+                                    }
+                                    raw_i
+                                };
+                                let from =
+                                    clamp_boundary(source, literal.content.start + map_back(from));
+                                let to =
+                                    clamp_boundary(source, literal.content.start + map_back(to))
+                                        .max(next_boundary(source, from));
+                                (from, to)
                             }
                             None => {
                                 let from = clamp_boundary(source, literal.content.start);
-                                (from, literal.content.end.max(next_boundary(source, from)))
+                                (
+                                    from,
+                                    clamp_boundary(source, literal.content.end)
+                                        .max(next_boundary(source, from)),
+                                )
                             }
                         };
                         diagnostics.push(Diagnostic {

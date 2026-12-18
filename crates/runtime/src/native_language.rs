@@ -18,17 +18,6 @@ pub(crate) struct NativeLanguageScore {
     pub(crate) supercollider: Option<rustel_supercollider::CompiledProgram>,
 }
 
-/// Whether `language` evaluates natively without the JavaScript transpiler or
-/// QuickJS host.
-pub(crate) fn is_native_language(language: Language) -> bool {
-    #[cfg(feature = "supercollider")]
-    if language == Language::SuperCollider {
-        return true;
-    }
-    let _ = language;
-    false
-}
-
 /// Evaluate `source` directly in Rust when `language` has a native non-JS
 /// frontend. Returns `None` for languages handled by the Strudel/script path.
 pub(crate) fn evaluate(

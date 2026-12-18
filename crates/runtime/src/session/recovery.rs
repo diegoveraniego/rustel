@@ -394,7 +394,7 @@ impl Session {
             query_hap_budget: self.scheduler.query_hap_budget(),
             trace_enabled: self.scheduler.trace_enabled(),
             pattern_tempo: self.scheduler.pattern_tempo(),
-            js_memory_limit: self.js.memory_limit(),
+            js_memory_limit: self.own_js().memory_limit(),
             #[cfg(feature = "device-audio")]
             confirmed_generation: self.audible_source.as_ref().map(|source| source.generation),
         }
@@ -416,7 +416,9 @@ impl Session {
         fresh.core_settings_initialized = true;
         fresh.core_settings_owned = true;
         // Hosts feed the bus they hold, and controllers keep their values.
-        fresh.js.adopt_midi_input_bus(self.js.midi_input_bus());
+        fresh
+            .js
+            .adopt_midi_input_bus(self.own_js().midi_input_bus());
         fresh.recovery_epoch = self.recovery_epoch.saturating_add(1);
         fresh.set_js_memory_limit(checkpoint.js_memory_limit)?;
         fresh.transport = self.transport.clone();

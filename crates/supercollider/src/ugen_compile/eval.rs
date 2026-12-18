@@ -2,27 +2,42 @@ use super::*;
 
 impl<'r> GraphBuilder<'r> {
     pub(super) fn eval_val(&mut self, expr: &Expr) -> Result<GraphVal, Diagnostic> {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return Err(Diagnostic {
+                message: "supercollider: expression nesting limit exceeded in UGen graph"
+                    .to_owned(),
+                offset: Some(expr.span.start),
+            });
+        }
+        self.eval_depth += 1;
+        let res = self.eval_val_inner(expr);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn eval_val_inner(&mut self, expr: &Expr) -> Result<GraphVal, Diagnostic> {
         match &expr.kind {
             ExprKind::Number(n) => Ok(GraphVal::Sig(Signal::Mono(self.push_const(*n, expr.span)?))),
             ExprKind::Bool(b) => Ok(GraphVal::Bool(*b)),
-            ExprKind::Nil => Ok(GraphVal::Sig(Signal::Mono(
-                self.push_const(0.0, expr.span)?,
-            ))),
+            ExprKind::Nil => Ok(GraphVal::Nil),
             ExprKind::Inf => Ok(GraphVal::Sig(Signal::Mono(
                 self.push_const(1e9, expr.span)?,
             ))),
             ExprKind::EnvVar(name) => {
                 let key = format!("~{name}");
-                if let Some(val) = self.locals.get(&key).or_else(|| self.locals.get(name)) {
-                    return Ok(val.clone());
+                if let Some(val) = self.lookup_var(&key, expr.span)? {
+                    return Ok(val);
+                }
+                if let Some(val) = self.lookup_var(name, expr.span)? {
+                    return Ok(val);
                 }
                 Ok(GraphVal::Sig(Signal::Mono(
                     self.push_const(0.0, expr.span)?,
                 )))
             }
             ExprKind::Ident(name) => {
-                if let Some(val) = self.locals.get(name) {
-                    return Ok(val.clone());
+                if let Some(val) = self.lookup_var(name, expr.span)? {
+                    return Ok(val);
                 }
                 match name.as_str() {
                     "freq" => Ok(GraphVal::Sig(Signal::Mono(self.push(
@@ -46,20 +61,51 @@ impl<'r> GraphBuilder<'r> {
                     }),
                 }
             }
-            ExprKind::Block { params, body } => Ok(GraphVal::Closure {
-                params: Arc::from(params.as_slice()),
-                body: Arc::from(body.as_slice()),
-                env: Arc::new(self.locals.clone()),
-            }),
+            ExprKind::Block { params, body } => {
+                let mut captured = HashMap::new();
+                if !self.locals.is_empty() {
+                    let mut env_weight = 0usize;
+                    let mut keys: Vec<String> = self.locals.keys().cloned().collect();
+                    keys.sort();
+                    for k in keys {
+                        if params.iter().any(|p| p.name == k) {
+                            continue;
+                        }
+                        if let Some(v) = self.locals.get(&k)
+                            && block_mentions_name(body, &k, 0)
+                        {
+                            if graph_val_depth(v) >= MAX_GRAPH_VAL_DEPTH {
+                                return Err(Diagnostic {
+                                    message: "supercollider: value nesting depth limit exceeded"
+                                        .to_owned(),
+                                    offset: Some(expr.span.start),
+                                });
+                            }
+                            env_weight = env_weight.saturating_add(graph_val_weight(v));
+                            // Explicit clone to capture referenced local in closure environment.
+                            captured.insert(k, v.clone());
+                        }
+                    }
+                    self.charge_budget(env_weight, expr.span)?;
+                }
+                Ok(GraphVal::Closure {
+                    params: Arc::from(params.as_slice()),
+                    body: Arc::from(body.as_slice()),
+                    env: Arc::new(captured),
+                })
+            }
             ExprKind::Array(items) => {
-                let mut vals = Vec::with_capacity(items.len());
+                let mut vals = Vec::with_capacity(items.len().min(MAX_EVAL_VALUES));
                 let mut weight = 1usize;
                 for item in items {
                     let val = self.eval_val(item)?;
                     weight = weight.saturating_add(graph_val_weight(&val));
                     if weight > MAX_EVAL_VALUES {
+                        return Err(value_limit_err(expr.span));
+                    }
+                    if graph_val_depth(&val) >= MAX_GRAPH_VAL_DEPTH {
                         return Err(Diagnostic {
-                            message: "supercollider: expression value limit exceeded".to_owned(),
+                            message: "supercollider: value nesting depth limit exceeded".to_owned(),
                             offset: Some(expr.span.start),
                         });
                     }
@@ -87,7 +133,8 @@ impl<'r> GraphBuilder<'r> {
             }
             ExprKind::ListComp { body, clauses } => {
                 let mut out = Vec::new();
-                self.eval_list_comp_graph(body, clauses, 0, &mut out)?;
+                let mut weight = 1usize;
+                self.eval_list_comp_graph(body, clauses, 0, &mut out, &mut weight, expr.span)?;
                 Ok(GraphVal::List(out))
             }
             ExprKind::Group(stmts) => self.eval_stmt_list(stmts, expr.span),
@@ -106,18 +153,29 @@ impl<'r> GraphBuilder<'r> {
             }
             ExprKind::Index { receiver, index } => {
                 let recv = self.eval_val(receiver)?;
-                let idx = self.eval_const_num_in_graph(index).unwrap_or(0.0).max(0.0) as usize;
+                let idx = self
+                    .eval_const_num_in_graph(index)
+                    .filter(|n| n.is_finite())
+                    .unwrap_or(0.0)
+                    .max(0.0) as usize;
                 match recv {
                     GraphVal::Sig(Signal::Multi(chs)) => {
-                        let ch = chs.get(idx).or_else(|| chs.first()).copied().unwrap_or(0);
+                        let ch = match chs.get(idx).or_else(|| chs.first()).copied() {
+                            Some(id) => id,
+                            None => self.push_const(0.0, expr.span)?,
+                        };
                         Ok(GraphVal::Sig(Signal::Mono(ch)))
                     }
                     GraphVal::Sig(Signal::Mono(id)) => Ok(GraphVal::Sig(Signal::Mono(id))),
-                    GraphVal::List(items) => Ok(items
-                        .get(idx)
-                        .or_else(|| items.first())
-                        .cloned()
-                        .unwrap_or(GraphVal::Sig(Signal::Mono(0)))),
+                    GraphVal::List(items) => {
+                        if let Some(item) = items.get(idx).or_else(|| items.first()) {
+                            Ok(item.clone())
+                        } else {
+                            Ok(GraphVal::Sig(Signal::Mono(
+                                self.push_const(0.0, expr.span)?,
+                            )))
+                        }
+                    }
                     _ => Err(Diagnostic {
                         message: "supercollider: cannot index non-array value".to_owned(),
                         offset: Some(expr.span.start),
@@ -153,33 +211,42 @@ impl<'r> GraphBuilder<'r> {
                 let rs = r
                     .into_signal()
                     .unwrap_or(Signal::Mono(self.push_const(0.0, expr.span)?));
+                let build_arith = |a: usize, b: usize| -> Result<UgenOp, Diagnostic> {
+                    match op {
+                        BinOp::Add => Ok(UgenOp::Add(a, b)),
+                        BinOp::Sub => Ok(UgenOp::Sub(a, b)),
+                        BinOp::Mul => Ok(UgenOp::Mul(a, b)),
+                        BinOp::Div => Ok(UgenOp::Div(a, b)),
+                        BinOp::Mod => Ok(UgenOp::Mod(a, b)),
+                        BinOp::Pow => Ok(UgenOp::Pow(a, b)),
+                        _ => Err(Diagnostic {
+                            message: "supercollider: unsupported binary operator inside UGen graph"
+                                .to_owned(),
+                            offset: Some(expr.span.start),
+                        }),
+                    }
+                };
                 if *adverb == 't' || *adverb == 'x' {
                     let lch = ls.channels();
                     let rch = rs.channels();
                     let mut out_chs =
-                        Vec::with_capacity((lch.len() * rch.len()).min(MAX_DUP_VOICES));
-                    for &a in &lch {
+                        Vec::with_capacity(lch.len().saturating_mul(rch.len()).min(MAX_DUP_VOICES));
+                    'outer: for &a in &lch {
                         for &b in &rch {
                             if out_chs.len() >= MAX_DUP_VOICES {
-                                break;
+                                break 'outer;
                             }
-                            let node_op = match op {
-                                BinOp::Sub => UgenOp::Sub(a, b),
-                                BinOp::Mul => UgenOp::Mul(a, b),
-                                BinOp::Div => UgenOp::Div(a, b),
-                                BinOp::Mod => UgenOp::Mod(a, b),
-                                BinOp::Pow => UgenOp::Pow(a, b),
-                                _ => UgenOp::Add(a, b),
-                            };
+                            let node_op = build_arith(a, b)?;
                             out_chs.push(self.push_inferred(node_op, expr.span)?);
                         }
                     }
-                    return Ok(GraphVal::Sig(if out_chs.len() == 1 {
-                        Signal::Mono(out_chs[0])
-                    } else {
-                        Signal::Multi(out_chs)
-                    }));
+                    let sig = match Signal::from_ids(out_chs) {
+                        Some(s) => s,
+                        None => Signal::Mono(self.push_const(0.0, expr.span)?),
+                    };
+                    return Ok(GraphVal::Sig(sig));
                 }
+                let _ = build_arith(0, 0)?;
                 let node_sig = self.map_binary(&ls, &rs, expr.span, |a, b| match op {
                     BinOp::Sub => UgenOp::Sub(a, b),
                     BinOp::Mul => UgenOp::Mul(a, b),
@@ -191,21 +258,61 @@ impl<'r> GraphBuilder<'r> {
                 Ok(GraphVal::Sig(node_sig))
             }
             ExprKind::Binary { op, left, right } => {
-                if *op == BinOp::Coalesce {
-                    return if matches!(left.kind, ExprKind::Nil) {
-                        self.eval_val(right)
-                    } else {
-                        self.eval_val(left)
+                if matches!(op, BinOp::Coalesce | BinOp::CoalesceCall) {
+                    let lv = self.eval_val(left)?;
+                    if matches!(lv, GraphVal::Nil) {
+                        let rv = self.eval_val(right)?;
+                        if *op == BinOp::CoalesceCall
+                            && matches!(rv, GraphVal::Closure { .. } | GraphVal::Composed(_, _))
+                        {
+                            return self.call_graph_val(rv, Vec::new(), expr.span);
+                        }
+                        return Ok(rv);
+                    }
+                    return Ok(lv);
+                }
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let lv = self.eval_val(left)?;
+                    let Some(lb) = self.graph_val_as_const_bool(&lv) else {
+                        return Err(Diagnostic {
+                            message: "supercollider: logical operator requires constant operands in UGen graph"
+                                .to_owned(),
+                            offset: Some(expr.span.start),
+                        });
                     };
+                    if (*op == BinOp::And && !lb) || (*op == BinOp::Or && lb) {
+                        return Ok(GraphVal::Bool(lb));
+                    }
+                    let rv = self.eval_val(right)?;
+                    let Some(rb) = self.graph_val_as_const_bool(&rv) else {
+                        return Err(Diagnostic {
+                            message: "supercollider: logical operator requires constant operands in UGen graph"
+                                .to_owned(),
+                            offset: Some(expr.span.start),
+                        });
+                    };
+                    return Ok(GraphVal::Bool(rb));
+                }
+                if *op == BinOp::Range {
+                    let a = self.eval_const_num_in_graph(left).unwrap_or(0.0);
+                    let b = self.eval_const_num_in_graph(right).unwrap_or(a);
+                    let step = if a <= b { 1.0 } else { -1.0 };
+                    let mut out = Vec::new();
+                    let mut cur = a;
+                    while out.len() < MAX_DUP_VOICES
+                        && ((step > 0.0 && cur <= b + 1e-9) || (step < 0.0 && cur >= b - 1e-9))
+                    {
+                        out.push(GraphVal::Sig(Signal::Mono(
+                            self.push_const(cur, expr.span)?,
+                        )));
+                        cur += step;
+                    }
+                    return Ok(GraphVal::List(out));
                 }
                 if *op == BinOp::At {
                     let lv = self.eval_val(left)?;
                     let rv = self.eval_val(right)?;
-                    let idx = rv
-                        .into_signal()
-                        .and_then(|s| self.const_val(s.first()))
-                        .unwrap_or(0.0_f64)
-                        .max(0.0) as usize;
+                    let idx = self.try_const_num_val(&rv).unwrap_or(0.0_f64).max(0.0) as usize;
                     return Ok(match lv {
                         GraphVal::List(items) => {
                             if items.is_empty() {
@@ -215,7 +322,11 @@ impl<'r> GraphBuilder<'r> {
                             }
                         }
                         GraphVal::Sig(Signal::Multi(chs)) => {
-                            GraphVal::Sig(Signal::Mono(chs[idx % chs.len()]))
+                            if chs.is_empty() {
+                                GraphVal::Sig(Signal::Mono(self.push_const(0.0, expr.span)?))
+                            } else {
+                                GraphVal::Sig(Signal::Mono(chs[idx % chs.len()]))
+                            }
                         }
                         other => other,
                     });
@@ -223,14 +334,11 @@ impl<'r> GraphBuilder<'r> {
                 if *op == BinOp::Compose {
                     let l = self.eval_val(left)?;
                     let r = self.eval_val(right)?;
-                    return Ok(GraphVal::Composed(Box::new(l), Box::new(r)));
+                    return checked_composed(l, r, expr.span);
                 }
                 if *op == BinOp::Dup {
-                    let count = self
-                        .eval_const_num_in_graph(right)
-                        .filter(|n| n.is_finite())
-                        .unwrap_or(2.0)
-                        .clamp(1.0, MAX_DUP_VOICES as f64) as usize;
+                    let raw = self.eval_const_num_in_graph(right).unwrap_or(2.0);
+                    let count = clamp_count(raw, 1, MAX_DUP_VOICES, 2);
                     return self.eval_dup(left, count, expr.span);
                 }
                 if *op == BinOp::Concat {
@@ -258,58 +366,83 @@ impl<'r> GraphBuilder<'r> {
                 }
                 let l_val = self.eval_val(left)?;
                 let r_val = self.eval_val(right)?;
-                if let GraphVal::Demand(ref spec) = l_val
-                    && let Some(c) = self.eval_const_num_in_graph(right)
-                {
-                    let inner = spec.clone();
-                    let wrapped = match op {
-                        BinOp::Add => DemandSpec::Affine {
-                            inner,
-                            mul: 1.0,
-                            add: c,
+                if matches!(
+                    op,
+                    BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                ) {
+                    let cmp = match (
+                        self.try_const_num_val(&l_val),
+                        self.try_const_num_val(&r_val),
+                    ) {
+                        (Some(a), Some(b)) => Some(match op {
+                            BinOp::Eq => (a - b).abs() < 1e-9,
+                            BinOp::Neq => (a - b).abs() >= 1e-9,
+                            BinOp::Lt => a < b,
+                            BinOp::Le => a <= b,
+                            BinOp::Gt => a > b,
+                            BinOp::Ge => a >= b,
+                            _ => false,
+                        }),
+                        _ => match (op, &l_val, &r_val) {
+                            (BinOp::Eq, GraphVal::Bool(a), GraphVal::Bool(b)) => Some(a == b),
+                            (BinOp::Neq, GraphVal::Bool(a), GraphVal::Bool(b)) => Some(a != b),
+                            (BinOp::Eq, GraphVal::Str(a), GraphVal::Str(b)) => Some(a == b),
+                            (BinOp::Neq, GraphVal::Str(a), GraphVal::Str(b)) => Some(a != b),
+                            (BinOp::Eq, GraphVal::Nil, GraphVal::Nil) => Some(true),
+                            (BinOp::Neq, GraphVal::Nil, GraphVal::Nil) => Some(false),
+                            (BinOp::Eq, GraphVal::Nil, _) | (BinOp::Eq, _, GraphVal::Nil) => {
+                                Some(false)
+                            }
+                            (BinOp::Neq, GraphVal::Nil, _) | (BinOp::Neq, _, GraphVal::Nil) => {
+                                Some(true)
+                            }
+                            _ => None,
                         },
-                        BinOp::Sub => DemandSpec::Affine {
-                            inner,
-                            mul: 1.0,
-                            add: -c,
-                        },
-                        BinOp::Mul => DemandSpec::Affine {
-                            inner,
-                            mul: c,
-                            add: 0.0,
-                        },
-                        BinOp::Div if c.abs() > 1e-12 => DemandSpec::Affine {
-                            inner,
-                            mul: 1.0 / c,
-                            add: 0.0,
-                        },
-                        _ => *inner,
                     };
-                    return Ok(GraphVal::Demand(Box::new(wrapped)));
+                    return match cmp {
+                        Some(res) => Ok(GraphVal::Bool(res)),
+                        None => Err(Diagnostic {
+                            message:
+                                "supercollider: comparison requires constant operands in UGen graph"
+                                    .to_owned(),
+                            offset: Some(expr.span.start),
+                        }),
+                    };
+                }
+                if let GraphVal::Demand(ref spec) = l_val
+                    && let Some(c) = self.try_const_num_val(&r_val)
+                {
+                    let wrapped = match op {
+                        BinOp::Add => DemandSpec::with_affine((**spec).clone(), 1.0, c),
+                        BinOp::Sub => DemandSpec::with_affine((**spec).clone(), 1.0, -c),
+                        BinOp::Mul => DemandSpec::with_affine((**spec).clone(), c, 0.0),
+                        BinOp::Div if c.abs() > 1e-12 => {
+                            DemandSpec::with_affine((**spec).clone(), 1.0 / c, 0.0)
+                        }
+                        _ => (**spec).clone(),
+                    };
+                    return Ok(GraphVal::Demand(checked_demand(wrapped, expr.span)?));
                 }
                 if let GraphVal::Demand(ref spec) = r_val
-                    && let Some(c) = self.eval_const_num_in_graph(left)
+                    && let Some(c) = self.try_const_num_val(&l_val)
                 {
-                    let inner = spec.clone();
                     let wrapped = match op {
-                        BinOp::Add => DemandSpec::Affine {
-                            inner,
-                            mul: 1.0,
-                            add: c,
-                        },
-                        BinOp::Sub => DemandSpec::Affine {
-                            inner,
-                            mul: -1.0,
-                            add: c,
-                        },
-                        BinOp::Mul => DemandSpec::Affine {
-                            inner,
-                            mul: c,
-                            add: 0.0,
-                        },
-                        _ => *inner,
+                        BinOp::Add => DemandSpec::with_affine((**spec).clone(), 1.0, c),
+                        BinOp::Sub => DemandSpec::with_affine((**spec).clone(), -1.0, c),
+                        BinOp::Mul => DemandSpec::with_affine((**spec).clone(), c, 0.0),
+                        _ => (**spec).clone(),
                     };
-                    return Ok(GraphVal::Demand(Box::new(wrapped)));
+                    return Ok(GraphVal::Demand(checked_demand(wrapped, expr.span)?));
+                }
+                if !matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow
+                ) {
+                    return Err(Diagnostic {
+                        message: "supercollider: unsupported binary operator inside UGen graph"
+                            .to_owned(),
+                        offset: Some(expr.span.start),
+                    });
                 }
                 let l = l_val.into_signal().ok_or_else(|| Diagnostic {
                     message: "supercollider: expected signal on left side of operator".to_owned(),
@@ -324,7 +457,6 @@ impl<'r> GraphBuilder<'r> {
                     &r,
                     expr.span,
                     |a, b| match op {
-                        BinOp::Add => UgenOp::Add(a, b),
                         BinOp::Sub => UgenOp::Sub(a, b),
                         BinOp::Mul => UgenOp::Mul(a, b),
                         BinOp::Div => UgenOp::Div(a, b),
@@ -360,36 +492,80 @@ impl<'r> GraphBuilder<'r> {
         if let ExprKind::Block { params, body } = &target.kind {
             let capped = count.clamp(1, MAX_DUP_VOICES);
             let mut chs = Vec::with_capacity(capped);
-            let saved = self.locals.clone();
-            for i in 0..capped {
-                if let Some(first_param) = params.first() {
-                    let idx_id = self.push_const(i as f64, first_param.span)?;
-                    self.locals.insert(
-                        first_param.name.clone(),
-                        GraphVal::Sig(Signal::Mono(idx_id)),
-                    );
+            let mut saved_bindings: Vec<(String, Option<GraphVal>)> = Vec::new();
+            let mut save_key = |locals: &HashMap<String, GraphVal>, name: &str| {
+                if !saved_bindings.iter().any(|(k, _)| k == name) {
+                    saved_bindings.push((name.to_owned(), locals.get(name).cloned()));
                 }
-                let v = self.eval_stmt_list(body, span)?;
-                if let Some(sig) = v.into_signal() {
-                    chs.extend(sig.channels());
-                }
-                self.locals = saved.clone();
+            };
+            if let Some(first_param) = params.first() {
+                save_key(&self.locals, &first_param.name);
             }
-            if chs.is_empty() {
+            for stmt in body {
+                if let Stmt::VarDecl { bindings, .. } = stmt {
+                    for (name, _) in bindings {
+                        save_key(&self.locals, name);
+                    }
+                }
+            }
+            let res = (|| {
+                for i in 0..capped {
+                    if let Some(first_param) = params.first() {
+                        let idx_id = self.push_const(i as f64, first_param.span)?;
+                        self.locals.insert(
+                            first_param.name.clone(),
+                            GraphVal::Sig(Signal::Mono(idx_id)),
+                        );
+                    }
+                    let v = self.eval_stmt_list(body, span)?;
+                    if let Some(sig) = v.into_signal() {
+                        for id in sig.channels() {
+                            if chs.len() >= MAX_DUP_VOICES {
+                                return Err(value_limit_err(span));
+                            }
+                            chs.push(id);
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            for (k, prev) in saved_bindings {
+                match prev {
+                    Some(v) => {
+                        self.locals.insert(k, v);
+                    }
+                    None => {
+                        self.locals.remove(&k);
+                    }
+                }
+            }
+            res?;
+            let Some(sig) = Signal::from_ids(chs) else {
                 return Err(Diagnostic {
                     message: "supercollider: dup block produced no signal".to_owned(),
                     offset: Some(span.start),
                 });
-            }
-            return Ok(GraphVal::Sig(if chs.len() == 1 {
-                Signal::Mono(chs[0])
-            } else {
-                Signal::Multi(chs)
-            }));
+            };
+            return Ok(GraphVal::Sig(sig));
         }
-        let sig = self.eval_expr(target)?;
-        let base = sig.first();
-        Ok(GraphVal::Sig(Signal::Multi(vec![base; count.clamp(1, 16)])))
+        let val = self.eval_val(target)?;
+        let capped = count.clamp(1, 16);
+        let sig = val.into_signal().ok_or_else(|| Diagnostic {
+            message: "supercollider: expected signal expression inside UGen graph".to_owned(),
+            offset: Some(target.span.start),
+        })?;
+        match sig {
+            Signal::Mono(id) => Ok(GraphVal::Sig(
+                Signal::from_ids(vec![id; capped]).unwrap_or(Signal::Mono(id)),
+            )),
+            Signal::Multi(ids) => {
+                let single = GraphVal::Sig(Signal::Multi(ids));
+                if graph_val_weight(&single).saturating_mul(capped) > MAX_EVAL_VALUES {
+                    return Err(value_limit_err(span));
+                }
+                checked_list(vec![single; capped], span)
+            }
+        }
     }
 
     pub(super) fn eval_list_comp_graph(
@@ -398,13 +574,32 @@ impl<'r> GraphBuilder<'r> {
         clauses: &[CompClause],
         idx: usize,
         out: &mut Vec<GraphVal>,
+        weight: &mut usize,
+        span: Span,
     ) -> Result<(), Diagnostic> {
+        if idx >= MAX_CLOSURE_CALL_DEPTH {
+            return Err(Diagnostic {
+                message: "supercollider: list comprehension nesting limit exceeded".to_owned(),
+                offset: Some(span.start),
+            });
+        }
         if out.len() >= MAX_DUP_VOICES || self.list_comp_iters >= MAX_LIST_COMP_ITERS {
             return Ok(());
         }
         self.list_comp_iters = self.list_comp_iters.saturating_add(1);
         let Some(clause) = clauses.get(idx) else {
-            out.push(self.eval_val(body)?);
+            let val = self.eval_val(body)?;
+            *weight = weight.saturating_add(graph_val_weight(&val));
+            if *weight > MAX_EVAL_VALUES {
+                return Err(value_limit_err(span));
+            }
+            if graph_val_depth(&val) >= MAX_GRAPH_VAL_DEPTH {
+                return Err(Diagnostic {
+                    message: "supercollider: value nesting depth limit exceeded".to_owned(),
+                    offset: Some(span.start),
+                });
+            }
+            out.push(val);
             return Ok(());
         };
         match clause {
@@ -424,7 +619,7 @@ impl<'r> GraphBuilder<'r> {
                         break;
                     }
                     let saved = self.locals.insert(name.clone(), item);
-                    let res = self.eval_list_comp_graph(body, clauses, idx + 1, out);
+                    let res = self.eval_list_comp_graph(body, clauses, idx + 1, out, weight, span);
                     match saved {
                         Some(prev) => {
                             self.locals.insert(name.clone(), prev);
@@ -444,14 +639,14 @@ impl<'r> GraphBuilder<'r> {
                     _ => true,
                 };
                 if passed {
-                    self.eval_list_comp_graph(body, clauses, idx + 1, out)?;
+                    self.eval_list_comp_graph(body, clauses, idx + 1, out, weight, span)?;
                 }
                 Ok(())
             }
             CompClause::Let { name, value } => {
                 let v = self.eval_val(value)?;
                 let saved = self.locals.insert(name.clone(), v);
-                let res = self.eval_list_comp_graph(body, clauses, idx + 1, out);
+                let res = self.eval_list_comp_graph(body, clauses, idx + 1, out, weight, span);
                 match saved {
                     Some(prev) => {
                         self.locals.insert(name.clone(), prev);
@@ -567,8 +762,8 @@ impl<'r> GraphBuilder<'r> {
                         },
                         span,
                     };
-                    let spec = self.extract_demand_spec(&d_expr);
-                    return Ok(GraphVal::Demand(Box::new(spec)));
+                    let spec = self.extract_demand_spec(&d_expr, 0)?;
+                    return Ok(GraphVal::Demand(checked_demand(spec, span)?));
                 }
                 "IRand" => {
                     let lo = args
@@ -675,16 +870,22 @@ impl<'r> GraphBuilder<'r> {
                     return Ok(GraphVal::Sig(chain));
                 }
                 "LocalBuf" => {
-                    let frames = args
-                        .first()
-                        .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                        .unwrap_or(2048.0)
-                        .clamp(16.0, 480_000.0) as usize;
-                    let channels = args
-                        .get(1)
-                        .and_then(|a| self.eval_const_num_in_graph(&a.value))
-                        .unwrap_or(1.0)
-                        .clamp(1.0, 2.0) as usize;
+                    let frames = clamp_count(
+                        args.first()
+                            .and_then(|a| self.eval_const_num_in_graph(&a.value))
+                            .unwrap_or(2048.0),
+                        16,
+                        480_000,
+                        2048,
+                    );
+                    let channels = clamp_count(
+                        args.get(1)
+                            .and_then(|a| self.eval_const_num_in_graph(&a.value))
+                            .unwrap_or(1.0),
+                        1,
+                        2,
+                        1,
+                    );
                     let bufnum = self.server.alloc_buffer(|id| BufferRequest::Alloc {
                         bufnum: id,
                         frames,
@@ -718,6 +919,13 @@ impl<'r> GraphBuilder<'r> {
                     });
                 }
                 self.call_depth += 1;
+                let env_weight = env
+                    .values()
+                    .fold(env.len(), |acc, v| acc.saturating_add(graph_val_weight(v)));
+                if let Err(err) = self.charge_budget(env_weight, span) {
+                    self.call_depth -= 1;
+                    return Err(err);
+                }
                 let saved = std::mem::replace(&mut self.locals, env.as_ref().clone());
                 let result = (|| {
                     for (i, p) in params.iter().enumerate() {
@@ -738,14 +946,15 @@ impl<'r> GraphBuilder<'r> {
             }
             GraphVal::Composed(outer, inner) => {
                 if self.compose_depth >= MAX_COMPOSE_DEPTH {
-                    return Ok(arg_vals
-                        .into_iter()
-                        .next()
-                        .unwrap_or(GraphVal::Sig(Signal::Mono(0))));
+                    return match arg_vals.into_iter().next() {
+                        Some(v) => Ok(v),
+                        None => Ok(GraphVal::Sig(Signal::Mono(self.push_const(0.0, span)?))),
+                    };
                 }
                 self.compose_depth += 1;
-                let mid = self.call_graph_val(*inner, arg_vals, span)?;
-                let res = self.call_graph_val(*outer, vec![mid], span);
+                let res = self
+                    .call_graph_val(*inner, arg_vals, span)
+                    .and_then(|mid| self.call_graph_val(*outer, vec![mid], span));
                 self.compose_depth -= 1;
                 res
             }
@@ -754,5 +963,101 @@ impl<'r> GraphBuilder<'r> {
                 offset: Some(span.start),
             }),
         }
+    }
+
+    fn graph_val_as_const_bool(&self, val: &GraphVal) -> Option<bool> {
+        match val {
+            GraphVal::Bool(b) => Some(*b),
+            GraphVal::Nil => Some(false),
+            _ => self.try_const_num_val(val).map(|n| n != 0.0),
+        }
+    }
+}
+
+fn block_mentions_name(stmts: &[Stmt], target: &str, depth: usize) -> bool {
+    if depth > MAX_EVAL_DEPTH {
+        return true;
+    }
+    let env_bare = target.strip_prefix('~');
+    for stmt in stmts {
+        match stmt {
+            Stmt::VarDecl { bindings, .. } => {
+                for (_, init) in bindings {
+                    if init
+                        .as_ref()
+                        .is_some_and(|e| expr_mentions_name(e, target, env_bare, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+            }
+            Stmt::Expr(e) => {
+                if expr_mentions_name(e, target, env_bare, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn expr_mentions_name(
+    expr: &Expr,
+    target: &str,
+    env_bare: Option<&str>,
+    depth: usize,
+) -> bool {
+    if depth > MAX_EVAL_DEPTH {
+        return true;
+    }
+    match &expr.kind {
+        ExprKind::Ident(n) => n == target,
+        ExprKind::EnvVar(n) => n == target || env_bare == Some(n.as_str()),
+        ExprKind::Block { body, .. } | ExprKind::Group(body) => {
+            block_mentions_name(body, target, depth + 1)
+        }
+        ExprKind::Array(items) => items
+            .iter()
+            .any(|e| expr_mentions_name(e, target, env_bare, depth + 1)),
+        ExprKind::Assign { value, .. } | ExprKind::Unary { expr: value, .. } => {
+            expr_mentions_name(value, target, env_bare, depth + 1)
+        }
+        ExprKind::Index { receiver, index } => {
+            expr_mentions_name(receiver, target, env_bare, depth + 1)
+                || expr_mentions_name(index, target, env_bare, depth + 1)
+        }
+        ExprKind::Binary { left, right, .. } | ExprKind::AdverbBinary { left, right, .. } => {
+            expr_mentions_name(left, target, env_bare, depth + 1)
+                || expr_mentions_name(right, target, env_bare, depth + 1)
+        }
+        ExprKind::Call { callee, args } => {
+            expr_mentions_name(callee, target, env_bare, depth + 1)
+                || args
+                    .iter()
+                    .any(|a| expr_mentions_name(&a.value, target, env_bare, depth + 1))
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_mentions_name(receiver, target, env_bare, depth + 1)
+                || args
+                    .iter()
+                    .any(|a| expr_mentions_name(&a.value, target, env_bare, depth + 1))
+        }
+        ExprKind::SteppedRange { start, second, end } => {
+            expr_mentions_name(start, target, env_bare, depth + 1)
+                || expr_mentions_name(second, target, env_bare, depth + 1)
+                || expr_mentions_name(end, target, env_bare, depth + 1)
+        }
+        ExprKind::ListComp { body, clauses } => {
+            expr_mentions_name(body, target, env_bare, depth + 1)
+                || clauses.iter().any(|c| match c {
+                    CompClause::Bind { iter, .. } => {
+                        expr_mentions_name(iter, target, env_bare, depth + 1)
+                    }
+                    CompClause::Guard(e) | CompClause::Let { value: e, .. } => {
+                        expr_mentions_name(e, target, env_bare, depth + 1)
+                    }
+                })
+        }
+        _ => false,
     }
 }

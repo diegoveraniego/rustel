@@ -8,441 +8,553 @@ impl ProgramCompiler {
         args: &[Arg],
         orig: &Expr,
     ) -> Result<TopVal, Diagnostic> {
-        // Class constructors: `Bus.audio`, `Bus.control`, `Group.head`, `Synth.new`, `Buffer.read`, `Scale.minor`, `Tuning.just`, `NetAddr.new`, `MIDIOut.new`.
-        if let Some(class) = ident_name(receiver) {
-            match (class, method) {
-                ("Dictionary" | "IdentityDictionary" | "Event", "new") => {
-                    return Ok(TopVal::Event(HashMap::new()));
-                }
-                ("Dictionary" | "IdentityDictionary" | "Event", "newFrom") => {
-                    let mut map = HashMap::new();
-                    if let Some(a0) = args.first()
-                        && let TopVal::Array(items) = self.eval_top_value(&a0.value)?
-                    {
-                        for pair in items.as_chunks::<2>().0 {
-                            if let Some(k) = pair[0].as_str_or_sym() {
-                                map.insert(k.to_owned(), pair[1].clone());
-                            }
+        self.eval_top_method_value_inner(receiver, method, args, orig)
+            .map(|(v, _)| v)
+    }
+
+    /// Evaluate a method call while also reporting whether the evaluated receiver
+    /// was a primitive scalar/array (used to report unknown methods without
+    /// re-evaluating `receiver`).
+    pub(super) fn eval_top_method_value_inner(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Arg],
+        orig: &Expr,
+    ) -> Result<(TopVal, bool), Diagnostic> {
+        if let Some(val) = self.eval_class_method_opt(receiver, method, args, orig)? {
+            return Ok((val, false));
+        }
+        let recv = self.eval_top_value(receiver)?;
+        let recv_is_value = matches!(
+            recv,
+            TopVal::Num(_) | TopVal::Bool(_) | TopVal::Str(_) | TopVal::Sym(_) | TopVal::Array(_)
+        );
+        let val = self.eval_instance_method(receiver, recv, method, args, orig)?;
+        Ok((val, recv_is_value))
+    }
+
+    fn eval_class_method_opt(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Arg],
+        orig: &Expr,
+    ) -> Result<Option<TopVal>, Diagnostic> {
+        let Some(class) = ident_name(receiver) else {
+            return Ok(None);
+        };
+        let is_known_class_method = matches!(
+            (class, method),
+            (
+                "Dictionary" | "IdentityDictionary" | "Event",
+                "new" | "newFrom"
+            ) | ("Set" | "IdentitySet", "new" | "newFrom")
+                | ("List" | "Array" | "Order", "new" | "newFrom")
+                | ("ProxySpace", "push" | "new")
+                | ("Bus", "audio" | "control")
+                | (
+                    "Group" | "Synth",
+                    "new" | "head" | "tail" | "before" | "after"
+                )
+                | (
+                    "Buffer",
+                    "read"
+                        | "readChannel"
+                        | "alloc"
+                        | "loadCollection"
+                        | "sine1"
+                        | "sine2"
+                        | "sine3"
+                        | "cheby"
+                        | "allocConsecutive"
+                )
+                | ("Scale" | "Tuning", _)
+                | ("NetAddr" | "Routine" | "Task", "new")
+                | ("MIDIOut", "new" | "newByName")
+                | (
+                    "Array",
+                    "fill"
+                        | "series"
+                        | "fib"
+                        | "geom"
+                        | "rand"
+                        | "exprand"
+                        | "interpolation"
+                        | "iota"
+                )
+        );
+        if !is_known_class_method {
+            return Ok(None);
+        }
+        self.eval_class_method(class, receiver, method, args, orig)
+            .map(Some)
+    }
+
+    fn eval_class_method(
+        &mut self,
+        class: &str,
+        receiver: &Expr,
+        method: &str,
+        args: &[Arg],
+        orig: &Expr,
+    ) -> Result<TopVal, Diagnostic> {
+        match (class, method) {
+            ("Dictionary" | "IdentityDictionary" | "Event", "new") => {
+                Ok(TopVal::Event(HashMap::new()))
+            }
+            ("Dictionary" | "IdentityDictionary" | "Event", "newFrom") => {
+                let mut map = HashMap::new();
+                let mut weight = 1usize;
+                if let Some(a0) = args.first()
+                    && let TopVal::Array(items) = self.eval_top_value(&a0.value)?
+                {
+                    for pair in items.as_chunks::<2>().0 {
+                        if let Some(k) = pair[0].as_str_or_sym() {
+                            Self::ensure_depth(
+                                top_val_depth(&pair[1]).saturating_add(1),
+                                orig.span,
+                            )?;
+                            weight = weight
+                                .saturating_add(1 + k.len() / 64)
+                                .saturating_add(top_val_weight(&pair[1]));
+                            Self::ensure_weight(weight, 1, orig.span)?;
+                            map.insert(k.to_owned(), pair[1].clone());
                         }
                     }
-                    return Ok(TopVal::Event(map));
                 }
-                ("Set" | "IdentitySet", "newFrom") => {
-                    let mut out = Vec::new();
-                    if let Some(a0) = args.first()
-                        && let TopVal::Array(items) = self.eval_top_value(&a0.value)?
-                    {
-                        for item in items {
-                            if !out.iter().any(|existing| top_val_eq(existing, &item)) {
-                                out.push(item);
-                            }
+                Ok(TopVal::Event(map))
+            }
+            ("Set" | "IdentitySet", "newFrom") => {
+                let mut out = Vec::new();
+                if let Some(a0) = args.first()
+                    && let TopVal::Array(items) = self.eval_top_value(&a0.value)?
+                {
+                    for item in items {
+                        self.bump_steps(out.len().max(1), orig.span)?;
+                        if !out.iter().any(|existing| top_val_eq(existing, &item)) {
+                            out.push(item);
                         }
                     }
-                    return Ok(TopVal::Array(out));
                 }
-                ("List" | "Array" | "Order", "newFrom") => {
-                    if let Some(a0) = args.first()
-                        && let TopVal::Array(items) = self.eval_top_value(&a0.value)?
-                    {
-                        return Ok(TopVal::Array(items));
-                    }
-                    return Ok(TopVal::Array(Vec::new()));
+                Ok(TopVal::Array(out))
+            }
+            ("List" | "Array" | "Order", "newFrom") => {
+                if let Some(a0) = args.first()
+                    && let TopVal::Array(items) = self.eval_top_value(&a0.value)?
+                {
+                    return Ok(TopVal::Array(items));
                 }
-                ("List" | "Array" | "Set" | "IdentitySet" | "Order", "new") => {
-                    return Ok(TopVal::Array(Vec::new()));
-                }
-                ("ProxySpace", "push" | "new") => {
-                    self.jit.proxy_space_active = true;
-                    return Ok(TopVal::Nil);
-                }
-                ("Bus", "audio") => {
-                    let ch = args
+                Ok(TopVal::Array(Vec::new()))
+            }
+            ("List" | "Array" | "Set" | "IdentitySet" | "Order", "new") => {
+                Ok(TopVal::Array(Vec::new()))
+            }
+            ("ProxySpace", "push" | "new") => {
+                self.jit.proxy_space_active = true;
+                Ok(TopVal::Nil)
+            }
+            ("Bus", "audio") => {
+                let ch = args
+                    .get(1)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(2.0) as usize;
+                Ok(TopVal::Bus(self.server.alloc_audio_bus(ch)))
+            }
+            ("Bus", "control") => {
+                let ch = args
+                    .get(1)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(1.0) as usize;
+                Ok(TopVal::Bus(self.server.alloc_control_bus(ch)))
+            }
+            ("Group", "new" | "head" | "tail" | "before" | "after") => {
+                let action = match method {
+                    "head" => AddAction::AddToHead,
+                    "tail" => AddAction::AddToTail,
+                    "before" => AddAction::AddBefore,
+                    "after" => AddAction::AddAfter,
+                    _ => args
                         .get(1)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(2.0) as usize;
-                    return Ok(TopVal::Bus(self.server.alloc_audio_bus(ch)));
-                }
-                ("Bus", "control") => {
-                    let ch = args
-                        .get(1)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(1.0) as usize;
-                    return Ok(TopVal::Bus(self.server.alloc_control_bus(ch)));
-                }
-                ("Group", "new" | "head" | "tail" | "before" | "after") => {
-                    let action = match method {
-                        "head" => AddAction::AddToHead,
-                        "tail" => AddAction::AddToTail,
-                        "before" => AddAction::AddBefore,
-                        "after" => AddAction::AddAfter,
-                        _ => args
-                            .get(1)
-                            .and_then(|a| match &a.value.kind {
-                                ExprKind::Symbol(s) => Some(AddAction::from_symbol(s)),
-                                _ => None,
-                            })
-                            .unwrap_or(AddAction::AddToHead),
-                    };
-                    let target_id = args.first().and_then(|a| self.extract_node_id(&a.value));
-                    return Ok(TopVal::Group(self.server.create_group(target_id, action)));
-                }
-                ("Synth", "new" | "head" | "tail" | "before" | "after") => {
-                    let (action, target_first) = match method {
-                        "head" => (AddAction::AddToHead, true),
-                        "tail" => (AddAction::AddToTail, true),
-                        "before" => (AddAction::AddBefore, true),
-                        "after" => (AddAction::AddAfter, true),
-                        _ => (AddAction::AddToHead, false),
-                    };
-                    return self.eval_synth_ctor(args, action, target_first, orig.span);
-                }
-                ("Buffer", "read" | "readChannel") => {
-                    let path = args
-                        .get(1)
-                        .and_then(|a| self.eval_sym_or_str(&a.value))
-                        .unwrap_or_else(|| "bd".to_owned());
-                    let start_frame = args
-                        .get(2)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 2_000_000.0) as usize;
-                    let num_frames = args
-                        .get(3)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .filter(|n| n.is_finite() && *n > 0.0)
-                        .map(|n| n.clamp(1.0, 2_000_000.0) as usize);
-                    let id = self.server.alloc_buffer(|bufnum| BufferRequest::Read {
+                        .and_then(|a| match &a.value.kind {
+                            ExprKind::Symbol(s) => Some(AddAction::from_symbol(s)),
+                            _ => None,
+                        })
+                        .unwrap_or(AddAction::AddToHead),
+                };
+                let target_id = args.first().and_then(|a| self.extract_node_id(&a.value));
+                Ok(TopVal::Group(self.server.create_group(target_id, action)))
+            }
+            ("Synth", "new" | "head" | "tail" | "before" | "after") => {
+                let (action, target_first) = match method {
+                    "head" => (AddAction::AddToHead, true),
+                    "tail" => (AddAction::AddToTail, true),
+                    "before" => (AddAction::AddBefore, true),
+                    "after" => (AddAction::AddAfter, true),
+                    _ => (AddAction::AddToHead, false),
+                };
+                self.eval_synth_ctor(args, action, target_first, orig.span)
+            }
+            ("Buffer", "read" | "readChannel") => {
+                let path = args
+                    .get(1)
+                    .and_then(|a| self.eval_sym_or_str(&a.value))
+                    .unwrap_or_else(|| "bd".to_owned());
+                let start_frame = args
+                    .get(2)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 2_000_000.0) as usize;
+                let num_frames = args
+                    .get(3)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .map(|n| n.clamp(1.0, 2_000_000.0) as usize);
+                let id = self.server.alloc_buffer(|bufnum| BufferRequest::Read {
+                    bufnum,
+                    path,
+                    start_frame,
+                    num_frames,
+                });
+                Ok(TopVal::Buffer(id))
+            }
+            ("Buffer", "alloc") => {
+                let frames = args
+                    .get(1)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(4096.0)
+                    .clamp(16.0, 480_000.0) as usize;
+                let channels = args
+                    .get(2)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(1.0)
+                    .clamp(1.0, 2.0) as usize;
+                let id = self.server.alloc_buffer(|bufnum| BufferRequest::Alloc {
+                    bufnum,
+                    frames,
+                    channels,
+                });
+                Ok(TopVal::Buffer(id))
+            }
+            ("Buffer", "loadCollection") => {
+                let samples: Vec<f32> = args
+                    .get(1)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .map(|v| match v {
+                        TopVal::Array(items) => items
+                            .iter()
+                            .filter_map(TopVal::as_num)
+                            .map(|x| x as f32)
+                            .collect(),
+                        _ => Vec::new(),
+                    })
+                    .unwrap_or_default();
+                let channels = args
+                    .get(2)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(1.0)
+                    .clamp(1.0, 2.0) as usize;
+                let id = self
+                    .server
+                    .alloc_buffer(|bufnum| BufferRequest::Collection {
                         bufnum,
-                        path,
-                        start_frame,
-                        num_frames,
+                        channels,
+                        samples,
                     });
-                    return Ok(TopVal::Buffer(id));
-                }
-                ("Buffer", "alloc") => {
-                    let frames = args
-                        .get(1)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(4096.0)
-                        .clamp(16.0, 480_000.0) as usize;
-                    let channels = args
-                        .get(2)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(1.0)
-                        .clamp(1.0, 2.0) as usize;
+                Ok(TopVal::Buffer(id))
+            }
+            ("Buffer", "sine1" | "sine2" | "sine3") => {
+                let amps: Vec<f64> = args
+                    .get(1)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .map(|v| match v {
+                        TopVal::Array(items) => items
+                            .iter()
+                            .take(MAX_WAVETABLE_HARMONICS)
+                            .filter_map(TopVal::as_num)
+                            .map(|a| if a.is_finite() { a } else { 0.0 })
+                            .collect(),
+                        _ => vec![1.0],
+                    })
+                    .unwrap_or_else(|| vec![1.0]);
+                let id = self.server.alloc_buffer(|bufnum| BufferRequest::SineTable {
+                    bufnum,
+                    frames: 2048,
+                    amps,
+                });
+                Ok(TopVal::Buffer(id))
+            }
+            ("Buffer", "cheby") => {
+                let amps: Vec<f64> = args
+                    .get(1)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .map(|v| match v {
+                        TopVal::Array(items) => items
+                            .iter()
+                            .take(MAX_WAVETABLE_HARMONICS)
+                            .filter_map(TopVal::as_num)
+                            .map(|a| if a.is_finite() { a } else { 0.0 })
+                            .collect(),
+                        _ => vec![1.0],
+                    })
+                    .unwrap_or_else(|| vec![1.0]);
+                let id = self
+                    .server
+                    .alloc_buffer(|bufnum| BufferRequest::ChebyTable {
+                        bufnum,
+                        frames: 2048,
+                        amps,
+                    });
+                Ok(TopVal::Buffer(id))
+            }
+            ("Buffer", "allocConsecutive") => {
+                let count = args
+                    .first()
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(4.0)
+                    .clamp(1.0, 16.0) as usize;
+                let frames = args
+                    .get(2)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(2048.0)
+                    .clamp(16.0, 65_536.0) as usize;
+                let channels = args
+                    .get(3)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(1.0)
+                    .clamp(1.0, 2.0) as usize;
+                let mut bufs = Vec::with_capacity(count);
+                for _ in 0..count {
                     let id = self.server.alloc_buffer(|bufnum| BufferRequest::Alloc {
                         bufnum,
                         frames,
                         channels,
                     });
-                    return Ok(TopVal::Buffer(id));
+                    bufs.push(TopVal::Buffer(id));
                 }
-                ("Buffer", "loadCollection") => {
-                    let samples: Vec<f32> = args
-                        .get(1)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .map(|v| match v {
-                            TopVal::Array(items) => items
-                                .iter()
-                                .filter_map(TopVal::as_num)
-                                .map(|x| x as f32)
-                                .collect(),
-                            _ => Vec::new(),
-                        })
-                        .unwrap_or_default();
-                    let channels = args
-                        .get(2)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(1.0)
-                        .clamp(1.0, 2.0) as usize;
-                    let id = self
-                        .server
-                        .alloc_buffer(|bufnum| BufferRequest::Collection {
-                            bufnum,
-                            channels,
-                            samples,
-                        });
-                    return Ok(TopVal::Buffer(id));
-                }
-                ("Buffer", "sine1" | "sine2" | "sine3") => {
-                    let amps: Vec<f64> = args
-                        .get(1)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .map(|v| match v {
-                            TopVal::Array(items) => {
-                                items.iter().filter_map(TopVal::as_num).collect()
-                            }
-                            _ => vec![1.0],
-                        })
-                        .unwrap_or_else(|| vec![1.0]);
-                    let id = self.server.alloc_buffer(|bufnum| BufferRequest::SineTable {
-                        bufnum,
-                        frames: 2048,
-                        amps,
-                    });
-                    return Ok(TopVal::Buffer(id));
-                }
-                ("Buffer", "cheby") => {
-                    let amps: Vec<f64> = args
-                        .get(1)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .map(|v| match v {
-                            TopVal::Array(items) => {
-                                items.iter().filter_map(TopVal::as_num).collect()
-                            }
-                            _ => vec![1.0],
-                        })
-                        .unwrap_or_else(|| vec![1.0]);
-                    let id = self
-                        .server
-                        .alloc_buffer(|bufnum| BufferRequest::ChebyTable {
-                            bufnum,
-                            frames: 2048,
-                            amps,
-                        });
-                    return Ok(TopVal::Buffer(id));
-                }
-                ("Buffer", "allocConsecutive") => {
-                    let count = args
-                        .first()
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(4.0)
-                        .clamp(1.0, 16.0) as usize;
-                    let frames = args
-                        .get(2)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(2048.0)
-                        .clamp(16.0, 65_536.0) as usize;
-                    let channels = args
-                        .get(3)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(1.0)
-                        .clamp(1.0, 2.0) as usize;
-                    let mut bufs = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        let id = self.server.alloc_buffer(|bufnum| BufferRequest::Alloc {
-                            bufnum,
-                            frames,
-                            channels,
-                        });
-                        bufs.push(TopVal::Buffer(id));
-                    }
-                    return Ok(TopVal::Array(bufs));
-                }
-                ("Scale", "new") => return self.eval_scale_new(args),
-                ("Scale", scale_name) => return Ok(TopVal::Scale(ScScale::from_name(scale_name))),
-                ("Tuning", "new") => return self.eval_tuning_new(args),
-                ("Tuning", "et") => {
-                    let n = args
-                        .first()
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(12.0)
-                        .round()
-                        .clamp(1.0, 120.0) as usize;
-                    return Ok(TopVal::Tuning(ScTuning::et(n)));
-                }
-                ("Tuning", tuning_name) => {
-                    return Ok(TopVal::Tuning(ScTuning::from_name(tuning_name)));
-                }
-                ("NetAddr", "new") => return self.eval_top_call(receiver, args, orig.span),
-                ("MIDIOut", "new" | "newByName") => {
-                    return self.eval_top_call(receiver, args, orig.span);
-                }
-                ("Routine", "new") | ("Task", "new") => {
-                    return self.eval_top_call(receiver, args, orig.span);
-                }
-                ("Array", "fill") => {
-                    let n = args
-                        .first()
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 256.0) as usize;
-                    let mut out = Vec::with_capacity(n);
-                    let mut weight = 1usize;
-                    for i in 0..n {
-                        self.bump_step(orig.span)?;
-                        if let Some(fn_arg) = args.get(1) {
-                            let val = self.eval_collection_callback(
-                                &fn_arg.value,
-                                TopVal::Num(i as f64),
-                                i,
-                            )?;
-                            weight = weight.saturating_add(top_val_weight(&val));
-                            if weight > MAX_EVAL_VALUES {
-                                return Err(Diagnostic {
-                                    message: "supercollider: expression value limit exceeded"
-                                        .to_owned(),
-                                    offset: Some(orig.span.start),
-                                });
-                            }
-                            out.push(val);
-                        }
-                    }
-                    return Ok(TopVal::Array(out));
-                }
-                ("Array", "series") => {
-                    let size = args
-                        .first()
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 256.0) as usize;
-                    let start = args
-                        .get(1)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(0.0);
-                    let step = args
-                        .get(2)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(1.0);
-                    let out = (0..size)
-                        .map(|i| TopVal::Num(start + step * i as f64))
-                        .collect();
-                    return Ok(TopVal::Array(out));
-                }
-                ("Array", "fib") => {
-                    let size = args
-                        .first()
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 256.0) as usize;
-                    let mut x = args
-                        .get(1)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(0.0);
-                    let mut y = args
-                        .get(2)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(1.0);
-                    let mut out = Vec::with_capacity(size);
-                    for _ in 0..size {
-                        out.push(TopVal::Num(y));
-                        let next = x + y;
-                        x = y;
-                        y = next;
-                    }
-                    return Ok(TopVal::Array(out));
-                }
-                ("Array", "geom") => {
-                    let size = args
-                        .first()
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 256.0) as usize;
-                    let start = args
-                        .get(1)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(1.0);
-                    let grow = args
-                        .get(2)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(2.0);
-                    let out = (0..size)
-                        .map(|i| TopVal::Num(start * libm::pow(grow, i as f64)))
-                        .collect();
-                    return Ok(TopVal::Array(out));
-                }
-                ("Array", "rand" | "exprand") => {
-                    let size = args
-                        .first()
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 256.0) as usize;
-                    let lo = args
-                        .get(1)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(if method == "exprand" { 0.01 } else { 0.0 });
-                    let hi = args
-                        .get(2)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(1.0);
-                    let mut out = Vec::with_capacity(size);
-                    for _ in 0..size {
-                        let v = if method == "exprand" {
-                            self.rng.exprange(lo, hi)
-                        } else {
-                            self.rng.range(lo, hi)
-                        };
-                        out.push(TopVal::Num(v));
-                    }
-                    return Ok(TopVal::Array(out));
-                }
-                ("Array", "interpolation") => {
-                    let size = args
-                        .first()
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 256.0) as usize;
-                    let start = args
-                        .get(1)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(0.0);
-                    let end = args
-                        .get(2)
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(1.0);
-                    let out = (0..size)
-                        .map(|i| {
-                            let t = if size <= 1 {
-                                0.0
-                            } else {
-                                i as f64 / (size - 1) as f64
-                            };
-                            TopVal::Num(start + (end - start) * t)
-                        })
-                        .collect();
-                    return Ok(TopVal::Array(out));
-                }
-                ("Array", "iota") => {
-                    let size = args
-                        .first()
-                        .and_then(|a| self.eval_top_value(&a.value).ok())
-                        .and_then(|v| v.as_num())
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 256.0) as usize;
-                    let out = (1..=size).map(|i| TopVal::Num(i as f64)).collect();
-                    return Ok(TopVal::Array(out));
-                }
-                _ => {}
+                Ok(TopVal::Array(bufs))
             }
+            ("Scale", "new") => self.eval_scale_new(args),
+            ("Scale", scale_name) => Ok(TopVal::Scale(ScScale::from_name(scale_name))),
+            ("Tuning", "new") => self.eval_tuning_new(args),
+            ("Tuning", "et") => {
+                let n = args
+                    .first()
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(12.0)
+                    .round()
+                    .clamp(1.0, 120.0) as usize;
+                Ok(TopVal::Tuning(ScTuning::et(n)))
+            }
+            ("Tuning", tuning_name) => Ok(TopVal::Tuning(ScTuning::from_name(tuning_name))),
+            ("NetAddr", "new") => self.eval_top_call(receiver, args, orig.span),
+            ("MIDIOut", "new" | "newByName") => self.eval_top_call(receiver, args, orig.span),
+            ("Routine", "new") | ("Task", "new") => self.eval_top_call(receiver, args, orig.span),
+            ("Array", "fill") => {
+                let n = args
+                    .first()
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 256.0) as usize;
+                let mut out = Vec::with_capacity(n);
+                let mut weight = 1usize;
+                for i in 0..n {
+                    self.bump_step(orig.span)?;
+                    if let Some(fn_arg) = args.get(1) {
+                        let val =
+                            self.eval_collection_callback(&fn_arg.value, TopVal::Num(i as f64), i)?;
+                        Self::ensure_depth(top_val_depth(&val).saturating_add(1), orig.span)?;
+                        weight = weight.saturating_add(top_val_weight(&val));
+                        if weight > MAX_EVAL_VALUES {
+                            return Err(Diagnostic {
+                                message: "supercollider: expression value limit exceeded"
+                                    .to_owned(),
+                                offset: Some(orig.span.start),
+                            });
+                        }
+                        out.push(val);
+                    }
+                }
+                Ok(TopVal::Array(out))
+            }
+            ("Array", "series") => {
+                let size = args
+                    .first()
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 256.0) as usize;
+                let start = args
+                    .get(1)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(0.0);
+                let step = args
+                    .get(2)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(1.0);
+                let out = (0..size)
+                    .map(|i| TopVal::Num(start + step * i as f64))
+                    .collect();
+                Ok(TopVal::Array(out))
+            }
+            ("Array", "fib") => {
+                let size = args
+                    .first()
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 256.0) as usize;
+                let mut x = args
+                    .get(1)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(0.0);
+                let mut y = args
+                    .get(2)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(1.0);
+                let mut out = Vec::with_capacity(size);
+                for _ in 0..size {
+                    out.push(TopVal::Num(y));
+                    let next = x + y;
+                    x = y;
+                    y = next;
+                }
+                Ok(TopVal::Array(out))
+            }
+            ("Array", "geom") => {
+                let size = args
+                    .first()
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 256.0) as usize;
+                let start = args
+                    .get(1)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(1.0);
+                let grow = args
+                    .get(2)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(2.0);
+                let out = (0..size)
+                    .map(|i| TopVal::Num(start * libm::pow(grow, i as f64)))
+                    .collect();
+                Ok(TopVal::Array(out))
+            }
+            ("Array", "rand" | "exprand") => {
+                let size = args
+                    .first()
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 256.0) as usize;
+                let lo = args
+                    .get(1)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(if method == "exprand" { 0.01 } else { 0.0 });
+                let hi = args
+                    .get(2)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(1.0);
+                let mut out = Vec::with_capacity(size);
+                for _ in 0..size {
+                    let v = if method == "exprand" {
+                        self.rng.exprange(lo, hi)
+                    } else {
+                        self.rng.range(lo, hi)
+                    };
+                    out.push(TopVal::Num(v));
+                }
+                Ok(TopVal::Array(out))
+            }
+            ("Array", "interpolation") => {
+                let size = args
+                    .first()
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 256.0) as usize;
+                let start = args
+                    .get(1)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(0.0);
+                let end = args
+                    .get(2)
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(1.0);
+                let out = (0..size)
+                    .map(|i| {
+                        let t = if size <= 1 {
+                            0.0
+                        } else {
+                            i as f64 / (size - 1) as f64
+                        };
+                        TopVal::Num(start + (end - start) * t)
+                    })
+                    .collect();
+                Ok(TopVal::Array(out))
+            }
+            ("Array", "iota") => {
+                let size = args
+                    .first()
+                    .and_then(|a| self.eval_top_value(&a.value).ok())
+                    .and_then(|v| v.as_num())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 256.0) as usize;
+                let out = (1..=size).map(|i| TopVal::Num(i as f64)).collect();
+                Ok(TopVal::Array(out))
+            }
+            _ => Ok(TopVal::Expr(orig.clone())),
         }
+    }
 
-        let recv = self.eval_top_value(receiver)?;
+    fn eval_instance_method(
+        &mut self,
+        receiver: &Expr,
+        recv: TopVal,
+        method: &str,
+        args: &[Arg],
+        orig: &Expr,
+    ) -> Result<TopVal, Diagnostic> {
         match method {
             "postln" | "post" | "postcs" => {
-                self.post(recv.format_post());
+                if !self.post_full() {
+                    self.post(recv.format_post());
+                }
                 return Ok(recv);
             }
             "postf" => {
                 if let Some(fmt) = recv.as_str_or_sym() {
-                    let formatted = self.format_postf(fmt, args)?;
-                    self.post(formatted);
+                    if self.post_full() {
+                        for a in args {
+                            let _ = self.eval_top_value(&a.value)?;
+                        }
+                    } else {
+                        let formatted = self.format_postf(fmt, args, orig.span)?;
+                        self.post(formatted);
+                    }
                 }
                 return Ok(recv);
             }
@@ -521,16 +633,8 @@ impl ProgramCompiler {
                 let mut count = 0usize;
                 let mut cand = 2u64;
                 let ans = loop {
-                    let mut is_p = true;
-                    let mut d = 2u64;
-                    while d * d <= cand {
-                        if cand.is_multiple_of(d) {
-                            is_p = false;
-                            break;
-                        }
-                        d += 1;
-                    }
-                    if is_p {
+                    self.bump_step(orig.span)?;
+                    if is_prime_u64(cand) {
                         if count == target {
                             break cand;
                         }
@@ -616,16 +720,26 @@ impl ProgramCompiler {
                         .and_then(|v| v.as_num())
                         .unwrap_or(def)
                 };
-                let (in_lo, in_hi, out_lo, out_hi, curve) =
+                let (in_lo, in_hi, out_lo, out_hi, raw_curve) =
                     (g(0, 0.0), g(1, 1.0), g(2, 0.0), g(3, 1.0), g(4, -4.0));
-                let t = ((n - in_lo) / (in_hi - in_lo)).clamp(0.0, 1.0);
+                let in_span = in_hi - in_lo;
+                if !n.is_finite() || !in_span.is_finite() || in_span.abs() < 1e-12 {
+                    return Ok(TopVal::Num(out_lo));
+                }
+                let t = ((n - in_lo) / in_span).clamp(0.0, 1.0);
+                let curve = if raw_curve.is_finite() {
+                    raw_curve.clamp(-700.0, 700.0)
+                } else {
+                    0.0
+                };
                 let out = if curve.abs() < 1e-4 {
                     out_lo + t * (out_hi - out_lo)
                 } else {
                     let grow = libm::exp(curve);
                     let a = (out_hi - out_lo) / (1.0 - grow);
                     let b = out_lo + a;
-                    b - a * libm::pow(grow, t)
+                    let y = b - a * libm::pow(grow, t);
+                    if y.is_finite() { y } else { out_lo }
                 };
                 Ok(TopVal::Num(out))
             }
@@ -636,18 +750,31 @@ impl ProgramCompiler {
                         .and_then(|v| v.as_num())
                         .unwrap_or(def)
                 };
-                let (in_lo, in_hi, out_lo, out_hi, curve) =
+                let (in_lo, in_hi, out_lo, out_hi, raw_curve) =
                     (g(0, 0.0), g(1, 1.0), g(2, 0.0), g(3, 1.0), g(4, -4.0));
+                let in_span = in_hi - in_lo;
+                if !n.is_finite() || !in_span.is_finite() || in_span.abs() < 1e-12 {
+                    return Ok(TopVal::Num(out_lo));
+                }
+                let curve = if raw_curve.is_finite() {
+                    raw_curve.clamp(-700.0, 700.0)
+                } else {
+                    0.0
+                };
                 let out = if curve.abs() < 1e-4 {
-                    let t = ((n - in_lo) / (in_hi - in_lo)).clamp(0.0, 1.0);
+                    let t = ((n - in_lo) / in_span).clamp(0.0, 1.0);
                     out_lo + t * (out_hi - out_lo)
                 } else {
                     let grow = libm::exp(curve);
-                    let a = (in_hi - in_lo) / (1.0 - grow);
+                    let a = in_span / (1.0 - grow);
+                    if !a.is_finite() || a.abs() < 1e-12 {
+                        return Ok(TopVal::Num(out_lo));
+                    }
                     let b = in_lo + a;
                     let ratio = ((b - n) / a).max(1e-12);
                     let t = (libm::log(ratio) / curve).clamp(0.0, 1.0);
-                    out_lo + t * (out_hi - out_lo)
+                    let y = out_lo + t * (out_hi - out_lo);
+                    if y.is_finite() { y } else { out_lo }
                 };
                 Ok(TopVal::Num(out))
             }
@@ -673,7 +800,7 @@ impl ProgramCompiler {
                 let deg = n.floor();
                 let frac = n - deg;
                 let oct = (deg / len as f64).floor();
-                let idx = (deg.clamp(-9e15, 9e15) as isize).rem_euclid(len as isize) as usize;
+                let idx = wrap_index_f64(deg, len);
                 let base = scale[idx] + oct * spo;
                 let next = if idx + 1 < len {
                     scale[idx + 1] + oct * spo
@@ -867,25 +994,10 @@ impl ProgramCompiler {
                 Ok(TopVal::Array(vec![TopVal::Num(n); count]))
             }
             (TopVal::Num(n), "isPrime") => {
-                let k = n.round() as i64;
-                let prime = if k < 2 {
-                    false
-                } else if k == 2 || k == 3 {
-                    true
-                } else if k % 2 == 0 || k % 3 == 0 {
-                    false
-                } else {
-                    let mut d = 5i64;
-                    let mut ok = true;
-                    while d * d <= k {
-                        if k % d == 0 || k % (d + 2) == 0 {
-                            ok = false;
-                            break;
-                        }
-                        d += 6;
-                    }
-                    ok
-                };
+                let prime = n.is_finite()
+                    && n >= 2.0
+                    && n <= (1u64 << 53) as f64
+                    && is_prime_u64(n.round() as u64);
                 Ok(TopVal::Bool(prime))
             }
             (TopVal::Num(a), "gcd" | "lcm" | "div") => {
@@ -972,9 +1084,12 @@ impl ProgramCompiler {
                         .first()
                         .and_then(|a| self.eval_top_value(&a.value).ok())
                         .map(|v| match v {
-                            TopVal::Array(items) => {
-                                items.iter().filter_map(TopVal::as_num).collect()
-                            }
+                            TopVal::Array(items) => items
+                                .iter()
+                                .take(MAX_WAVETABLE_HARMONICS)
+                                .filter_map(TopVal::as_num)
+                                .map(|a| if a.is_finite() { a } else { 0.0 })
+                                .collect(),
                             _ => vec![1.0],
                         })
                         .unwrap_or_else(|| vec![1.0]);
@@ -1057,8 +1172,8 @@ impl ProgramCompiler {
                     .and_then(|a| self.eval_top_value(&a.value).ok())
                     .and_then(|v| v.as_num())
                     .unwrap_or(0.0)
-                    .floor() as isize;
-                let idx = raw.rem_euclid(t.semitones.len() as isize) as usize;
+                    .floor();
+                let idx = wrap_index_f64(raw, t.semitones.len());
                 Ok(TopVal::Num(t.semitones[idx]))
             }
             (TopVal::Scale(sc), "degrees") => Ok(TopVal::Array(
@@ -1116,27 +1231,33 @@ impl ProgramCompiler {
                         .and_then(|a| self.eval_top_value(&a.value).ok())
                         .and_then(|v| v.as_num())
                         .unwrap_or(1.0)
-                        .round() as isize;
-                    let len = items.len() as isize;
-                    let k = n.rem_euclid(len) as usize;
+                        .round();
+                    let k = wrap_index_f64(n, items.len());
                     items.rotate_right(k);
                 }
                 Ok(TopVal::Array(items))
             }
             (TopVal::Array(items), "flatten" | "flat") => {
                 let mut out = Vec::new();
-                fn push_flat(val: TopVal, out: &mut Vec<TopVal>) {
+                fn push_flat(val: TopVal, out: &mut Vec<TopVal>, depth: usize) {
+                    if out.len() >= MAX_EVAL_VALUES {
+                        return;
+                    }
+                    if depth >= MAX_VALUE_DEPTH {
+                        out.push(val);
+                        return;
+                    }
                     match val {
                         TopVal::Array(sub) => {
                             for s in sub {
-                                push_flat(s, out);
+                                push_flat(s, out, depth + 1);
                             }
                         }
                         other => out.push(other),
                     }
                 }
                 for it in items {
-                    push_flat(it, &mut out);
+                    push_flat(it, &mut out, 0);
                 }
                 Ok(TopVal::Array(out))
             }
@@ -1214,19 +1335,25 @@ impl ProgramCompiler {
                 if let Some(cmp_arg) = args.first()
                     && matches!(cmp_arg.value.kind, ExprKind::Block { .. })
                 {
-                    // Insertion sort using the user's 2-arg comparator `{ |a, b| ... }` (bounded).
-                    let limit = items.len().min(256);
-                    for i in 1..limit {
+                    if items.len() > 256 {
+                        return Err(Diagnostic {
+                            message: "supercollider: custom Array.sort exceeds 256-element limit"
+                                .to_owned(),
+                            offset: Some(orig.span.start),
+                        });
+                    }
+                    // Insertion sort using the user's 2-arg comparator `{ |a, b| ... }`.
+                    for i in 1..items.len() {
                         let mut j = i;
                         while j > 0 {
+                            self.bump_step(orig.span)?;
                             let less = self
                                 .eval_inject_callback(
                                     &cmp_arg.value,
                                     items[j].clone(),
                                     items[j - 1].clone(),
-                                )
-                                .map(|v| v.as_bool())
-                                .unwrap_or(false);
+                                )?
+                                .as_bool();
                             if less {
                                 items.swap(j, j - 1);
                                 j -= 1;
@@ -1239,45 +1366,58 @@ impl ProgramCompiler {
                     items.sort_by(|a, b| {
                         a.as_num()
                             .unwrap_or(0.0)
-                            .partial_cmp(&b.as_num().unwrap_or(0.0))
-                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .total_cmp(&b.as_num().unwrap_or(0.0))
                     });
                 }
                 Ok(TopVal::Array(items))
             }
             (TopVal::Array(items), "keep") => {
-                let n = args
+                let raw = args
                     .first()
                     .and_then(|a| self.eval_top_value(&a.value).ok())
                     .and_then(|v| v.as_num())
-                    .unwrap_or(items.len() as f64)
-                    .round() as isize;
+                    .unwrap_or(items.len() as f64);
+                let n = if raw.is_finite() {
+                    raw.round().clamp(-1e15, 1e15) as i64
+                } else {
+                    0
+                };
                 let out = if n >= 0 {
                     items.into_iter().take(n as usize).collect()
                 } else {
-                    let skip = items.len().saturating_sub(n.unsigned_abs());
+                    let skip = items.len().saturating_sub(n.unsigned_abs() as usize);
                     items.into_iter().skip(skip).collect()
                 };
                 Ok(TopVal::Array(out))
             }
             (TopVal::Array(items), "drop") => {
-                let n = args
+                let raw = args
                     .first()
                     .and_then(|a| self.eval_top_value(&a.value).ok())
                     .and_then(|v| v.as_num())
-                    .unwrap_or(0.0)
-                    .round() as isize;
+                    .unwrap_or(0.0);
+                let n = if raw.is_finite() {
+                    raw.round().clamp(-1e15, 1e15) as i64
+                } else {
+                    0
+                };
                 let out = if n >= 0 {
                     items.into_iter().skip(n as usize).collect()
                 } else {
-                    let keep = items.len().saturating_sub(n.unsigned_abs());
+                    let keep = items.len().saturating_sub(n.unsigned_abs() as usize);
                     items.into_iter().take(keep).collect()
                 };
                 Ok(TopVal::Array(out))
             }
             (TopVal::Array(mut items), "add") => {
                 if let Some(a) = args.first() {
-                    items.push(self.eval_top_value(&a.value)?);
+                    let v = self.eval_top_value(&a.value)?;
+                    Self::ensure_depth(top_val_depth(&v).saturating_add(1), orig.span)?;
+                    let cur_w = items
+                        .iter()
+                        .fold(1usize, |acc, it| acc.saturating_add(top_val_weight(it)));
+                    Self::ensure_weight(cur_w.saturating_add(top_val_weight(&v)), 1, orig.span)?;
+                    items.push(v);
                 }
                 Ok(TopVal::Array(items))
             }
@@ -1396,8 +1536,21 @@ impl ProgramCompiler {
                         _ => String::new(),
                     })
                     .unwrap_or_default();
-                let parts: Vec<String> = items.iter().map(TopVal::format_post).collect();
-                Ok(TopVal::Str(parts.join(&sep)))
+                let mut out = String::new();
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        if out.len().saturating_add(sep.len()) > MAX_STRING_BYTES {
+                            return Err(value_limit_err(orig.span));
+                        }
+                        out.push_str(&sep);
+                    }
+                    let part = item.format_post();
+                    if out.len().saturating_add(part.len()) > MAX_STRING_BYTES {
+                        return Err(value_limit_err(orig.span));
+                    }
+                    out.push_str(&part);
+                }
+                Ok(TopVal::Str(out))
             }
             (
                 TopVal::Array(items),
@@ -1440,8 +1593,20 @@ impl ProgramCompiler {
                 items.reverse();
                 Ok(TopVal::Array(items))
             }
-            (TopVal::Array(items), "mirror") => Ok(TopVal::Array(mirror(&items))),
-            (TopVal::Array(items), "pyramid") => Ok(TopVal::Array(pyramid(&items))),
+            (TopVal::Array(items), "mirror") => {
+                let w = items
+                    .iter()
+                    .fold(1usize, |a, it| a.saturating_add(top_val_weight(it)));
+                Self::ensure_weight(w, 2, orig.span)?;
+                Ok(TopVal::Array(mirror(&items)))
+            }
+            (TopVal::Array(items), "pyramid") => {
+                let max_w = items.iter().map(top_val_weight).max().unwrap_or(1);
+                let out_len =
+                    (items.len().saturating_mul(items.len().saturating_add(1)) / 2).min(1024);
+                Self::ensure_weight(max_w, out_len.saturating_add(1), orig.span)?;
+                Ok(TopVal::Array(pyramid(&items)))
+            }
             (TopVal::Array(items), "scramble") => {
                 Ok(TopVal::Array(scramble(&items, &mut self.pat_rng)))
             }
@@ -1450,8 +1615,16 @@ impl ProgramCompiler {
                     .first()
                     .and_then(|a| self.eval_top_value(&a.value).ok())
                     .and_then(|v| v.as_num())
+                    .filter(|v| v.is_finite())
                     .unwrap_or(2.0)
                     .clamp(1.0, 256.0) as usize;
+                let max_d = items.iter().map(top_val_depth).max().unwrap_or(0);
+                Self::ensure_depth(max_d.saturating_add(2), orig.span)?;
+                let sum_w = items
+                    .iter()
+                    .fold(1usize, |a, it| a.saturating_add(top_val_weight(it)));
+                let chunks = items.len().div_ceil(n.max(1));
+                Self::ensure_weight(sum_w.saturating_add(chunks), 1, orig.span)?;
                 Ok(TopVal::Array(
                     clump(&items, n).into_iter().map(TopVal::Array).collect(),
                 ))
@@ -1468,17 +1641,15 @@ impl ProgramCompiler {
                     .first()
                     .and_then(|a| self.eval_top_value(&a.value).ok())
                     .and_then(|v| v.as_num())
+                    .filter(|v| v.is_finite())
                     .map(|n| n.clamp(0.0, MAX_EVAL_VALUES as f64) as usize);
+                let max_len = rows.iter().map(Vec::len).max().unwrap_or(0);
+                let total = len
+                    .unwrap_or_else(|| max_len.saturating_mul(rows.len()))
+                    .min(1024);
+                let max_w = rows.iter().flatten().map(top_val_weight).max().unwrap_or(1);
+                Self::ensure_weight(max_w, total.saturating_add(1), orig.span)?;
                 let out = lace(&rows, len);
-                let weight: usize = out
-                    .iter()
-                    .fold(1usize, |acc, v| acc.saturating_add(top_val_weight(v)));
-                if weight > MAX_EVAL_VALUES {
-                    return Err(Diagnostic {
-                        message: "supercollider: expression value limit exceeded".to_owned(),
-                        offset: Some(orig.span.start),
-                    });
-                }
                 Ok(TopVal::Array(out))
             }
             (TopVal::Array(items), "flop") => {
@@ -1490,8 +1661,13 @@ impl ProgramCompiler {
                     })
                     .collect();
                 let max_len = rows.iter().map(Vec::len).max().unwrap_or(0);
+                let max_d = rows.iter().flatten().map(top_val_depth).max().unwrap_or(0);
+                Self::ensure_depth(max_d.saturating_add(2), orig.span)?;
                 let max_w = rows.iter().flatten().map(top_val_weight).max().unwrap_or(1);
-                Self::ensure_weight(max_w, rows.len().saturating_mul(max_len), orig.span)?;
+                let total = 1usize
+                    .saturating_add(max_len)
+                    .saturating_add(max_w.saturating_mul(rows.len().saturating_mul(max_len)));
+                Self::ensure_weight(total, 1, orig.span)?;
                 Ok(TopVal::Array(
                     flop(&rows).into_iter().map(TopVal::Array).collect(),
                 ))
@@ -1521,6 +1697,8 @@ impl ProgramCompiler {
                         }
                     }
                 } else {
+                    let max_d = items.iter().map(top_val_depth).max().unwrap_or(0);
+                    Self::ensure_depth(max_d.saturating_add(2), orig.span)?;
                     for _ in 0..n {
                         self.bump_step(orig.span)?;
                         out.push(TopVal::Array(items.clone()));
@@ -1549,12 +1727,17 @@ impl ProgramCompiler {
                 Ok(TopVal::Array(out))
             }
             (TopVal::Array(items), "at" | "wrapAt" | "clipAt" | "foldAt") if !items.is_empty() => {
-                let raw = args
+                let raw_f = args
                     .first()
                     .and_then(|a| self.eval_top_value(&a.value).ok())
                     .and_then(|v| v.as_num())
-                    .unwrap_or(0.0) as isize;
-                let len = items.len() as isize;
+                    .unwrap_or(0.0);
+                let raw = if raw_f.is_finite() {
+                    raw_f.clamp(-1e15, 1e15) as i64
+                } else {
+                    0
+                };
+                let len = items.len() as i64;
                 let idx = match method {
                     "wrapAt" => raw.rem_euclid(len) as usize,
                     "clipAt" => raw.clamp(0, len - 1) as usize,
@@ -1572,7 +1755,7 @@ impl ProgramCompiler {
                         }
                     }
                     _ => {
-                        if raw < 0 || raw >= len {
+                        if !raw_f.is_finite() || raw < 0 || raw >= len {
                             return Ok(TopVal::Nil);
                         }
                         raw as usize
@@ -1595,7 +1778,7 @@ impl ProgramCompiler {
                 Ok(TopVal::Num(a + (b - a) * frac))
             }
             (TopVal::Array(items), "choose") if !items.is_empty() => {
-                let idx = (self.rng.next_u64() as usize) % items.len();
+                let idx = (self.rng.next_u64() % (items.len() as u64)) as usize;
                 Ok(items[idx].clone())
             }
             (TopVal::Array(items), "wchoose") if !items.is_empty() => {
@@ -1627,6 +1810,7 @@ impl ProgramCompiler {
                     for (i, item) in items.into_iter().enumerate() {
                         self.bump_step(orig.span)?;
                         let val = self.eval_collection_callback(&cb.value, item, i)?;
+                        Self::ensure_depth(top_val_depth(&val).saturating_add(1), orig.span)?;
                         weight = weight.saturating_add(top_val_weight(&val));
                         if weight > MAX_EVAL_VALUES {
                             return Err(Diagnostic {
@@ -1729,15 +1913,40 @@ impl ProgramCompiler {
                     && let Some(k) = self.eval_sym_or_str(&k_arg.value)
                 {
                     let v = self.eval_top_value(&v_arg.value)?;
-                    map.insert(k.clone(), v.clone());
+                    Self::ensure_depth(top_val_depth(&v).saturating_add(1), orig.span)?;
+                    let mut total = 1usize
+                        .saturating_add(1 + k.len() / 64)
+                        .saturating_add(top_val_weight(&v));
+                    for (ek, ev) in &map {
+                        if ek != &k {
+                            total = total
+                                .saturating_add(1 + ek.len() / 64)
+                                .saturating_add(top_val_weight(ev));
+                            Self::ensure_weight(total, 1, orig.span)?;
+                        }
+                    }
+                    Self::ensure_weight(total, 1, orig.span)?;
                     let slot = match &receiver.kind {
                         ExprKind::Ident(n) => self.vars.get_mut(n),
                         ExprKind::EnvVar(n) => self.env_vars.get_mut(n),
                         _ => None,
                     };
                     if let Some(TopVal::Event(target)) = slot {
-                        target.insert(k, v);
+                        let mut target_w = 1usize
+                            .saturating_add(1 + k.len() / 64)
+                            .saturating_add(top_val_weight(&v));
+                        for (ek, ev) in target.iter() {
+                            if ek != &k {
+                                target_w = target_w
+                                    .saturating_add(1 + ek.len() / 64)
+                                    .saturating_add(top_val_weight(ev));
+                                Self::ensure_weight(target_w, 1, orig.span)?;
+                            }
+                        }
+                        Self::ensure_weight(target_w, 1, orig.span)?;
+                        target.insert(k.clone(), v.clone());
                     }
+                    map.insert(k, v);
                 }
                 Ok(TopVal::Event(map))
             }
@@ -1745,8 +1954,21 @@ impl ProgramCompiler {
                 if let Some(a0) = args.first()
                     && let TopVal::Event(other) = self.eval_top_value(&a0.value)?
                 {
+                    let mut total = 1usize;
+                    for (k, v) in &map {
+                        if !other.contains_key(k) {
+                            total = total
+                                .saturating_add(1 + k.len() / 64)
+                                .saturating_add(top_val_weight(v));
+                            Self::ensure_weight(total, 1, orig.span)?;
+                        }
+                    }
                     for (k, v) in &other {
-                        map.insert(k.clone(), v.clone());
+                        Self::ensure_depth(top_val_depth(v).saturating_add(1), orig.span)?;
+                        total = total
+                            .saturating_add(1 + k.len() / 64)
+                            .saturating_add(top_val_weight(v));
+                        Self::ensure_weight(total, 1, orig.span)?;
                     }
                     let slot = match &receiver.kind {
                         ExprKind::Ident(n) => self.vars.get_mut(n),
@@ -1754,8 +1976,24 @@ impl ProgramCompiler {
                         _ => None,
                     };
                     if let Some(TopVal::Event(target)) = slot {
-                        target.extend(other);
+                        let mut target_w = 1usize;
+                        for (k, v) in target.iter() {
+                            if !other.contains_key(k) {
+                                target_w = target_w
+                                    .saturating_add(1 + k.len() / 64)
+                                    .saturating_add(top_val_weight(v));
+                                Self::ensure_weight(target_w, 1, orig.span)?;
+                            }
+                        }
+                        for (k, v) in &other {
+                            target_w = target_w
+                                .saturating_add(1 + k.len() / 64)
+                                .saturating_add(top_val_weight(v));
+                            Self::ensure_weight(target_w, 1, orig.span)?;
+                        }
+                        target.extend(other.iter().map(|(k, v)| (k.clone(), v.clone())));
                     }
+                    map.extend(other);
                 }
                 Ok(TopVal::Event(map))
             }
@@ -1787,16 +2025,40 @@ impl ProgramCompiler {
             (TopVal::Event(map), "isEmpty") => Ok(TopVal::Bool(map.is_empty())),
             (TopVal::Event(map), "notEmpty") => Ok(TopVal::Bool(!map.is_empty())),
             (TopVal::Event(map), "copy") => Ok(TopVal::Event(map)),
-            (TopVal::Event(map), "keys") => Ok(TopVal::Array(
-                map.keys().cloned().map(TopVal::Sym).collect(),
-            )),
-            (TopVal::Event(map), "values") => Ok(TopVal::Array(map.values().cloned().collect())),
+            (TopVal::Event(map), "keys") => {
+                let mut keys: Vec<String> = map.keys().cloned().collect();
+                keys.sort();
+                Ok(TopVal::Array(keys.into_iter().map(TopVal::Sym).collect()))
+            }
+            (TopVal::Event(map), "values") => {
+                let mut pairs: Vec<(String, TopVal)> = map.into_iter().collect();
+                pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok(TopVal::Array(pairs.into_iter().map(|(_, v)| v).collect()))
+            }
             (TopVal::Event(map), "size") => Ok(TopVal::Num(map.len() as f64)),
             (TopVal::Event(map), key) => Ok(map.get(key).cloned().unwrap_or(TopVal::Nil)),
             (TopVal::Sym(s), "asString") => Ok(TopVal::Str(s)),
             (TopVal::Sym(s), "asSymbol") => Ok(TopVal::Sym(s)),
-            (TopVal::Str(s), "toUpper") => Ok(TopVal::Str(s.to_uppercase())),
-            (TopVal::Str(s), "toLower") => Ok(TopVal::Str(s.to_lowercase())),
+            (TopVal::Str(s), "toUpper") => {
+                let mut out = String::with_capacity(s.len().min(MAX_STRING_BYTES));
+                for ch in s.chars().flat_map(char::to_uppercase) {
+                    if out.len().saturating_add(ch.len_utf8()) > MAX_STRING_BYTES {
+                        return Err(value_limit_err(orig.span));
+                    }
+                    out.push(ch);
+                }
+                Ok(TopVal::Str(out))
+            }
+            (TopVal::Str(s), "toLower") => {
+                let mut out = String::with_capacity(s.len().min(MAX_STRING_BYTES));
+                for ch in s.chars().flat_map(char::to_lowercase) {
+                    if out.len().saturating_add(ch.len_utf8()) > MAX_STRING_BYTES {
+                        return Err(value_limit_err(orig.span));
+                    }
+                    out.push(ch);
+                }
+                Ok(TopVal::Str(out))
+            }
             (TopVal::Str(s), "size") => Ok(TopVal::Num(s.chars().count() as f64)),
             (TopVal::Str(s), "isEmpty") => Ok(TopVal::Bool(s.is_empty())),
             (TopVal::Str(s), "notEmpty") => Ok(TopVal::Bool(!s.is_empty())),
@@ -1840,7 +2102,25 @@ impl ProgramCompiler {
                 let out = if from.is_empty() {
                     s
                 } else {
-                    s.replace(&from, &to)
+                    let mut out = String::with_capacity(s.len().min(MAX_STRING_BYTES));
+                    let mut last = 0usize;
+                    for (idx, part) in s.match_indices(&from) {
+                        let seg = &s[last..idx];
+                        if out.len().saturating_add(seg.len()).saturating_add(to.len())
+                            > MAX_STRING_BYTES
+                        {
+                            return Err(value_limit_err(orig.span));
+                        }
+                        out.push_str(seg);
+                        out.push_str(&to);
+                        last = idx + part.len();
+                    }
+                    let tail = &s[last..];
+                    if out.len().saturating_add(tail.len()) > MAX_STRING_BYTES {
+                        return Err(value_limit_err(orig.span));
+                    }
+                    out.push_str(tail);
+                    out
                 };
                 Ok(TopVal::Str(out))
             }
@@ -1856,14 +2136,25 @@ impl ProgramCompiler {
                         _ => "/".to_owned(),
                     })
                     .unwrap_or_else(|| "/".to_owned());
-                let parts = if sep.is_empty() {
-                    s.chars().map(|c| TopVal::Str(c.to_string())).collect()
+                let mut parts = Vec::new();
+                if sep.is_empty() {
+                    for c in s.chars() {
+                        if parts.len() >= MAX_EVAL_VALUES {
+                            return Err(value_limit_err(orig.span));
+                        }
+                        parts.push(TopVal::Str(c.to_string()));
+                    }
                 } else {
-                    s.split(&sep).map(|p| TopVal::Str(p.to_owned())).collect()
-                };
+                    for p in s.split(&sep) {
+                        if parts.len() >= MAX_EVAL_VALUES {
+                            return Err(value_limit_err(orig.span));
+                        }
+                        parts.push(TopVal::Str(p.to_owned()));
+                    }
+                }
                 Ok(TopVal::Array(parts))
             }
-            (TopVal::Str(s), "format") => Ok(TopVal::Str(self.format_postf(&s, args)?)),
+            (TopVal::Str(s), "format") => Ok(TopVal::Str(self.format_postf(&s, args, orig.span)?)),
             (TopVal::Array(items), "all") => Ok(TopVal::Array(items)),
             (TopVal::Array(items), "collectAs") => {
                 let mut out = Vec::with_capacity(items.len());
@@ -1872,6 +2163,7 @@ impl ProgramCompiler {
                     for (i, item) in items.into_iter().enumerate() {
                         self.bump_step(orig.span)?;
                         let v = self.eval_collection_callback(&cb.value, item, i)?;
+                        Self::ensure_depth(top_val_depth(&v).saturating_add(1), orig.span)?;
                         total_weight = total_weight.saturating_add(top_val_weight(&v));
                         Self::ensure_weight(total_weight, 1, orig.span)?;
                         out.push(v);
@@ -1890,6 +2182,7 @@ impl ProgramCompiler {
                             TopVal::Str(ch.to_string()),
                             i,
                         )?;
+                        Self::ensure_depth(top_val_depth(&v).saturating_add(1), orig.span)?;
                         total_weight = total_weight.saturating_add(top_val_weight(&v));
                         Self::ensure_weight(total_weight, 1, orig.span)?;
                         out.push(v);
@@ -1909,9 +2202,14 @@ impl ProgramCompiler {
                     .unwrap_or(4.0)
                     .clamp(0.0, 10.0) as usize;
                 for _ in 0..level {
-                    let mut next = String::with_capacity((cur.len() * 2).min(64));
+                    let mut next = String::with_capacity(cur.len().saturating_mul(2).min(64));
                     for ch in cur.chars() {
-                        if next.len() >= 64 {
+                        let add_len = match ch {
+                            '0' => 2,
+                            '1' => 1,
+                            other => other.len_utf8(),
+                        };
+                        if next.len().saturating_add(add_len) > 64 {
                             break;
                         }
                         match ch {
@@ -1922,7 +2220,7 @@ impl ProgramCompiler {
                     }
                     cur = next;
                     if cur.len() >= 64 {
-                        cur.truncate(64);
+                        cur.truncate(cur.floor_char_boundary(64));
                         break;
                     }
                 }

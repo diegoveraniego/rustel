@@ -195,7 +195,7 @@ pub trait Session {
     fn undo(&mut self) -> Option<Vec<ByteEdit>>;
     fn redo(&mut self) -> Option<Vec<ByteEdit>>;
     /// Ask everyone in the session to play `body`.
-    fn publish_evaluation(&mut self, body: &str);
+    fn publish_evaluation(&mut self, body: &str) -> bool;
     /// Say goodbye and close the connection.
     fn leave(self: Box<Self>);
     fn status(&self) -> &CollabStatus;

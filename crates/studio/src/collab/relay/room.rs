@@ -70,6 +70,8 @@ pub struct Received {
     pub joined: Option<String>,
     /// A change to the subset of an already bound pane.
     pub subset: Option<CollabDialect>,
+    /// The remote document exceeded the editor's maximum size.
+    pub oversized: bool,
 }
 
 /// The pane this room asked for.
@@ -106,6 +108,7 @@ pub struct Room {
     renewed: Instant,
     renewals: u64,
     peers: Vec<Peer>,
+    sync_bytes_since_check: usize,
 }
 
 /// A remote change in UTF-16 units, as Yjs counts them.
@@ -164,6 +167,7 @@ impl Room {
             renewed: Instant::now(),
             renewals: 0,
             peers: Vec::new(),
+            sync_bytes_since_check: 0,
         };
         room.publish_presence();
         room
@@ -248,6 +252,10 @@ impl Room {
     /// Take one frame from the server.
     pub fn receive(&mut self, frame: &[u8]) -> Received {
         let mut received = Received::default();
+        if frame.len() > MAX_ROOM_FRAME_BYTES {
+            received.oversized = true;
+            return received;
+        }
         let Ok(message) = Message::decode_v1(frame) else {
             return received;
         };
@@ -260,17 +268,55 @@ impl Room {
             ))
         .then(|| self.pane_subset().unwrap_or_default());
         let presence = matches!(message, Message::Awareness(_));
-        if let Ok(Some(reply)) = DefaultProtocol.handle_message(&mut self.awareness, message) {
-            received.replies.push(reply.encode_v1());
+        if presence && frame.len() > MAX_AWARENESS_BYTES {
+            return received;
+        }
+        let handled = match DefaultProtocol.handle_message(&mut self.awareness, message) {
+            Ok(Some(reply)) => {
+                received.replies.push(reply.encode_v1());
+                true
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        if !handled {
+            return received;
+        }
+        if presence {
+            self.trim_awareness();
+        } else {
+            self.sync_bytes_since_check = self.sync_bytes_since_check.saturating_add(frame.len());
+            if self.sync_bytes_since_check >= MAX_ROOM_DOC_BYTES {
+                self.sync_bytes_since_check = 0;
+                let encoded = self
+                    .awareness
+                    .doc()
+                    .transact()
+                    .encode_state_as_update_v1(&yrs::StateVector::default());
+                if encoded.len() > MAX_ROOM_FRAME_BYTES {
+                    received.oversized = true;
+                    return received;
+                }
+            }
         }
         if first_sync {
             received.replies.extend(self.bind());
-            self.mirror = self.pane_text();
+            let text = self.pane_text();
+            if text.len() > MAX_ROOM_DOC_BYTES {
+                received.oversized = true;
+                return received;
+            }
+            self.mirror = text;
             received.joined = Some(self.mirror.clone());
             // What arrived with the first sync is in the mirror already.
             while self.changes.try_recv().is_ok() {}
         } else {
             received.edits = self.drain_changes();
+            if self.mirror.len() > MAX_ROOM_DOC_BYTES {
+                received.edits.clear();
+                received.oversized = true;
+                return received;
+            }
             if let Some(previous) = previous_subset {
                 let subset = self.pane_subset().unwrap_or_default();
                 received.subset = (subset != previous).then_some(subset);
@@ -284,6 +330,23 @@ impl Room {
             received.peers_changed = true;
         }
         received
+    }
+
+    fn trim_awareness(&mut self) {
+        let local = self.awareness.client_id();
+        let mut others: Vec<_> = self
+            .awareness
+            .iter()
+            .map(|(client, _)| client)
+            .filter(|&client| client != local)
+            .collect();
+        if others.len() <= MAX_AWARENESS_CLIENTS {
+            return;
+        }
+        others.sort_by_key(|client| client.get());
+        for client in others.into_iter().skip(MAX_AWARENESS_CLIENTS) {
+            self.awareness.remove_state(client);
+        }
     }
 
     /// Two people in one colour look like one. Studio moves off a colour
@@ -594,7 +657,6 @@ impl Room {
             .awareness
             .iter()
             .filter(|(client, _)| *client != local)
-            .take(MAX_PEERS)
             .filter_map(|(client, state)| {
                 let state: PeerState = serde_json::from_str(state.data.as_deref()?).ok()?;
                 let user = state.user.unwrap_or(PeerUser {
@@ -636,6 +698,7 @@ impl Room {
             })
             .collect::<Vec<_>>();
         peers.sort_by_key(|peer| peer.client);
+        peers.truncate(MAX_PEERS);
         let changed = peers != self.peers;
         self.peers = peers;
         changed
@@ -665,8 +728,26 @@ fn web_position(sticky: &StickyIndex, pane: &str) -> serde_json::Value {
 /// any number, and each one costs a read on every change.
 const MAX_PEERS: usize = 64;
 
+/// Maximum retained awareness clients per room.
+const MAX_AWARENESS_CLIENTS: usize = 256;
+
+/// Maximum size of a single incoming awareness frame, in bytes.
+const MAX_AWARENESS_BYTES: usize = 256 * 1024;
+
+/// Maximum pane text length accepted from a shared room.
+const MAX_ROOM_DOC_BYTES: usize = crate::editor::DEFAULT_MAX_DOCUMENT_BYTES;
+
+/// Maximum incoming sync frame size (leaves headroom for Yjs framing metadata).
+const MAX_ROOM_FRAME_BYTES: usize = MAX_ROOM_DOC_BYTES * 2;
+
 /// The most cells a name from the room takes on screen.
 const NAME_CELLS: usize = 32;
+
+/// Maximum Unicode scalar values kept in a sanitized name (bounds combining marks).
+const NAME_SCALARS: usize = 64;
+
+/// Maximum consecutive zero-width characters (such as combining marks) per cluster.
+const MAX_ZERO_WIDTH_RUN: usize = 4;
 
 /// A name as the room may show it: one line of at most 32 cells, with no
 /// control character and no invisible format character, such as a
@@ -675,15 +756,30 @@ const NAME_CELLS: usize = 32;
 pub(crate) fn shown_name(name: &str) -> String {
     let mut shown = String::new();
     let mut cells = 0;
+    let mut scalars = 0;
+    let mut zero_width_run = 0;
     for character in name
         .chars()
         .filter(|&character| !character.is_control() && !is_format(character))
     {
-        cells += unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+        if scalars >= NAME_SCALARS {
+            break;
+        }
+        let width = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+        if width == 0 {
+            if zero_width_run >= MAX_ZERO_WIDTH_RUN {
+                continue;
+            }
+            zero_width_run += 1;
+        } else {
+            zero_width_run = 0;
+        }
+        cells += width;
         if cells > NAME_CELLS {
             break;
         }
         shown.push(character);
+        scalars += 1;
     }
     shown.trim().to_owned()
 }
@@ -702,7 +798,7 @@ fn is_format(character: char) -> bool {
             | '\u{8e2}'
             | '\u{180e}'
             | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
+            | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{206f}'
             | '\u{feff}'

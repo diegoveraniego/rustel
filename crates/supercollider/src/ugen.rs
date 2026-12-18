@@ -4,8 +4,22 @@
 //! (`ir`), 64-sample control (`kr`), and per-sample audio (`ar`) execution rates.
 //! Execution lives in [`crate::dsp`].
 
+use std::sync::Arc;
+
 /// Maximum nodes in a single compiled `SynthGraph`.
 pub const MAX_GRAPH_NODES: usize = 4096;
+/// Maximum structural nesting depth of a [`DemandSpec`] tree.
+pub(crate) const MAX_DEMAND_DEPTH: usize = 32;
+/// Maximum total AST nodes inside a single [`DemandSpec`] tree.
+pub(crate) const MAX_DEMAND_NODES: usize = 256;
+/// Maximum samples captured by a single `Dbufrd` [`DemandSpec::Table`].
+pub(crate) const MAX_DEMAND_TABLE_LEN: usize = 4_096;
+/// Maximum breakpoint segments inside a single [`EnvShape`].
+pub(crate) const MAX_ENV_SEGMENTS: usize = 128;
+/// Maximum inputs/weights accepted by `Select` / `TWindex`.
+pub(crate) const MAX_SELECT_INPUTS: usize = 64;
+/// Maximum resonator modes inside a single `Klank` node.
+pub(crate) const MAX_KLANK_MODES: usize = 16;
 
 /// Execution rate of a UGen node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +133,63 @@ pub enum EnvShape {
     },
 }
 
+impl EnvShape {
+    pub(crate) fn segment_count(&self) -> usize {
+        match self {
+            Self::Perc { .. } | Self::Asr { .. } => 2,
+            Self::Adsr { .. } | Self::Linen { .. } => 3,
+            Self::Segments { levels, times, .. } => times.len().max(levels.len().saturating_sub(1)),
+            Self::DynamicSegments { levels, times, .. } => {
+                times.len().max(levels.len().saturating_sub(1))
+            }
+        }
+    }
+
+    pub(crate) fn clamp_segments(self) -> Self {
+        match self {
+            Self::Segments {
+                mut levels,
+                mut times,
+                mut curves,
+                release_node,
+                loop_node,
+            } => {
+                levels.truncate(MAX_ENV_SEGMENTS + 1);
+                let seg_count = levels.len().saturating_sub(1).min(MAX_ENV_SEGMENTS);
+                times.truncate(seg_count);
+                curves.truncate(seg_count.max(1));
+                Self::Segments {
+                    levels,
+                    times,
+                    curves,
+                    release_node: release_node.map(|n| n.min(seg_count)),
+                    loop_node: loop_node.map(|n| n.min(seg_count)),
+                }
+            }
+            Self::DynamicSegments {
+                mut levels,
+                mut times,
+                mut curves,
+                release_node,
+                loop_node,
+            } => {
+                levels.truncate(MAX_ENV_SEGMENTS + 1);
+                let seg_count = levels.len().saturating_sub(1).min(MAX_ENV_SEGMENTS);
+                times.truncate(seg_count);
+                curves.truncate(seg_count.max(1));
+                Self::DynamicSegments {
+                    levels,
+                    times,
+                    curves,
+                    release_node: release_node.map(|n| n.min(seg_count)),
+                    loop_node: loop_node.map(|n| n.min(seg_count)),
+                }
+            }
+            other => other,
+        }
+    }
+}
+
 /// Demand-rate sequence generator specification (`Dseq`, `Drand`, `Dwhite`, `Dseries`, `Dgeom`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum DemandSpec {
@@ -191,6 +262,96 @@ pub enum DemandSpec {
     MidiCps(Box<DemandSpec>),
     MidiRatio(Box<DemandSpec>),
     DbAmp(Box<DemandSpec>),
+    /// Shared sample table indexed by a demand-rate phase (`Dbufrd`).
+    Table {
+        values: Arc<[f64]>,
+        index: Box<DemandSpec>,
+    },
+}
+
+impl DemandSpec {
+    pub(crate) fn with_affine(inner: Self, mul: f64, add: f64) -> Self {
+        let mul = if mul.is_finite() { mul } else { 1.0 };
+        let add = if add.is_finite() { add } else { 0.0 };
+        match inner {
+            Self::Affine {
+                inner: base,
+                mul: m0,
+                add: a0,
+            } => Self::Affine {
+                inner: base,
+                mul: m0 * mul,
+                add: a0 * mul + add,
+            },
+            other => Self::Affine {
+                inner: Box::new(other),
+                mul,
+                add,
+            },
+        }
+    }
+
+    pub(crate) fn depth_capped(&self, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        let sub = limit - 1;
+        let child = match self {
+            Self::Stutter { inner, .. }
+            | Self::Affine { inner, .. }
+            | Self::MidiCps(inner)
+            | Self::MidiRatio(inner)
+            | Self::DbAmp(inner)
+            | Self::Table { index: inner, .. } => inner.depth_capped(sub),
+            Self::Switch { index, choices } => {
+                let mut m = index.depth_capped(sub);
+                for c in choices {
+                    m = m.max(c.depth_capped(sub));
+                    if m >= sub {
+                        break;
+                    }
+                }
+                m
+            }
+            _ => 0,
+        };
+        (1 + child).min(limit)
+    }
+
+    pub(crate) fn node_count_capped(&self, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        let mut total = 1usize;
+        let add = |total: &mut usize, child: &Self| {
+            if *total < limit {
+                *total = total.saturating_add(child.node_count_capped(limit - *total));
+            }
+        };
+        match self {
+            Self::Stutter { inner, .. }
+            | Self::Affine { inner, .. }
+            | Self::MidiCps(inner)
+            | Self::MidiRatio(inner)
+            | Self::DbAmp(inner)
+            | Self::Table { index: inner, .. } => add(&mut total, inner),
+            Self::Switch { index, choices } => {
+                add(&mut total, index);
+                for c in choices {
+                    add(&mut total, c);
+                    if total >= limit {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        total.min(limit)
+    }
+
+    pub(crate) fn state_slot_count(&self) -> usize {
+        self.node_count_capped(MAX_DEMAND_NODES)
+    }
 }
 
 /// Resonator bank entry for `Klank` / `DynKlank`.
@@ -701,7 +862,7 @@ pub enum UgenOp {
 
     // --- Envelopes, triggers, and demand ---
     EnvGen {
-        shape: Box<EnvShape>,
+        shape: Arc<EnvShape>,
         gate: Option<usize>,
         time_scale: Option<usize>,
         done_action: u8,
@@ -842,6 +1003,13 @@ pub enum UgenOp {
     Trig {
         input: usize,
         dur: usize,
+        latch_amp: bool,
+    },
+    T2K {
+        input: usize,
+    },
+    T2A {
+        input: usize,
     },
     Stepper {
         trig: usize,
@@ -864,13 +1032,14 @@ pub enum UgenOp {
     Demand {
         trig: usize,
         reset: usize,
-        spec: DemandSpec,
+        spec: Arc<DemandSpec>,
     },
     Duty {
-        dur_spec: DemandSpec,
-        level_spec: DemandSpec,
+        dur_spec: Arc<DemandSpec>,
+        level_spec: Arc<DemandSpec>,
         reset: usize,
         trigger_mode: bool,
+        done_action: u8,
     },
     SampleRate,
     SampleDur,
@@ -971,6 +1140,10 @@ pub struct SynthGraph {
     pub outputs: Vec<usize>,
     /// True when the graph writes to an explicit non-zero bus via `OutBus`.
     pub writes_explicit_bus: bool,
+    /// Optional explicit default for `freq` declared by the block/SynthDef signature.
+    pub(crate) default_freq: Option<f64>,
+    /// Optional explicit default for `gate` declared by the block/SynthDef signature.
+    pub(crate) default_gate: Option<f64>,
 }
 
 impl SynthGraph {
@@ -979,6 +1152,8 @@ impl SynthGraph {
             nodes: Vec::new(),
             outputs: Vec::new(),
             writes_explicit_bus: false,
+            default_freq: None,
+            default_gate: None,
         }
     }
 
@@ -987,6 +1162,48 @@ impl SynthGraph {
             return Err(format!(
                 "supercollider: synth graph exceeds {MAX_GRAPH_NODES} UGen nodes"
             ));
+        }
+        match &op {
+            UgenOp::Select { inputs, .. } if inputs.len() > MAX_SELECT_INPUTS => {
+                return Err(format!(
+                    "supercollider: Select input count exceeds {MAX_SELECT_INPUTS}"
+                ));
+            }
+            UgenOp::TWindex { weights, .. } if weights.len() > MAX_SELECT_INPUTS => {
+                return Err(format!(
+                    "supercollider: TWindex weight count exceeds {MAX_SELECT_INPUTS}"
+                ));
+            }
+            UgenOp::Klank { modes, .. } if modes.len() > MAX_KLANK_MODES => {
+                return Err(format!(
+                    "supercollider: Klank mode count exceeds {MAX_KLANK_MODES}"
+                ));
+            }
+            UgenOp::EnvGen { shape, .. } if shape.segment_count() > MAX_ENV_SEGMENTS => {
+                return Err(format!(
+                    "supercollider: Env segment count exceeds {MAX_ENV_SEGMENTS}"
+                ));
+            }
+            UgenOp::Demand { spec, .. }
+                if spec.depth_capped(MAX_DEMAND_DEPTH + 1) > MAX_DEMAND_DEPTH
+                    || spec.node_count_capped(MAX_DEMAND_NODES + 1) > MAX_DEMAND_NODES =>
+            {
+                return Err("supercollider: Demand graph exceeds size limit".to_owned());
+            }
+            UgenOp::Duty {
+                dur_spec,
+                level_spec,
+                ..
+            } if dur_spec.depth_capped(MAX_DEMAND_DEPTH + 1) > MAX_DEMAND_DEPTH
+                || level_spec.depth_capped(MAX_DEMAND_DEPTH + 1) > MAX_DEMAND_DEPTH
+                || dur_spec
+                    .node_count_capped(MAX_DEMAND_NODES + 1)
+                    .saturating_add(level_spec.node_count_capped(MAX_DEMAND_NODES + 1))
+                    > MAX_DEMAND_NODES =>
+            {
+                return Err("supercollider: Duty demand graph exceeds size limit".to_owned());
+            }
+            _ => {}
         }
         let idx = self.nodes.len();
         let mut forward_ref = false;
@@ -1099,6 +1316,8 @@ impl UgenOp {
             | UgenOp::Crackle { param: a }
             | UgenOp::ToggleFF { trig: a }
             | UgenOp::Timer { trig: a }
+            | UgenOp::T2K { input: a }
+            | UgenOp::T2A { input: a }
             | UgenOp::ZeroCrossing { input: a }
             | UgenOp::Median { input: a, .. }
             | UgenOp::FreeSelf { trig: a }
@@ -1175,7 +1394,9 @@ impl UgenOp {
             | UgenOp::Sweep { trig: a, rate: b }
             | UgenOp::Latch { input: a, trig: b }
             | UgenOp::GateUgen { input: a, trig: b }
-            | UgenOp::Trig { input: a, dur: b }
+            | UgenOp::Trig {
+                input: a, dur: b, ..
+            }
             | UgenOp::Demand {
                 trig: a, reset: b, ..
             } => {

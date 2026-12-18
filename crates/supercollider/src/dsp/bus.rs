@@ -6,6 +6,8 @@ pub struct BusMatrix {
     pub audio: [[f64; 2]; MAX_AUDIO_BUSES],
     pub prev_audio: [[f64; 2]; MAX_AUDIO_BUSES],
     pub control: [f64; MAX_CONTROL_BUSES],
+    control_epoch: u64,
+    control_touched: [u64; MAX_CONTROL_BUSES],
 }
 
 impl Default for BusMatrix {
@@ -14,6 +16,8 @@ impl Default for BusMatrix {
             audio: [[0.0; 2]; MAX_AUDIO_BUSES],
             prev_audio: [[0.0; 2]; MAX_AUDIO_BUSES],
             control: [0.0; MAX_CONTROL_BUSES],
+            control_epoch: 1,
+            control_touched: [0; MAX_CONTROL_BUSES],
         }
     }
 }
@@ -26,10 +30,21 @@ impl BusMatrix {
     }
 
     #[inline]
+    pub(super) fn begin_control_block(&mut self) {
+        self.control_epoch = self.control_epoch.wrapping_add(1);
+        if self.control_epoch == 0 {
+            self.control_touched = [0; MAX_CONTROL_BUSES];
+            self.control_epoch = 1;
+        }
+    }
+
+    #[inline]
     pub fn reset(&mut self) {
         self.audio = [[0.0; 2]; MAX_AUDIO_BUSES];
         self.prev_audio = [[0.0; 2]; MAX_AUDIO_BUSES];
         self.control = [0.0; MAX_CONTROL_BUSES];
+        self.control_epoch = 1;
+        self.control_touched = [0; MAX_CONTROL_BUSES];
     }
 
     #[inline]
@@ -62,8 +77,8 @@ impl BusMatrix {
             BusOutMode::Add => self.audio[b][c] += s,
             BusOutMode::Replace => self.audio[b][c] = s,
             BusOutMode::XFade => {
-                let x = xfade.clamp(0.0, 1.0);
-                self.audio[b][c] = self.audio[b][c] * (1.0 - x) + s * x;
+                let x = finite_or(xfade, 0.5).clamp(0.0, 1.0);
+                self.audio[b][c] = sanitize(self.audio[b][c] * (1.0 - x) + s * x);
             }
         }
     }
@@ -78,11 +93,22 @@ impl BusMatrix {
         let b = bus % MAX_CONTROL_BUSES;
         let v = sanitize_value(value);
         match mode {
-            BusOutMode::Add => self.control[b] += v,
-            BusOutMode::Replace => self.control[b] = v,
+            BusOutMode::Add => {
+                if self.control_touched[b] != self.control_epoch {
+                    self.control[b] = v;
+                    self.control_touched[b] = self.control_epoch;
+                } else {
+                    self.control[b] = sanitize_value(self.control[b] + v);
+                }
+            }
+            BusOutMode::Replace => {
+                self.control[b] = v;
+                self.control_touched[b] = self.control_epoch;
+            }
             BusOutMode::XFade => {
-                let x = xfade.clamp(0.0, 1.0);
-                self.control[b] = self.control[b] * (1.0 - x) + v * x;
+                let x = finite_or(xfade, 0.5).clamp(0.0, 1.0);
+                self.control[b] = sanitize_value(self.control[b] * (1.0 - x) + v * x);
+                self.control_touched[b] = self.control_epoch;
             }
         }
     }

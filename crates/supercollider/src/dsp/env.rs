@@ -2,17 +2,25 @@ use super::*;
 
 #[inline]
 pub(super) fn env_start_level(shape: &EnvShape, values: &[f64]) -> f64 {
-    match shape {
+    let raw = match shape {
         EnvShape::Segments { levels, .. } => levels.first().copied().unwrap_or(0.0),
         EnvShape::DynamicSegments { levels, .. } => levels.first().map_or(0.0, |p| p.eval(values)),
         EnvShape::Adsr { bias, .. } => *bias,
         EnvShape::Perc { .. } | EnvShape::Asr { .. } | EnvShape::Linen { .. } => 0.0,
-    }
+    };
+    sanitize_value(raw)
+}
+
+#[inline]
+fn safe_dur(dur: f64, min: f64) -> f64 {
+    if dur.is_finite() { dur.max(min) } else { min }
 }
 
 #[inline]
 fn interpolate_env_curve(l0: f64, l1: f64, frac: f64, curve: EnvCurve) -> f64 {
-    let f = frac.clamp(0.0, 1.0);
+    let l0 = sanitize_value(l0);
+    let l1 = sanitize_value(l1);
+    let f = finite_or(frac, 0.0).clamp(0.0, 1.0);
     match curve {
         EnvCurve::Linear => l0 + (l1 - l0) * f,
         EnvCurve::Step => l1,
@@ -57,6 +65,7 @@ fn interpolate_env_curve(l0: f64, l1: f64, frac: f64, curve: EnvCurve) -> f64 {
             }
         }
         EnvCurve::Numeric(c) => {
+            let c = finite_or(c, 0.0).clamp(-40.0, 40.0);
             if c.abs() < 1e-4 {
                 l0 + (l1 - l0) * f
             } else {
@@ -89,7 +98,7 @@ fn eval_segment_slice(
             *levels.get(i)?
         };
         let l1 = levels.get(i + 1).copied().unwrap_or(l0);
-        let d = dur.max(1e-5);
+        let d = safe_dur(dur, 1e-5);
         if t < acc + d {
             let frac = (t - acc) / d;
             let curve = if curves.is_empty() {
@@ -127,7 +136,7 @@ fn eval_dynamic_segment_slice(
             levels.get(i)?.eval(values)
         };
         let l1 = levels.get(i + 1).map_or(l0, |p| p.eval(values));
-        let d = dur_p.eval(values).max(1e-5);
+        let d = safe_dur(dur_p.eval(values), 1e-5);
         if t < acc + d {
             let frac = (t - acc) / d;
             let curve = if curves.is_empty() {
@@ -145,6 +154,21 @@ fn eval_dynamic_segment_slice(
 /// Evaluate one step of an [`EnvShape`], returning `(amplitude, finished)`.
 #[inline]
 pub(super) fn eval_env_step(
+    shape: &EnvShape,
+    st: &mut NodeState,
+    gate: f64,
+    has_custom_gate: bool,
+    dt: f64,
+    values: &[f64],
+) -> (f64, bool) {
+    let gate = finite_or(gate, 0.0);
+    let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+    let (level, finished) = eval_env_step_inner(shape, st, gate, has_custom_gate, dt, values);
+    (sanitize_value(level), finished)
+}
+
+#[inline]
+fn eval_env_step_inner(
     shape: &EnvShape,
     st: &mut NodeState,
     gate: f64,

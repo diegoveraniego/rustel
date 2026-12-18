@@ -21,7 +21,11 @@ pub(super) fn biquad_update_coeffs(
     sr: f64,
     mode: BiquadMode,
 ) {
-    if freq == st.bq_freq && q == st.bq_q && gain_db == st.bq_db {
+    let freq = finite_or(freq, 1_000.0);
+    let q = finite_or(q, FRAC_1_SQRT_2);
+    let gain_db = finite_or(gain_db, 0.0).clamp(-60.0, 60.0);
+    let sr = finite_or(sr, 48_000.0).max(1.0);
+    if freq == st.bq_freq && q == st.bq_q && gain_db == st.bq_db && sr == st.bq_sr {
         return;
     }
     let w0 = TAU * (freq / sr).clamp(0.0001, 0.49);
@@ -71,7 +75,7 @@ pub(super) fn biquad_update_coeffs(
             let beta = (2.0 * a.sqrt())
                 * (sin_w0 * 0.5)
                 * ((a + 1.0 / a) * (1.0 / q.max(0.1) - 1.0) + 2.0)
-                    .max(0.0)
+                    .max(1e-4)
                     .sqrt();
             (
                 a * ((a + 1.0) - (a - 1.0) * cos_w0 + beta),
@@ -87,7 +91,7 @@ pub(super) fn biquad_update_coeffs(
             let beta = (2.0 * a.sqrt())
                 * (sin_w0 * 0.5)
                 * ((a + 1.0 / a) * (1.0 / q.max(0.1) - 1.0) + 2.0)
-                    .max(0.0)
+                    .max(1e-4)
                     .sqrt();
             (
                 a * ((a + 1.0) + (a - 1.0) * cos_w0 + beta),
@@ -112,6 +116,7 @@ pub(super) fn biquad_update_coeffs(
     st.bq_freq = freq;
     st.bq_q = q;
     st.bq_db = gain_db;
+    st.bq_sr = sr;
     st.bq_b0 = b0 * inv_a0;
     st.bq_b1 = b1 * inv_a0;
     st.bq_b2 = b2 * inv_a0;
@@ -129,6 +134,7 @@ pub(super) fn biquad_tick(
     sr: f64,
     mode: BiquadMode,
 ) -> f64 {
+    let x = finite_or(x, 0.0);
     biquad_update_coeffs(st, freq, q, gain_db, sr, mode);
     let y =
         st.bq_b0 * x + st.bq_b1 * st.x1 + st.bq_b2 * st.x2 - st.bq_a1 * st.z1 - st.bq_a2 * st.z2;
