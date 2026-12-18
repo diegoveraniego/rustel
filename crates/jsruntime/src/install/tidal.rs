@@ -23,6 +23,36 @@ use super::*;
 const MAX_TIDAL_EVAL_DEPTH: usize = 128;
 const MAX_TIDAL_RANGE_ITEMS: usize = 1024;
 
+thread_local! {
+    /// Tidal lambda calls in progress on this thread. A call evaluates its
+    /// body from depth 0, so this count is what bounds recursion through
+    /// calls, as `let f x = f x`.
+    static LAMBDA_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One Tidal lambda call in progress, counted until it is dropped.
+struct LambdaCall;
+
+impl LambdaCall {
+    fn enter(ctx: &Ctx<'_>) -> rquickjs::Result<Self> {
+        let calls = LAMBDA_CALLS.get();
+        if calls >= MAX_TIDAL_EVAL_DEPTH {
+            return Err(rquickjs::Exception::throw_range(
+                ctx,
+                "tidal: evaluation depth exceeded",
+            ));
+        }
+        LAMBDA_CALLS.set(calls + 1);
+        Ok(Self)
+    }
+}
+
+impl Drop for LambdaCall {
+    fn drop(&mut self) {
+        LAMBDA_CALLS.set(LAMBDA_CALLS.get() - 1);
+    }
+}
+
 const LIST_FNS: &[&str] = &[
     "stack",
     "cat",
@@ -133,7 +163,9 @@ impl_callable_js_class!(TidalLambda<'js>, "TidalLambda", |this, params| {
     for (name, value) in param_names.iter().zip(collected.iter()) {
         child_env.set(name.as_str(), value.clone())?;
     }
+    let call = LambdaCall::enter(ctx)?;
     let mut result = eval_expr(ctx, &body, &child_env, base_offset, 0)?;
+    drop(call);
     for extra in collected.into_iter().skip(param_names.len()) {
         result = eval_app(ctx, result, extra)?;
     }

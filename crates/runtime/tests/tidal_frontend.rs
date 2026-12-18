@@ -219,6 +219,29 @@ fn tidal_refuses_invalid_and_oversized_inputs_cleanly() {
 }
 
 #[test]
+fn tidal_refuses_unbounded_lambda_recursion_cleanly() {
+    // Scores evaluate on a worker with this stack, as in the CLI and Studio.
+    std::thread::Builder::new()
+        .stack_size(rustel_runtime::QUERY_WORKER_STACK_BYTES)
+        .spawn(|| {
+            let mut session = Session::new().expect("session");
+            for source in [
+                "tidal`let f x = f x\nd1 $ f (note \"c3\")`",
+                "tidal`let a x = b x\n    b x = a x\nd1 $ a (note \"c3\")`",
+            ] {
+                let error = session.evaluate(source).expect_err("recursion is refused");
+                assert!(
+                    error.to_string().contains("evaluation depth exceeded"),
+                    "{source}: {error}"
+                );
+            }
+        })
+        .expect("score thread")
+        .join()
+        .expect("recursion is refused without a panic");
+}
+
+#[test]
 fn a_tidal_score_is_one_tidal_program() {
     let mut session = Session::new().expect("session");
     let source = "-- @by café\nd1 $ s \"bd sd\" # gain 0.8\nd2 $ s \"hh*2\"\n";
