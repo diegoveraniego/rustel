@@ -198,6 +198,34 @@ fn dynamic_import_returns_es_module_exports_and_confines_local_paths() {
     );
 }
 
+#[test]
+fn dynamic_import_returns_declaration_exports() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("decl.mjs"),
+        "export const lead = \"c4 e4 g4\";\nexport function bump(pat) { return pat.fast(2); }\n",
+    )
+    .expect("write esm helper");
+    let mut imports = ScoreImportAccess::denied();
+    imports
+        .permit_local_root(dir.path())
+        .expect("permit local root");
+    let config = SessionConfig::default().with_score_import_access(imports);
+    let mut session = Session::with_config(config).expect("session");
+    session
+        .evaluate(
+            r#"
+              const { lead, bump } = await import('./decl.mjs');
+              bump(note(mini(lead)))
+            "#,
+        )
+        .expect("evaluate declaration exports");
+    let haps = session
+        .query(Fraction::ZERO, Fraction::ONE)
+        .expect("query imported pattern");
+    assert_eq!(haps.len(), 6);
+}
+
 #[cfg(feature = "test-support")]
 #[test]
 fn load_soundfont_renders_custom_sf2_and_enforces_access_policy() {

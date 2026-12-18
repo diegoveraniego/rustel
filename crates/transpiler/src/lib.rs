@@ -1364,7 +1364,9 @@ pub fn is_es_module(source: &str) -> bool {
         parsed.program.body.iter().any(|stmt| {
             matches!(
                 stmt,
-                Statement::ExportNamedDeclaration(_)
+                Statement::ExportDeclaration(_)
+                    | Statement::ExportNamedDeclaration(_)
+                    | Statement::ExportFromDeclaration(_)
                     | Statement::ExportDefaultDeclaration(_)
                     | Statement::ExportAllDeclaration(_)
                     | Statement::ImportDeclaration(_)
