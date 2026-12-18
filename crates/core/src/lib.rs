@@ -7528,13 +7528,9 @@ impl Pattern {
         {
             return silence();
         }
-        // A zero-width window is a division by zero, which THROWS. `compress`
-        // runs inside `pressBy`'s `fmap`, i.e. at query time, so the throw is
-        // caught by `queryArc` and the whole query yields nothing.
-        // `pressBy(1)` is the reachable case.
+        // A zero-width window is a division by zero, which THROWS.
         if e == b {
-            signal_query_error(|| "Division by zero".into());
-            return silence();
+            return division_by_zero();
         }
         let Some(rate) = e
             .checked_sub(b)
@@ -7559,9 +7555,7 @@ impl Pattern {
     /// Overflow in the query-time maps refuses as `late` or `fast`.
     pub fn focus(&self, b: Fraction, e: Fraction) -> Self {
         if e == b {
-            // Division by zero throws. See `compress`.
-            signal_query_error(|| "Division by zero".into());
-            return silence();
+            return division_by_zero();
         }
         let Some(rate) = e
             .checked_sub(b)
@@ -8563,6 +8557,22 @@ fn query_with_rand_seed(pat: &Pattern, seed: f64, state: &State) -> Vec<Hap> {
 /// unprintable byte. Carried as a port name, not as a refusal, because a
 /// mistyped device must not take the audio down with it.
 pub const UNREADABLE_MIDI_PORT: &str = "(unreadable port name)";
+
+/// The zero-width window of `compress(b, b)` or `focus(b, b)`.
+///
+/// Inside a query, as `pressBy(1)` calls `compress`, the throw is caught by
+/// `queryArc` and the whole query yields nothing. A window built with the
+/// score fails only the queries that reach it, as a patterned window does,
+/// so the other lanes still play.
+fn division_by_zero() -> Pattern {
+    const MESSAGE: &str = "Division by zero";
+    if query_in_progress() {
+        signal_query_error(|| MESSAGE.into());
+        silence()
+    } else {
+        query_error_pattern(MESSAGE)
+    }
+}
 
 /// A pattern that fails when queried, for a `TypeError` that only surfaces at
 /// query time.

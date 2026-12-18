@@ -43,6 +43,30 @@ fn continuous_arithmetic_query_report_retains_each_cycle() {
     assert!(silent.query_threw.is_none());
 }
 
+#[test]
+fn a_zero_width_window_fails_its_own_lane_and_keeps_the_others() {
+    for window in ["focus(0.5, 0.5)", "compress(0.5, 0.5)"] {
+        let mut session = Session::new().expect("session");
+        session
+            .evaluate(&format!(
+                "$: note(\"c3 e3 g3\").fast(2)\n$: s(\"bd\").{window}"
+            ))
+            .expect("evaluate");
+        let report = session
+            .query_report(Fraction::ZERO, Fraction::ONE)
+            .expect("report");
+        assert_eq!(report.haps.len(), 6, "{window}");
+        assert!(
+            report
+                .query_threw
+                .as_deref()
+                .is_some_and(|error| error.contains("Division by zero")),
+            "{window}: {:?}",
+            report.query_threw
+        );
+    }
+}
+
 /// Captured from Strudel core/mini/tonal at upstream 8f81463b9cb5ddd5f117ed7baef6a1fde9445dc2.
 /// The busy opening is the written rhythm on both engines; startup fixes must
 /// preserve its downbeat and subdivisions rather than changing the pattern.
