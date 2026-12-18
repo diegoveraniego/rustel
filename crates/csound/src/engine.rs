@@ -88,7 +88,9 @@ fn library_candidates(
     program_files: Option<OsString>,
     path_env: Option<OsString>,
 ) -> Vec<Candidate> {
-    if let Some(path) = override_path {
+    // An empty override, as a shell wrapper or an `.env` file leaves it,
+    // names no library: the usual places are searched.
+    if let Some(path) = override_path.filter(|path| !path.is_empty()) {
         return vec![Candidate::Direct(path)];
     }
     match platform {
@@ -452,6 +454,15 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_environment_override_searches_the_usual_places() {
+        let platform = TargetPlatform::current();
+        assert_eq!(
+            library_candidates(platform, Some("".into()), None, None, None),
+            library_candidates(platform, None, None, None, None)
+        );
+    }
 
     #[test]
     fn the_environment_override_is_the_only_path_looked_at() {
