@@ -292,6 +292,11 @@ impl Session {
             };
             // A script can set `n` in a helper that this text cannot show.
             self.prebake_selects_variants = true;
+            // Nor can it show the sample lookups the script makes.
+            self.ensure_sample_library_for_durations(&text);
+            if self.samples.is_none() && text.contains("loadSoundfont") {
+                self.ensure_sample_library_for_soundfont();
+            }
             let options = TranspileOptions {
                 emit_mini_locations: false,
                 ..TranspileOptions::default()

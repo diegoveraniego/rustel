@@ -239,6 +239,47 @@ fn load_soundfont_renders_custom_sf2_and_enforces_access_policy() {
     );
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn load_soundfont_called_by_an_imported_script_plays() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bytes = rustel_runtime::samples::build_test_sf2(&[("Sine Piano", 261.63, 60)]);
+    std::fs::write(dir.path().join("mini.sf2"), bytes).expect("write sf2");
+    std::fs::write(
+        dir.path().join("sf_helper.mjs"),
+        "globalThis.loadMini = () => loadSoundfont('mini.sf2');",
+    )
+    .expect("write helper");
+
+    let mut samples = ScoreSampleAccess::denied();
+    samples
+        .permit_local_root(dir.path())
+        .expect("permit samples");
+    let mut imports = ScoreImportAccess::denied();
+    imports
+        .permit_local_root(dir.path())
+        .expect("permit imports");
+    let config = SessionConfig::default()
+        .with_score_sample_access(samples)
+        .with_score_import_access(imports);
+    let mut session = Session::with_config(config).expect("session");
+    session
+        .evaluate(
+            r#"
+              await import('./sf_helper.mjs');
+              const sf = await loadMini();
+              note("c4 e4").soundfont(sf)
+            "#,
+        )
+        .expect("evaluate imported loadSoundfont");
+    let pcm = session.render_pcm(1.0).expect("render");
+    let peak = pcm.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+    assert!(
+        peak > 0.05,
+        "expected audible .sf2 playback, got peak {peak}"
+    );
+}
+
 #[cfg(feature = "hydra")]
 #[test]
 fn hydra_set_resolution_and_update_hooks_run_natively() {
