@@ -83,10 +83,18 @@ pub fn legacy_for(
 /// The canonical directory on this machine: the override, else `.rustel`
 /// in the home folder. Nothing is created.
 pub fn canonical() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os(CONFIG_DIR_VAR).filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(explicit));
+    if let Some(explicit) = folder_var(CONFIG_DIR_VAR) {
+        return Some(explicit);
     }
     canonical_for(home().as_deref())
+}
+
+/// The folder the environment variable `name` sets. An empty value sets
+/// none, as a shell wrapper or an `.env` file often leaves it.
+pub fn folder_var(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]

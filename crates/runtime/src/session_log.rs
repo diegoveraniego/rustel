@@ -731,8 +731,8 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
 /// `sessions/` in rustel's own folder - `~/<data dir>/sessions`, unless
 /// `RUSTEL_CONFIG_DIR` moves the folder - else the working directory.
 pub fn default_session_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os(product::SESSION_DIRECTORY_ENV) {
-        return PathBuf::from(dir);
+    if let Some(dir) = crate::config_dir::folder_var(product::SESSION_DIRECTORY_ENV) {
+        return dir;
     }
     // The same folder the settings, sets and sample cache are in: resolved
     // here on its own, it once put the tapes somewhere the settings were not.

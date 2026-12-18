@@ -955,6 +955,29 @@ fn clear_score_cache_keeps_host_trusted_cache_files() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn an_empty_sample_cache_variable_uses_the_default_folder() {
+    let base = scratch("empty-sample-cache-var");
+    let output = rustel()
+        .args(["samples", "cache", "--list", "--json"])
+        .env(rustel_runtime::config_dir::CONFIG_DIR_VAR, &base)
+        .env(rustel_runtime::product::SAMPLE_CACHE_ENV, "")
+        .output()
+        .expect("samples cache");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    let cache = report["sample_cache"].as_str().expect("cache path");
+    assert_eq!(
+        std::path::Path::new(cache),
+        base.join("cache")
+            .join(rustel_runtime::product::SAMPLES_DIRECTORY_NAME)
+    );
+}
+
 // -- samples -----------------------------------------------------------------
 
 #[test]

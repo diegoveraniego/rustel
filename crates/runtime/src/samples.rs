@@ -2028,8 +2028,8 @@ impl Drop for SampleLibrary {
 /// else `cache/samples` beside the configuration
 /// (`~/.rustel/cache/samples`), so everything rustel keeps is in one folder.
 fn cache_dir() -> PathBuf {
-    if let Some(explicit) = std::env::var_os(product::SAMPLE_CACHE_ENV) {
-        return PathBuf::from(explicit);
+    if let Some(explicit) = crate::config_dir::folder_var(product::SAMPLE_CACHE_ENV) {
+        return explicit;
     }
     crate::config_dir::canonical()
         .unwrap_or_else(|| std::env::temp_dir().join(product::CACHE_DIRECTORY_NAME))
