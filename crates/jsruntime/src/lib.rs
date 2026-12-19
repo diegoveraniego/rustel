@@ -94,7 +94,7 @@ pub use bridge::*;
 use constants::*;
 pub use constants::{strudel_compat_globals, strudel_compat_methods, supported_global_names};
 use host::*;
-pub use install::{kabelsalat_reference_entries, reference_entries};
+pub use install::{TIDAL_LANE_NAMES, kabelsalat_reference_entries, reference_entries};
 use js_util::{has_own_property, own_property};
 use pattern::*;
 pub use runtime::*;

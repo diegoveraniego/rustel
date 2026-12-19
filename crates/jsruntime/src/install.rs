@@ -28,6 +28,7 @@ mod repl;
 mod slider;
 mod surface;
 mod tidal;
+pub use tidal::LANE_NAMES as TIDAL_LANE_NAMES;
 mod unsupported;
 mod websocket;
 
