@@ -18,6 +18,8 @@ pub struct CollabSession {
     link: Link,
     /// Document frames awaiting space. A full queue is replaced by a snapshot.
     waiting: VecDeque<Vec<u8>>,
+    lan_mode: Option<String>,
+    _host: Option<super::lan::Host>,
 }
 
 impl CollabSession {
@@ -57,7 +59,26 @@ impl CollabSession {
             room,
             link,
             waiting: VecDeque::new(),
+            lan_mode: None,
+            _host: None,
         }
+    }
+
+    pub(super) fn attach_lan(&mut self, host: Option<super::lan::Host>) {
+        self.lan_mode = Some("waiting".into());
+        self._host = host;
+    }
+
+    pub fn is_lan(&self) -> bool {
+        self.lan_mode.is_some()
+    }
+
+    pub fn is_lan_host(&self) -> bool {
+        self._host.is_some()
+    }
+
+    pub fn lan_mode(&self) -> Option<&str> {
+        self.lan_mode.as_deref()
     }
 
     /// The topic of the bound pane's evaluations.
@@ -141,22 +162,45 @@ impl CollabSession {
                         events.push(CollabEvent::Peers);
                     }
                 }
+                Down::Refused(reason) => {
+                    if self.is_lan() {
+                        events.push(CollabEvent::Refused(reason));
+                        break;
+                    }
+                }
+                Down::Notice { mode, text } => {
+                    if self.is_lan() {
+                        self.lan_mode = Some(mode);
+                        events.push(CollabEvent::Notice(text));
+                    }
+                }
                 Down::Published {
                     topic,
                     message,
                     from_me,
                 } => {
-                    if from_me || Some(topic) != self.eval_topic() {
+                    if (from_me && !self.is_lan()) || Some(topic) != self.eval_topic() {
                         continue;
                     }
                     let Ok(message) = serde_json::from_value::<EvalMessage>(message) else {
                         continue;
                     };
                     if Some(message.doc_id.as_str()) == self.room.pane_id() {
-                        events.push(CollabEvent::Evaluated {
-                            user: shown_name(&message.user),
-                            body: message.body,
-                        });
+                        if self.is_lan() && message.mode == "stop" {
+                            events.push(CollabEvent::Stopped {
+                                user: shown_name(&message.user),
+                            });
+                        } else if self.is_lan() && from_me {
+                            events.push(CollabEvent::Approved {
+                                user: shown_name(&message.user),
+                                body: message.body,
+                            });
+                        } else {
+                            events.push(CollabEvent::Evaluated {
+                                user: shown_name(&message.user),
+                                body: message.body,
+                            });
+                        }
                     }
                 }
             }
@@ -207,8 +251,28 @@ impl CollabSession {
         let Some(topic) = self.eval_topic() else {
             return false;
         };
-        self.link.publish(&topic, message);
-        true
+        self.flush();
+        if self.is_lan() && (self.status != CollabStatus::Connected || !self.waiting.is_empty()) {
+            return false;
+        }
+        self.link.publish(&topic, message)
+    }
+
+    pub fn publish_lan_stop(&mut self) -> bool {
+        if !self.is_lan() || self.status != CollabStatus::Connected {
+            return false;
+        }
+        let Some(mut message) = self.room.evaluation("") else {
+            return false;
+        };
+        message.mode = "stop".into();
+        let Some(topic) = self.eval_topic() else {
+            return false;
+        };
+        let Ok(message) = serde_json::to_value(message) else {
+            return false;
+        };
+        self.link.publish(&topic, message)
     }
 
     /// Leave the room, saying goodbye so the others drop this caret at once.

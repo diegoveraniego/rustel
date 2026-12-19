@@ -1358,7 +1358,8 @@ cannot start. Keep the plain console available when testing a new setup.
 ## Shared sessions
 
 A shared session is a score that several people edit and play together,
-each on their own computer. Shared sessions run on [Flok](https://flok.cc),
+each on their own computer. Shared sessions can run on a local Rustel Studio
+host or use [Flok](https://flok.cc),
 a live-coding editor people share in the browser. Studio joins a session as
 one more person, so nobody needs the Flok page open, and anyone can still
 join from it.
@@ -1480,10 +1481,85 @@ set panel record what you played, and stay on your computer.
 Limits:
 
 - A scene joins one pane. Studio does not play the session's other panes.
-- Stop stops Studio only. A panic on the Flok page sends `silence`, which
-  Studio plays like any other update.
+- In a Flok session, Stop stops Studio locally. A panic on the Flok page
+  sends `silence`, which Studio plays like any other update. LAN sessions
+  send a room-wide stop.
 - Everyone in the session sees your name and your text, and so does the
   server.
+
+### Hosting a LAN session
+
+Both computers use a Studio build that supports **LAN (Troop)**. A host can
+add a server in Settings ▸ collab (press `a`, select **LAN (Troop)**).
+Give it a name and a bind address, for example
+`http://0.0.0.0:57890?mode=anarchy`. A specific local IPv4 address can be
+used in place of `0.0.0.0` to select the network interface. Select the
+`rustel` subset for native Rustel scores or `strudel` for portable scores.
+
+Pick Scene ▸ Collab ▸ Host… and select this entry. Enter your display name.
+Studio opens a shared Strudel scene and copies a session-specific invitation
+link when connected. Send the entire link privately to the other player. They
+can paste it under Scene ▸ Collab ▸ Join… or run
+`rustel studio --join '<invitation link>'`. No standalone server or browser is
+needed. The host must keep the shared scene open. Leaving the host scene
+closes the LAN relay; guest scenes retain their text.
+
+The host sets the evaluation mode in the server address. All participants can
+edit, select and undo their own edits in every mode.
+
+| Mode | Update (Ctrl+S / Ctrl+Enter) |
+| --- | --- |
+| `anarchy` | Any participant can request the complete shared score. |
+| `democracy` | A strict majority of connected participants must request the same score within 30 seconds. Repeat requests from one participant count once. |
+| `dictatorship` | Only the host may update playback. |
+| `turn-taking` | Participants update in connection order, cycling back to the host. |
+
+The server checks the proposal against the current document. If text changes
+before a request arrives, update again once the edits reach everyone.
+Ctrl+G (or Ctrl+.) stops the room; every participant can stop playback.
+A membership change clears pending votes. The room accepts up to eight
+connections. To change the mode, edit the saved server address and host a new
+session.
+
+For common musical tempo and phase on the same LAN, each player can enable
+Link in Devices (Ctrl+P, Link tab). The room controls evaluation and stop while
+Link supplies the audio clock. Actual audio output latency depends on each
+device. Use the same audio sample libraries and score dependencies on both
+machines.
+
+LAN traffic uses unencrypted WebSockets with a randomly generated invitation
+key. Use a trusted private network or encrypted private VPN, and share the link
+only with the intended participants. Allow the chosen TCP port through the
+host's local firewall if needed. The server applies the existing shared-score
+runtime restrictions, and does not execute the score itself. It keeps session
+state in memory; save the scene locally to keep a copy.
+
+### Building the LAN client on NixOS
+
+The repository's `flake.nix` and `flake.lock` provide a Linux development
+shell for x86-64 and AArch64. The Rust version comes from
+`rust-toolchain.toml`, and the full Studio feature set is built using
+`Cargo.lock`. Extract the shared source archive and run this from its root:
+
+```sh
+nix --extra-experimental-features 'nix-command flakes' develop -c \
+  cargo run --locked --profile local -p rustel -- studio
+```
+
+The first launch downloads and compiles dependencies. Later launches reuse
+the build cache. To join the host directly, append `--join '<invitation link>'`
+after `studio`; append `--link` on both computers to follow the same musical
+clock. Run inside the development shell so the dynamically loaded graphics
+and window-system libraries remain available. A working audio output and
+NixOS graphics drivers are provided by the host system.
+
+### Using Flok with Strudel
+
+Open [Flok](https://flok.cc), choose the Strudel target in a pane, and share
+the session URL. Both people can edit and evaluate there. For Studio's native
+audio and visuals, choose the configured Flok server and join the same link
+in Studio. The `strudel` subset keeps the score compatible with the web
+editor. Each computer can use either the browser or Studio.
 
 ## Remote control
 

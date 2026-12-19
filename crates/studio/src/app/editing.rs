@@ -106,6 +106,9 @@ impl App {
     }
 
     pub(super) fn dispatch_editor(&mut self, command: Command) -> Result<(), RuntimeError> {
+        if matches!(command, Command::Stop) {
+            self.stop_lan_session();
+        }
         let may_restore_savepoint = matches!(command, Command::Undo | Command::Redo);
         let before = self.editor().revision();
         let previous_caret = self.editor().primary_selection().head.0;

@@ -51,6 +51,9 @@ impl App {
     /// nothing happens. Out of the session nothing is followed, though the
     /// last snapshot can still carry the session it left.
     pub(super) fn pump_link(&mut self) {
+        // LAN evaluations and stops are owned by the room. Link still
+        // supplies its tempo and phase to the audio engine.
+        let lan_owns_transport = self.lan_owns_transport();
         let LinkFollow::Joined { seen_playing } = &mut self.link else {
             return;
         };
@@ -63,7 +66,7 @@ impl App {
             return;
         };
         let seen = seen_playing.replace(link.playing);
-        if seen == Some(link.playing) {
+        if lan_owns_transport || seen == Some(link.playing) {
             return;
         }
         if link.playing && !self.is_playing() {

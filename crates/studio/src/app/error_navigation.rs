@@ -551,6 +551,7 @@ mod tests {
                     request_id: 17,
                     scene,
                     editor_revision: revision,
+                    editor_attached: true,
                     source: Arc::from(source.as_str()),
                     launch: Launch::Now,
                     rewind: false,

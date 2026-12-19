@@ -1026,14 +1026,26 @@ impl App {
                         .map(|draft| draft.platform.as_str())
                         .unwrap_or_default(),
                 );
-                let mut picker = FilePicker::literal("add collaboration server: URL", "next");
+                let lan = platform.id() == "lan";
+                let mut picker = FilePicker::literal(
+                    if lan {
+                        "LAN bind IP, port and evaluation mode"
+                    } else {
+                        "add collaboration server: URL"
+                    },
+                    "next",
+                );
                 picker.label = "server";
-                if !self.prefs.collab_server_url_taken(
-                    platform.id(),
-                    crate::prefs::DEFAULT_COLLAB_SERVER_URL,
-                    None,
-                ) {
-                    picker.offer(crate::prefs::DEFAULT_COLLAB_SERVER_URL);
+                let suggested = if lan {
+                    "http://0.0.0.0:57890?mode=anarchy"
+                } else {
+                    crate::prefs::DEFAULT_COLLAB_SERVER_URL
+                };
+                if !self
+                    .prefs
+                    .collab_server_url_taken(platform.id(), suggested, None)
+                {
+                    picker.offer(suggested);
                 }
                 picker
             }
@@ -1162,11 +1174,25 @@ impl App {
                     .collab_sessions
                     .get(&self.scenes.current().id)
                     .map(|shared| {
-                        format!(
-                            "disconnect from {} ({}) · others keep playing",
-                            shared.server,
-                            shared.session.room()
-                        )
+                        if shared.session.server_evaluates() {
+                            if shared.session.is_lan_host() {
+                                format!(
+                                    "disconnect from {} · closes the LAN session for everyone",
+                                    shared.server
+                                )
+                            } else {
+                                format!(
+                                    "disconnect from {} · others keep playing",
+                                    shared.server
+                                )
+                            }
+                        } else {
+                            format!(
+                                "disconnect from {} ({}) · others keep playing",
+                                shared.server,
+                                shared.session.room()
+                            )
+                        }
                     })
                     .unwrap_or_else(|| "disconnect from this shared session?".into());
                 let candidates = vec![Candidate {
@@ -1306,7 +1332,11 @@ impl App {
                 "server name - type a label for this server · Enter next · Esc back".into()
             }
             SetPrompt::AddCollabServerUrl => {
-                "server URL - type wss:// or https:// address · Enter next · Esc back".into()
+                if self.pending_collab_draft.as_ref().is_some_and(|draft| draft.platform == "lan") {
+                    "LAN modes: anarchy, democracy, dictatorship, turn-taking · Enter next · Esc back".into()
+                } else {
+                    "server URL - type wss:// or https:// address · Enter next · Esc back".into()
+                }
             }
             SetPrompt::AddCollabServerDialect => {
                 "language subset - ↑/↓ choose strudel or rustel · Enter adds · Esc back".into()

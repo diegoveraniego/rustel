@@ -294,6 +294,7 @@ mod tests {
                     request_id: 0,
                     scene,
                     editor_revision: starter_revision,
+                    editor_attached: true,
                     source: starter,
                     launch: Launch::Now,
                     rewind: false,

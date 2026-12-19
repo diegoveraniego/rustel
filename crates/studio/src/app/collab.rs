@@ -63,9 +63,11 @@ pub(super) struct SharedScene {
     pub(super) dialect: CollabDialect,
     /// Per-session Session Details panel state (auto-opened on join).
     pub(super) panel: Option<CollabPanel>,
+    invite_visible: bool,
     sync: SceneSync,
     /// An evaluation from the session, waiting for its text: who, what, when.
     heard: Option<(String, String, Instant)>,
+    heard_from_self: bool,
     /// When an evaluation from the session last played here.
     played: Option<Instant>,
     /// The caret the session was last told, in editor bytes.
@@ -111,8 +113,10 @@ impl SharedScene {
             server: server.display_name().to_owned(),
             dialect: server.dialect,
             panel: Some(CollabPanel::default()),
+            invite_visible: false,
             sync,
             heard: None,
+            heard_from_self: false,
             played: None,
             caret: None,
             was_connected,
@@ -120,6 +124,22 @@ impl SharedScene {
             known_peers,
             activity: VecDeque::new(),
             last_room_source: None,
+        }
+    }
+
+    fn displayed_link(&self) -> &str {
+        if self.session.server_evaluates() && !self.invite_visible {
+            "Invitation hidden · click to reveal"
+        } else {
+            self.session.link()
+        }
+    }
+
+    fn log_label(&self) -> &str {
+        if self.session.server_evaluates() {
+            "LAN session"
+        } else {
+            self.session.link()
         }
     }
 
@@ -416,6 +436,9 @@ impl App {
             .as_ref()
             .map(|draft| draft.platform.as_str())
             .unwrap_or_else(|| crate::collab::PLATFORMS[0].id());
+        if platform_id == "lan" {
+            crate::collab::validate_lan_address(&server)?;
+        }
         if self
             .prefs
             .collab_server_url_taken(platform_id, &server, None)
@@ -463,6 +486,9 @@ impl App {
         let name = validate_collab_server_name(raw_name)?;
         let server = validate_collab_server_url(raw_url)?;
         let platform = crate::collab::platform(platform_id);
+        if platform.id() == "lan" {
+            crate::collab::validate_lan_address(&server)?;
+        }
         if self.prefs.collab_server_name_taken(&name, None) {
             return Err(format!("a server named \"{name}\" already exists"));
         }
@@ -515,6 +541,9 @@ impl App {
             .get(index)
             .map(|entry| entry.platform.clone())
             .unwrap_or_else(|| crate::collab::PLATFORMS[0].id().to_owned());
+        if platform == "lan" {
+            crate::collab::validate_lan_address(&server)?;
+        }
         if self
             .prefs
             .collab_server_url_taken(&platform, &server, Some(index))
@@ -632,7 +661,7 @@ impl App {
         CollabPanelData {
             server: &shared.server,
             status: session.status(),
-            link: session.link(),
+            link: shared.displayed_link(),
             dialect: shared.dialect,
             details: session.details(),
             people,
@@ -893,7 +922,7 @@ impl App {
         );
         Some(crate::set_panel::RoomDetails {
             summary: summary.join(" · "),
-            link: session.link().to_owned(),
+            link: shared.displayed_link().to_owned(),
             people,
         })
     }
@@ -937,16 +966,15 @@ impl App {
         }
     }
 
-    /// Begin joining an existing session: picks the configured server (0 -> refused,
-    /// 1 -> auto-selected, 2+ -> picker) and then asks for the room or URL.
+    /// Begin joining an existing session: picks the configured server (0 -> allow
+    /// pasting a direct LAN invitation link, 1 -> auto-selected, 2+ -> picker)
+    /// and then asks for the room or URL.
     pub(super) fn start_join_collab_session(&mut self) {
         let servers = self.prefs.collab_servers();
         match servers.as_slice() {
             [] => {
-                self.status =
-                    "no collaboration servers configured - add one in Settings > Collaboration"
-                        .into();
-                self.dirty_frame = true;
+                self.pending_collab_server = None;
+                self.open_set_prompt(SetPrompt::JoinCollab);
             }
             [only] => {
                 self.pending_collab_server = Some(only.clone());
@@ -1014,17 +1042,28 @@ impl App {
         if raw.is_empty() {
             return Err("type a session name or link".into());
         }
-        let server = match self.pending_collab_server.clone() {
-            Some(server) => server,
-            None => self
-                .prefs
-                .collab_servers()
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    "no collaboration servers configured - add one in Settings > Collaboration"
-                        .to_owned()
-                })?,
+        // A LAN invitation carries the host address and protocol. It works
+        // even if the guest has never created any collaboration server entry.
+        let server = if crate::collab::is_lan_invitation(raw) {
+            CollabServerPref {
+                name: "LAN (Troop)".into(),
+                platform: "lan".into(),
+                server: "http://0.0.0.0:57890".into(),
+                dialect: CollabDialect::Rustel,
+            }
+        } else {
+            match self.pending_collab_server.clone() {
+                Some(server) => server,
+                None => self
+                    .prefs
+                    .collab_servers()
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        "no collaboration servers configured - add one in Settings > Collaboration"
+                            .to_owned()
+                    })?,
+            }
         };
         // Checked here, where the room can still be retyped.
         crate::collab::platform(&server.platform).check(&server.server, raw)?;
@@ -1128,7 +1167,11 @@ impl App {
             }
         }
         let scene_id = self.scenes.current().id;
-        let link = session.link().to_owned();
+        let link = if session.server_evaluates() {
+            "LAN session".to_owned()
+        } else {
+            session.link().to_owned()
+        };
         self.attach_collab_session(scene_id, session, server);
         self.log.push(
             LogLevel::Info,
@@ -1187,7 +1230,9 @@ impl App {
             }
         };
         let mut shared = SharedScene::new(session, server, sync);
-        shared.server = self.server_label(shared.session.link(), server);
+        if !shared.session.server_evaluates() {
+            shared.server = self.server_label(shared.session.link(), server);
+        }
         if *shared.session.status() == CollabStatus::Connected {
             let text = format!("connected to {}", shared.server);
             shared.push_activity(ActivityEntry {
@@ -1255,14 +1300,23 @@ impl App {
             return false;
         }
         self.leave_armed = Some(id);
-        let platform = self
+        let (platform, is_lan_host) = self
             .collab_sessions
             .get(&id)
-            .map_or("the", |shared| shared.server.as_str());
-        self.status = format!(
-            "{} again closes this tab and leaves the {platform} session · the others keep playing",
-            self.keybinds.hint(BindAction::CloseScene)
-        );
+            .map_or(("the", false), |shared| {
+                (shared.server.as_str(), shared.session.is_lan_host())
+            });
+        self.status = if is_lan_host {
+            format!(
+                "{} again closes this tab and ends the {platform} session for everyone",
+                self.keybinds.hint(BindAction::CloseScene)
+            )
+        } else {
+            format!(
+                "{} again closes this tab and leaves the {platform} session · the others keep playing",
+                self.keybinds.hint(BindAction::CloseScene)
+            )
+        };
         self.dirty_frame = true;
         true
     }
@@ -1270,6 +1324,19 @@ impl App {
     /// Open the active scene's session on the web, to watch it or share it.
     /// Without a desktop the link goes to the clipboard.
     pub(super) fn open_session_page(&mut self) {
+        if let Some(shared) = self.collab_sessions.get_mut(&self.scenes.current().id)
+            && shared.session.server_evaluates()
+        {
+            shared.invite_visible = !shared.invite_visible;
+            self.status = if shared.invite_visible {
+                "invitation revealed · click again to hide"
+            } else {
+                "invitation hidden"
+            }
+            .into();
+            self.dirty_frame = true;
+            return;
+        }
         match self.current_session_link() {
             Some(link) if link.starts_with("http") => {
                 self.reveal_target(RevealTarget::Url(link));
@@ -1288,7 +1355,16 @@ impl App {
             self.say_not_in_session();
             return;
         };
+        let private = self.in_lan_session();
         let (status, toast) = match self.clipboard.set_text(link.clone()) {
+            Ok(()) if private => (
+                "LAN invitation copied · share it privately".into(),
+                "invitation copied".into(),
+            ),
+            Err(_) if private => (
+                "could not copy invitation · click the hidden link to reveal it".into(),
+                "could not copy invitation".into(),
+            ),
             Ok(()) => (
                 format!("copied {link} - send it to the others"),
                 format!("copied {link}"),
@@ -1305,6 +1381,10 @@ impl App {
 
     /// Put the active scene's session room name on the clipboard.
     pub(super) fn copy_collab_session_name(&mut self) {
+        if self.in_lan_session() {
+            self.copy_session_link();
+            return;
+        }
         let Some(room) = self
             .collab_sessions
             .get(&self.scenes.current().id)
@@ -1343,7 +1423,7 @@ impl App {
     pub(super) fn detach_collab_scene(&mut self, id: SceneId) {
         if let Some(shared) = self.collab_sessions.remove(&id) {
             self.withdraw_deferred_update(id);
-            let link = shared.session.link().to_owned();
+            let link = shared.log_label().to_owned();
             shared.session.leave();
             self.log
                 .push(LogLevel::Info, "session", format!("left {link}"));
@@ -1428,7 +1508,7 @@ impl App {
     fn take_collab_event(&mut self, id: SceneId, event: CollabEvent) {
         let (link, platform) = match self.collab_sessions.get(&id) {
             // Owned: the event below changes the scene that holds them.
-            Some(shared) => (shared.session.link().to_owned(), shared.server.clone()),
+            Some(shared) => (shared.log_label().to_owned(), shared.server.clone()),
             None => return,
         };
         match event {
@@ -1457,6 +1537,15 @@ impl App {
                 }
             }
             CollabEvent::Status(CollabStatus::Reconnecting(reason)) => {
+                let reason = if self
+                    .collab_sessions
+                    .get(&id)
+                    .is_some_and(|shared| shared.session.server_evaluates())
+                {
+                    "connection interrupted".to_owned()
+                } else {
+                    reason
+                };
                 self.log.push(
                     LogLevel::Warn,
                     "session",
@@ -1475,6 +1564,19 @@ impl App {
                 }
             }
             CollabEvent::Status(CollabStatus::Connecting) => {}
+            CollabEvent::Notice(text) => {
+                if let Some(shared) = self.collab_sessions.get_mut(&id) {
+                    shared.push_activity(ActivityEntry {
+                        stamp: current_hhmm(),
+                        icon: "·",
+                        colour: None,
+                        text: text.clone(),
+                    });
+                }
+                if self.scenes.current().id == id {
+                    self.status = text;
+                }
+            }
             CollabEvent::Peers => {
                 if let Some(shared) = self.collab_sessions.get_mut(&id) {
                     shared.sync_peer_activity();
@@ -1493,21 +1595,43 @@ impl App {
                 self.leave_collab_scene(id);
                 self.status = reason;
             }
-            CollabEvent::Evaluated { user, body } => {
-                if body.len() <= MAX_HEARD_BYTES
-                    && let Some(shared) = self.collab_sessions.get_mut(&id)
-                {
-                    let colour = shared.peer_colour(&user);
+            CollabEvent::Stopped { user } => {
+                if let Some(shared) = self.collab_sessions.get_mut(&id) {
+                    shared.heard = None;
                     shared.push_activity(ActivityEntry {
                         stamp: current_hhmm(),
-                        icon: "▶",
-                        colour,
-                        text: format!("{user} ran the score"),
+                        icon: "·",
+                        colour: None,
+                        text: format!("{user} stopped the room"),
                     });
-                    shared.last_room_source = Some(body.clone());
-                    shared.heard = Some((user, body, Instant::now()));
+                }
+                let latest_room_launch = self.evaluation_on_its_way(id);
+                let owns_transport = self.audible_scene == Some(id)
+                    || (self.audible_scene.is_none() && latest_room_launch);
+                self.withdraw_launches_of(id);
+                if owns_transport {
+                    let _ = self.handle_editor_effect(crate::editor::EditorEffect::Stop);
                 }
             }
+            CollabEvent::Approved { user, body } => self.hear_evaluation(id, user, body, true),
+            CollabEvent::Evaluated { user, body } => self.hear_evaluation(id, user, body, false),
+        }
+    }
+
+    fn hear_evaluation(&mut self, id: SceneId, user: String, body: String, from_self: bool) {
+        if body.len() <= MAX_HEARD_BYTES
+            && let Some(shared) = self.collab_sessions.get_mut(&id)
+        {
+            let colour = shared.peer_colour(&user);
+            shared.push_activity(ActivityEntry {
+                stamp: current_hhmm(),
+                icon: "▶",
+                colour,
+                text: format!("{user} ran the score"),
+            });
+            shared.last_room_source = Some(body.clone());
+            shared.heard = Some((user, body, Instant::now()));
+            shared.heard_from_self = from_self;
         }
     }
 
@@ -1720,7 +1844,7 @@ impl App {
         let Some(shared) = self.collab_sessions.get_mut(&id) else {
             return;
         };
-        if playing_other_scene {
+        if playing_other_scene && !shared.heard_from_self {
             shared.heard = None;
             return;
         }
@@ -1729,7 +1853,13 @@ impl App {
         };
         let text = scene.editor.source();
         let arrived = text.trim_end() == body.trim_end();
-        let shown = arrived || body.trim() == PANIC || is_whole_line_slice(&text, body);
+        // The LAN relay verifies an exact document snapshot before broadcasting.
+        // Later concurrent edits must not change which version plays.
+        let authorized_snapshot = shared.session.server_evaluates();
+        let shown = authorized_snapshot
+            || arrived
+            || body.trim() == PANIC
+            || is_whole_line_slice(&text, body);
         if !shown {
             if heard_at.elapsed() >= TEXT_WAIT
                 && let Some((user, _, _)) = shared.heard.take()
@@ -1751,13 +1881,15 @@ impl App {
         let Some((user, body, _)) = shared.heard.take() else {
             return;
         };
+        shared.heard_from_self = false;
         shared.played = Some(Instant::now());
         let revision = scene.editor.revision();
-        let source: Arc<str> = if arrived {
+        let source: Arc<str> = if arrived && !authorized_snapshot {
             Arc::from(text)
         } else {
             Arc::from(body)
         };
+        let detached_snapshot = source.as_ref() != scene.editor.source().as_str();
         if self.scenes.current().id == id {
             self.begin_evaluation_feedback();
             self.status = format!("{user} evaluated");
@@ -1768,7 +1900,10 @@ impl App {
             scene: id,
             revision,
             source,
-            request: LaunchRequest::default(),
+            request: LaunchRequest {
+                detached_snapshot,
+                ..LaunchRequest::default()
+            },
             explicit: true,
             is_replay: false,
             // A remote peer's evaluation never writes, renames, or switches the
@@ -1777,6 +1912,54 @@ impl App {
             source_kind: FROM_THE_ROOM,
         };
         self.finish_score_update(update, false);
+    }
+
+    pub(super) fn stop_lan_session(&mut self) {
+        let scene = self
+            .audible_scene
+            .unwrap_or_else(|| self.scenes.current().id);
+        if let Some(shared) = self.collab_sessions.get_mut(&scene) {
+            shared.heard = None;
+            shared.session.publish_stop();
+        }
+    }
+
+    pub(super) fn is_lan_scene(&self, scene: SceneId) -> bool {
+        self.collab_sessions
+            .get(&scene)
+            .is_some_and(|shared| shared.session.server_evaluates())
+    }
+
+    pub(super) fn in_lan_session(&self) -> bool {
+        self.is_lan_scene(self.scenes.current().id)
+    }
+
+    /// While a LAN room is joined, Link is a shared musical clock only.
+    /// Its global transport cannot distinguish the room from a local scene.
+    pub(super) fn lan_owns_transport(&self) -> bool {
+        self.collab_sessions
+            .values()
+            .any(|shared| shared.session.server_evaluates())
+    }
+
+    /// Local rooms evaluate on the server's approval, including the sender.
+    pub(super) fn request_lan_evaluation(&mut self, scene: SceneId, source: &str) -> bool {
+        if !self
+            .collab_sessions
+            .get(&scene)
+            .is_some_and(|shared| shared.session.server_evaluates())
+        {
+            return false;
+        }
+        self.send_local(scene);
+        let shared = self.collab_sessions.get_mut(&scene).expect("shared scene");
+        self.status = if shared.session.publish_evaluation(source) {
+            "evaluation requested · awaiting room".into()
+        } else {
+            "session not ready · try again when connected".into()
+        };
+        self.dirty_frame = true;
+        true
     }
 
     /// An evaluation this person made in a session's scene plays for
@@ -1898,6 +2081,7 @@ mod tests {
         published_evals: PublishedEvals,
         joined: bool,
         text: String,
+        server_authorized: bool,
     }
 
     impl crate::collab::Session for QuietRoom {
@@ -1934,6 +2118,9 @@ mod tests {
             }
             self.published_evals.borrow_mut().push(body.to_owned());
             true
+        }
+        fn server_evaluates(&self) -> bool {
+            self.server_authorized
         }
         fn leave(self: Box<Self>) {
             self.left.set(true);
@@ -1982,6 +2169,7 @@ mod tests {
             id,
             Box::new(QuietRoom {
                 joined,
+                server_authorized: false,
                 text: String::new(),
                 left: left.clone(),
                 status: crate::collab::CollabStatus::Connected,
@@ -2018,6 +2206,182 @@ mod tests {
             }],
         )
         .0
+    }
+
+    #[test]
+    fn lan_update_waits_for_server_and_plays_the_approved_snapshot() {
+        use crate::collab::{CollabDialect, CollabEvent, CollabStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_over(dir.path());
+        let id = app.scenes.current().id;
+        let script: ScriptQueue = Default::default();
+        let published: PublishedEvals = Default::default();
+        let score = r#"$: s("bd")"#;
+        app.attach_collab_session(
+            id,
+            Box::new(QuietRoom {
+                left: Default::default(),
+                status: CollabStatus::Connected,
+                peers: Vec::new(),
+                script: script.clone(),
+                published_evals: published.clone(),
+                joined: true,
+                text: score.into(),
+                server_authorized: true,
+            }),
+            &crate::prefs::CollabServerPref {
+                platform: "lan".into(),
+                dialect: CollabDialect::Rustel,
+                ..crate::prefs::default_collab_server()
+            },
+        );
+        script.borrow_mut().push_back(ScriptedStep {
+            peers: None,
+            status: None,
+            event: CollabEvent::Joined {
+                text: score.into(),
+                language: Language::Strudel,
+                subset: CollabDialect::Rustel,
+            },
+        });
+        app.pump_collab();
+        app.evaluate_with(crate::app::LaunchRequest::default())
+            .unwrap();
+        assert_eq!(published.borrow().as_slice(), [score]);
+        assert!(
+            app.inflight.is_empty(),
+            "no local evaluation before authorisation"
+        );
+        replace_current_source(&mut app, r#"$: s("hh")"#);
+        script.borrow_mut().push_back(ScriptedStep {
+            peers: None,
+            status: None,
+            event: CollabEvent::Approved {
+                user: "sam".into(),
+                body: score.into(),
+            },
+        });
+        app.pump_collab();
+        assert!(
+            !app.inflight.is_empty(),
+            "the approved snapshot must play despite later edits"
+        );
+        assert_eq!(
+            published.borrow().as_slice(),
+            [score],
+            "approval must not rebroadcast"
+        );
+    }
+
+    #[test]
+    fn lan_hides_room_secret_in_leave_prompt_and_joins_with_no_saved_servers() {
+        use crate::collab::{CollabDialect, CollabStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_over(dir.path());
+        let id = app.scenes.current().id;
+        app.attach_collab_session(
+            id,
+            Box::new(QuietRoom {
+                left: Default::default(),
+                status: CollabStatus::Connected,
+                peers: Vec::new(),
+                script: Default::default(),
+                published_evals: Default::default(),
+                joined: true,
+                text: String::new(),
+                server_authorized: true,
+            }),
+            &crate::prefs::CollabServerPref {
+                name: "LAN (Troop)".into(),
+                platform: "lan".into(),
+                dialect: CollabDialect::Rustel,
+                server: "http://0.0.0.0:57890".into(),
+            },
+        );
+        app.request_leave_collab_session();
+        let Some((SetPrompt::ConfirmLeaveCollab, picker)) = app.set_prompt.as_ref() else {
+            panic!("expected leave confirmation prompt");
+        };
+        let note = picker.prompt_note.as_deref().unwrap_or_default();
+        assert!(
+            !note.contains("jam"),
+            "LAN leave confirmation must not leak the room secret: {note}"
+        );
+        app.close_set_prompt();
+
+        // Removing all configured servers still allows pasting a direct LAN invite.
+        while !app.prefs.collab_servers().is_empty() {
+            app.remove_collab_server(0);
+        }
+        app.start_join_collab_session();
+        assert!(matches!(app.set_prompt, Some((SetPrompt::JoinCollab, _))));
+        let invite = "http://192.168.1.50:57890/s/0123456789abcdef0123456789abcdef";
+        app.ask_collab_name(invite).expect("LAN invite accepted");
+        assert!(matches!(app.set_prompt, Some((SetPrompt::CollabName, _))));
+    }
+
+    #[test]
+    fn lan_remote_eval_in_unfocused_pane_sets_its_own_playing_pane_and_retry_cannot_bypass() {
+        use crate::collab::{CollabDialect, CollabEvent, CollabStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_over(dir.path());
+        let lan_id = app.scenes.current().id;
+        let script: ScriptQueue = Default::default();
+        let published: PublishedEvals = Default::default();
+        let score = r#"$: s("bd")"#;
+        app.attach_collab_session(
+            lan_id,
+            Box::new(QuietRoom {
+                left: Default::default(),
+                status: CollabStatus::Connected,
+                peers: Vec::new(),
+                script: script.clone(),
+                published_evals: published.clone(),
+                joined: true,
+                text: score.into(),
+                server_authorized: true,
+            }),
+            &crate::prefs::CollabServerPref {
+                platform: "lan".into(),
+                dialect: CollabDialect::Rustel,
+                ..crate::prefs::default_collab_server()
+            },
+        );
+        script.borrow_mut().push_back(ScriptedStep {
+            peers: None,
+            status: None,
+            event: CollabEvent::Joined {
+                text: score.into(),
+                language: Language::Strudel,
+                subset: CollabDialect::Rustel,
+            },
+        });
+        app.pump_collab();
+
+        // Background refused-update retry must never play a LAN scene locally.
+        let rev = app.scenes.get(lan_id).unwrap().editor.revision();
+        app.update_failure = Some((lan_id, rev));
+        app.retry_refused_update();
+        assert!(
+            app.inflight.is_empty(),
+            "retry_refused_update must not bypass LAN authorization"
+        );
+
+        // Split onto a second local scene and focus pane 1; LAN eval on pane 0
+        // must record playing_pane = Some(0), not Some(1).
+        app.toggle_split();
+        assert_eq!(app.focused, 1);
+        assert_eq!(app.panes[0].scene, lan_id);
+        script.borrow_mut().push_back(ScriptedStep {
+            peers: None,
+            status: None,
+            event: CollabEvent::Approved {
+                user: "sam".into(),
+                body: score.into(),
+            },
+        });
+        app.pump_collab();
+        assert_eq!(app.playing_pane, Some(0));
     }
 
     #[test]
@@ -2797,6 +3161,11 @@ mod tests {
         // Duplicate name and duplicate URL (even with trailing slash / case difference) are rejected.
         assert!(app.submit_add_collab_server_name("flok").is_err());
         app.start_add_collab_server();
+        assert!(matches!(
+            app.set_prompt,
+            Some((SetPrompt::PickCollabPlatform, _))
+        ));
+        app.choose_collab_platform_for_add("relay");
         assert!(matches!(
             app.set_prompt,
             Some((SetPrompt::AddCollabServerName, _))

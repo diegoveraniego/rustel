@@ -4,6 +4,7 @@
 //! can be one.
 
 mod client;
+pub(super) mod lan;
 mod link;
 mod room;
 mod target;
@@ -84,6 +85,18 @@ impl Session for CollabSession {
         CollabSession::publish_evaluation(self, body)
     }
 
+    fn publish_stop(&mut self) -> bool {
+        self.publish_lan_stop()
+    }
+
+    fn server_evaluates(&self) -> bool {
+        self.is_lan()
+    }
+
+    fn is_lan_host(&self) -> bool {
+        CollabSession::is_lan_host(self)
+    }
+
     fn leave(self: Box<Self>) {
         CollabSession::disconnect(*self);
     }
@@ -126,7 +139,9 @@ impl Session for CollabSession {
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "…".to_owned()),
         )];
-        if self.target.pubsub_url.is_none() {
+        if let Some(mode) = self.lan_mode() {
+            details.push(("evaluation", mode.to_owned()));
+        } else if self.target.pubsub_url.is_none() {
             details.push(("server", "y-websocket only, with no evaluations".to_owned()));
         }
         details

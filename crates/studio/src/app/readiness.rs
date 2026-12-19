@@ -1134,6 +1134,7 @@ mod tests {
                     request_id: 3,
                     scene,
                     editor_revision: refused,
+                    editor_attached: true,
                     source: Arc::from("$: s(\"bd\""),
                     launch: Launch::Now,
                     rewind: false,

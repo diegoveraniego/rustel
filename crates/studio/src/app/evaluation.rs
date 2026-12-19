@@ -130,6 +130,8 @@ pub(super) struct PendingEvaluation {
     /// The scene whose text went out, at `editor_revision`.
     pub(super) scene: SceneId,
     pub(super) editor_revision: Revision,
+    /// Whether this source actually belongs to the named editor revision.
+    pub(super) editor_attached: bool,
     pub(super) source: Arc<str>,
     pub(super) launch: Launch,
     /// Whether the score starts from its own cycle zero when it lands.
@@ -152,6 +154,13 @@ pub(super) struct PendingEvaluation {
     pub(super) live_numbers: Option<Arc<[rustel_runtime::ui_events::LiveNumber]>>,
 }
 
+impl PendingEvaluation {
+    fn editor_owner(&self) -> Option<(SceneId, Revision)> {
+        self.editor_attached
+            .then_some((self.scene, self.editor_revision))
+    }
+}
+
 /// The launch options of the next queued evaluation. A gesture sets them
 /// for the evaluation it dispatches, and that evaluation takes them.
 #[derive(Clone, Debug, PartialEq)]
@@ -166,6 +175,8 @@ pub(super) struct LaunchRequest {
     pub(super) live_reinstall: bool,
     /// The live numbers already prepared for a `live_reinstall` request.
     pub(super) live_numbers: Option<Arc<[rustel_runtime::ui_events::LiveNumber]>>,
+    /// An approved room snapshot differs from the text currently on screen.
+    pub(super) detached_snapshot: bool,
 }
 
 impl Default for LaunchRequest {
@@ -177,6 +188,7 @@ impl Default for LaunchRequest {
             in_place: false,
             live_reinstall: false,
             live_numbers: None,
+            detached_snapshot: false,
         }
     }
 }
@@ -307,7 +319,7 @@ impl App {
     pub(super) fn refuse_unclean(&mut self, revision: Revision, source: &Arc<str>) -> bool {
         let scene = self.scenes.current();
         let (id, language) = (scene.id, scene.language());
-        self.refuse_unclean_for(id, revision, source, language)
+        self.refuse_unclean_for(id, revision, source, language, true)
     }
 
     /// Whether `source` is refused for `id`, read in `language`.
@@ -317,6 +329,7 @@ impl App {
         revision: Revision,
         source: &Arc<str>,
         language: Language,
+        editor_attached: bool,
     ) -> bool {
         // An import whose failure has rested a few seconds is asked for
         // again. This update is still refused for it; the next one is not,
@@ -333,9 +346,11 @@ impl App {
             // A remedy outside the text, such as a preset file put in place,
             // clears a kept verdict for the same revision: the header must
             // not count a problem this check no longer finds.
-            if self.lint.get(&id).is_some_and(|kept| {
-                kept.revision == revision && super::readiness::lint_has_problems(kept)
-            }) {
+            if editor_attached
+                && self.lint.get(&id).is_some_and(|kept| {
+                    kept.revision == revision && super::readiness::lint_has_problems(kept)
+                })
+            {
                 self.absorb_lint(LintResult {
                     scene: id,
                     revision,
@@ -348,7 +363,7 @@ impl App {
         // Where it was refused is marked in the editor unless the syntax
         // check is off. The log and the footer say why whatever the mode: an
         // error that keeps a score from playing is never kept quiet.
-        if self.ui_settings.syntax_check != SyntaxCheck::Off {
+        if editor_attached && self.ui_settings.syntax_check != SyntaxCheck::Off {
             self.lint.insert(
                 id,
                 LintResult {
@@ -363,8 +378,12 @@ impl App {
             Some(scope) => format!("{} refused - {reason}", scope.tab_name()),
             None => format!("refused - {reason}"),
         };
-        self.log
-            .push_alert(LogLevel::Warn, "check", refused, lint_alert(id));
+        if editor_attached {
+            self.log
+                .push_alert(LogLevel::Warn, "check", refused, lint_alert(id));
+        } else {
+            self.log.push(LogLevel::Warn, "session", refused);
+        }
         #[cfg(feature = "supercollider")]
         if language == Language::SuperCollider {
             self.push_supercollider_post_line(format!("ERROR: {reason}"));
@@ -373,7 +392,9 @@ impl App {
             Some(_) => format!("refused - {reason} · the setup was not applied"),
             None => format!("refused - {reason} · the last good score keeps playing"),
         };
-        self.update_failure = Some((id, revision));
+        if editor_attached {
+            self.update_failure = Some((id, revision));
+        }
         true
     }
 
@@ -583,13 +604,31 @@ impl App {
                 .map(|scene| scene.language())
                 .unwrap_or_default()
         });
-        if self.refuse_unclean_for(update.scene, update.revision, &update.source, language)
-            || declared.is_some_and(|language| !self.write_current_in_declared(language))
+        if self.refuse_unclean_for(
+            update.scene,
+            update.revision,
+            &update.source,
+            language,
+            !update.request.detached_snapshot,
+        ) || declared.is_some_and(|language| !self.write_current_in_declared(language))
         {
             if update.explicit {
                 self.finish_evaluation_feedback(false);
             }
             self.dirty_frame = true;
+            return;
+        }
+        if !from_room && self.is_lan_scene(update.scene) {
+            if update.explicit {
+                let _ = self.request_lan_evaluation(update.scene, &update.source);
+                if update.write_scene {
+                    if self.scenes.current().id == update.scene {
+                        self.sync_name_from_metadata();
+                    }
+                    self.write_scene(update.scene, Arc::clone(&update.source));
+                }
+                self.finish_evaluation_feedback(false);
+            }
             return;
         }
         self.silence_preview();
@@ -598,8 +637,16 @@ impl App {
         // disk, exactly as a watched set behaves. A file that already holds
         // the text is left alone, so playing a set you only opened does not
         // touch it.
-        self.playing_pane = Some(self.focused);
         let scene = update.scene;
+        if let Some(pane) = self
+            .panes
+            .get(self.focused)
+            .is_some_and(|pane| pane.scene == scene)
+            .then_some(self.focused)
+            .or_else(|| self.panes.iter().position(|pane| pane.scene == scene))
+        {
+            self.playing_pane = Some(pane);
+        }
         // A replay tab's text is one block. Updates save normal tapes; live
         // recorder and debug tapes keep edits in the tab. On a replay ^S also
         // starts the chosen block - when its recorded time is up the next
@@ -882,12 +929,16 @@ impl App {
         });
         self.evaluation_revisions.remember(
             revision_hash.clone(),
-            revision,
+            (!request.detached_snapshot).then_some(revision),
             Arc::clone(&source),
             scene,
             replay_block,
         );
-        let live_numbers = if request.live_reinstall {
+        let live_numbers = if request.detached_snapshot {
+            self.live_sliders.remove(&scene);
+            self.sync_scene_pins(scene);
+            None
+        } else if request.live_reinstall {
             request.live_numbers
         } else {
             self.bind_live_sliders(scene, revision, &source);
@@ -949,6 +1000,7 @@ impl App {
             request_id,
             scene,
             editor_revision: revision,
+            editor_attached: !request.detached_snapshot,
             source,
             launch,
             rewind,
@@ -1207,6 +1259,8 @@ impl App {
                         self.pin_visual_revision();
                         if let Some(revision) = entry.revision {
                             self.install_virtual_rows(revision);
+                        } else if let Some(scene) = self.scenes.get_mut(entry.scene) {
+                            scene.editor.clear_virtual_rows();
                         }
                         self.accept_live_numbers_layout(entry.scene, &hash, entry.revision);
                     }
@@ -1491,7 +1545,9 @@ impl App {
                 }
                 self.status = "already playing from the top".to_owned();
                 if let Some(sent) = &sent {
-                    self.resolve_evaluation_alert(sent.scene, sent.editor_revision);
+                    if let Some((scene, revision)) = sent.editor_owner() {
+                        self.resolve_evaluation_alert(scene, revision);
+                    }
                     self.retire_other_scene_failure(sent.scene);
                 }
                 // Successful installs clear unowned runtime footers. Their
@@ -1527,7 +1583,7 @@ impl App {
                     // that wording for anyone debugging.
                     self.awaited_swap = install.pending_cutover.then(|| AwaitedSwap {
                         generation: install.generation,
-                        text: sent.as_ref().map(|sent| (sent.scene, sent.editor_revision)),
+                        text: sent.as_ref().and_then(PendingEvaluation::editor_owner),
                         request: sent
                             .as_ref()
                             .filter(|sent| !sent.preview)
@@ -1564,7 +1620,9 @@ impl App {
                         ),
                     );
                     if let Some(sent) = &sent {
-                        self.resolve_evaluation_alert(sent.scene, sent.editor_revision);
+                        if let Some((scene, revision)) = sent.editor_owner() {
+                            self.resolve_evaluation_alert(scene, revision);
+                        }
                         self.retire_other_scene_failure(sent.scene);
                     }
                     if self.update_failure.is_none() {
@@ -1586,7 +1644,8 @@ impl App {
                     // actionable cause and source location.
                     let alert = sent
                         .as_ref()
-                        .and_then(|sent| self.evaluation_alert(sent.scene, sent.editor_revision));
+                        .and_then(PendingEvaluation::editor_owner)
+                        .and_then(|(scene, revision)| self.evaluation_alert(scene, revision));
                     self.log.push_with(LogLevel::Error, "update", full, alert);
                     #[cfg(feature = "supercollider")]
                     if sent
@@ -1606,7 +1665,7 @@ impl App {
                     self.errors.set(ErrorOwner::Evaluation, footer);
                     // A refused preview owes no re-run of the score.
                     self.update_refused(
-                        sent.as_ref().map(|sent| (sent.scene, sent.editor_revision)),
+                        sent.as_ref().and_then(PendingEvaluation::editor_owner),
                         sent.as_ref()
                             .filter(|sent| !sent.preview)
                             .map(|sent| sent.request_id),
@@ -1793,7 +1852,7 @@ impl RevisionCache {
     pub(super) fn remember(
         &mut self,
         hash: String,
-        revision: Revision,
+        revision: impl Into<Option<Revision>>,
         source: Arc<str>,
         scene: SceneId,
         replay_block: Option<ReplayBlock>,
@@ -1804,7 +1863,7 @@ impl RevisionCache {
         self.entries.insert(
             hash.clone(),
             EvaluatedRevision {
-                revision: Some(revision),
+                revision: revision.into(),
                 source,
                 scene,
                 replay_block,
@@ -2388,6 +2447,7 @@ mod tests {
                     request_id: app.next_request_id,
                     scene,
                     editor_revision: Revision(7),
+                    editor_attached: true,
                     source: std::sync::Arc::from("$: s(\"cp\")\n"),
                     launch: Launch::Now,
                     rewind: false,
@@ -2611,6 +2671,7 @@ mod tests {
                         request_id,
                         scene,
                         editor_revision: app.scenes.current().editor.revision(),
+                        editor_attached: true,
                         source: Arc::from("$: s(\"bd\")"),
                         launch: Launch::Quantised { unit_cycles: 1.0 },
                         rewind: true,
@@ -2948,6 +3009,7 @@ mod tests {
                     request_id: 2,
                     scene: id,
                     editor_revision: revision,
+                    editor_attached: true,
                     source,
                     launch: Launch::Quantised { unit_cycles: 1.0 },
                     rewind: false,
@@ -3236,6 +3298,7 @@ mod tests {
                     request_id,
                     scene: owner.0,
                     editor_revision: owner.1,
+                    editor_attached: true,
                     source: Arc::from(scene.editor.source()),
                     launch: Launch::Now,
                     rewind: false,

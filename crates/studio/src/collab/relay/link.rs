@@ -42,6 +42,11 @@ pub enum Down {
     /// The document socket is open: the room owes its opening frames.
     DocOpened,
     Doc(Vec<u8>),
+    Refused(String),
+    Notice {
+        mode: String,
+        text: String,
+    },
     /// The document socket dropped or could not open; it is retried.
     DocClosed(String),
     /// A message on a subscribed topic.
@@ -89,6 +94,18 @@ impl Link {
     }
 
     /// A full document queue hands the frame back to retry.
+    pub fn start_local(url: String) -> std::io::Result<Self> {
+        let (inbox, down) = sync_channel(CAPACITY);
+        let stop = Arc::new(AtomicBool::new(false));
+        let doc = spawn(url, Kind::Local, inbox, stop.clone())?;
+        Ok(Self {
+            pubsub: Some(doc.clone()),
+            doc,
+            down,
+            stop,
+        })
+    }
+
     pub fn send_doc(&self, frame: Vec<u8>) -> Result<(), Vec<u8>> {
         match self
             .doc
@@ -100,12 +117,15 @@ impl Link {
     }
 
     /// A live play request expires if the evaluation channel cannot accept it.
-    pub fn publish(&self, topic: &str, message: Value) {
+    pub fn publish(&self, topic: &str, message: Value) -> bool {
         if let Some(pubsub) = &self.pubsub {
             let publish =
                 json!({ "type": "publish", "payload": { "topic": topic, "msg": message } });
-            let _ = pubsub.try_send(Outgoing::Frame(Frame::Text(publish.to_string().into())));
+            return pubsub
+                .try_send(Outgoing::Frame(Frame::Text(publish.to_string().into())))
+                .is_ok();
         }
+        false
     }
 
     pub fn try_recv(&self) -> Option<Down> {
@@ -134,6 +154,7 @@ impl Drop for Link {
 #[derive(Clone)]
 enum Kind {
     Doc,
+    Local,
     /// The evaluation channel, with the topics it subscribes to.
     PubSub(Vec<String>),
 }
@@ -146,7 +167,7 @@ fn spawn(
 ) -> std::io::Result<SyncSender<Outgoing>> {
     let (outbox_sender, outbox) = sync_channel(CAPACITY);
     let name = match kind {
-        Kind::Doc => "studio-room-doc",
+        Kind::Doc | Kind::Local => "studio-room-doc",
         Kind::PubSub(_) => "studio-room-eval",
     };
     thread::Builder::new()
@@ -193,7 +214,9 @@ fn run(
                     failures = 0;
                     heard = Instant::now();
                     said_down = false;
-                    if matches!(kind, Kind::Doc) && inbox.send(Down::DocOpened).is_err() {
+                    if matches!(kind, Kind::Doc | Kind::Local)
+                        && inbox.send(Down::DocOpened).is_err()
+                    {
                         return;
                     }
                     socket = Some(opened);
@@ -201,7 +224,7 @@ fn run(
                 Err(reason) => {
                     failures = failures.saturating_add(1);
                     retry_at = Instant::now() + backoff(failures);
-                    if !said_down && matches!(kind, Kind::Doc) {
+                    if !said_down && matches!(kind, Kind::Doc | Kind::Local) {
                         said_down = true;
                         if inbox.send(Down::DocClosed(reason)).is_err() {
                             return;
@@ -250,13 +273,15 @@ fn run(
                     heard = Instant::now();
                     // A full inbox waits here: the interface drains it every
                     // frame, and a document frame must never be dropped.
-                    if matches!(kind, Kind::Doc) && inbox.send(Down::Doc(bytes.to_vec())).is_err() {
+                    if matches!(kind, Kind::Doc | Kind::Local)
+                        && inbox.send(Down::Doc(bytes.to_vec())).is_err()
+                    {
                         return;
                     }
                 }
                 Ok(Frame::Text(text)) => {
                     heard = Instant::now();
-                    if matches!(kind, Kind::PubSub(_))
+                    if matches!(kind, Kind::PubSub(_) | Kind::Local)
                         && let Some(down) = published(&text)
                         && inbox.send(down).is_err()
                     {
@@ -280,7 +305,7 @@ fn run(
             socket = None;
             failures = failures.saturating_add(1);
             retry_at = Instant::now() + backoff(failures);
-            if matches!(kind, Kind::Doc) {
+            if matches!(kind, Kind::Doc | Kind::Local) {
                 said_down = true;
                 if inbox.send(Down::DocClosed(reason)).is_err() {
                     return;
@@ -356,6 +381,15 @@ fn backoff(failures: u32) -> Duration {
 /// `{"type":"publish","payload":{"topic","message","publisher","fromMe"}}`.
 fn published(text: &str) -> Option<Down> {
     let value: Value = serde_json::from_str(text).ok()?;
+    if value.get("type")?.as_str()? == "lan-refused" {
+        return Some(Down::Refused(value.get("reason")?.as_str()?.into()));
+    }
+    if value.get("type")?.as_str()? == "lan-notice" {
+        return Some(Down::Notice {
+            mode: value.get("mode")?.as_str()?.into(),
+            text: value.get("text")?.as_str()?.into(),
+        });
+    }
     if value.get("type")?.as_str()? != "publish" {
         return None;
     }

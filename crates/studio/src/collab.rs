@@ -10,6 +10,9 @@
 
 pub mod diff;
 mod relay;
+pub(crate) use relay::lan::{
+    is_invitation as is_lan_invitation, validate_address as validate_lan_address,
+};
 
 /// Which language subset a shared session allows.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -144,6 +147,15 @@ pub enum CollabEvent {
     Edits(Vec<ByteEdit>),
     /// Someone came, left, or moved their caret.
     Peers,
+    /// A session policy or voting status message.
+    Notice(String),
+    Approved {
+        user: String,
+        body: String,
+    },
+    Stopped {
+        user: String,
+    },
     /// Someone evaluated the session's text.
     Evaluated {
         user: String,
@@ -196,6 +208,16 @@ pub trait Session {
     fn redo(&mut self) -> Option<Vec<ByteEdit>>;
     /// Ask everyone in the session to play `body`.
     fn publish_evaluation(&mut self, body: &str) -> bool;
+    /// Local relay sessions wait for server authorisation before playing.
+    fn publish_stop(&mut self) -> bool {
+        false
+    }
+    fn server_evaluates(&self) -> bool {
+        false
+    }
+    fn is_lan_host(&self) -> bool {
+        false
+    }
     /// Say goodbye and close the connection.
     fn leave(self: Box<Self>);
     fn status(&self) -> &CollabStatus;
@@ -216,7 +238,7 @@ pub trait Session {
 }
 
 /// Every platform Studio can join, the default first.
-pub const PLATFORMS: &[&dyn Platform] = &[&relay::Relay];
+pub const PLATFORMS: &[&dyn Platform] = &[&relay::Relay, &relay::lan::Lan];
 
 /// The platform the settings name, or the default for a name no build has.
 pub fn platform(id: &str) -> &'static dyn Platform {
