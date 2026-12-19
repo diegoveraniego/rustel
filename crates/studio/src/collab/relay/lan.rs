@@ -551,27 +551,29 @@ impl State {
         approvers: &HashSet<u64>,
     ) {
         let stop = evaluation.mode == "stop";
-        // Build the message with fromMe flag set correctly for each recipient
-        let mut frames: Vec<String> = Vec::new();
+        let peer_frame = json!({"type":"publish","payload":{"topic":self.topic,"message":evaluation,"fromMe":false}});
+        if stop {
+            self.broadcast(Some(sender), Frame::Text(peer_frame.to_string().into()));
+            return;
+        }
+        let mut approved_frame = peer_frame.clone();
+        approved_frame["payload"]["fromMe"] = Value::Bool(true);
+        let peer_msg = Frame::Text(peer_frame.to_string().into());
+        let approved_msg = Frame::Text(approved_frame.to_string().into());
         let recipients: Vec<u64> = self.peers.keys().copied().collect();
+        let mut stalled = Vec::new();
         for peer_id in recipients {
-            if peer_id == sender || approvers.contains(&peer_id) {
-                // The sender always gets fromMe=true, as does the evaluator in democracy mode
-                let frame = json!({"type":"publish","payload":{"topic":self.topic,"message":evaluation,"fromMe":true}});
-                frames.push(frame.to_string());
+            let msg = if approvers.contains(&peer_id) {
+                approved_msg.clone()
             } else {
-                let frame = json!({"type":"publish","payload":{"topic":self.topic,"message":evaluation,"fromMe":false}});
-                frames.push(frame.to_string());
+                peer_msg.clone()
+            };
+            if !self.send(peer_id, msg) {
+                stalled.push(peer_id);
             }
         }
-        if stop {
-            // For stop mode, only the sender broadcasts (no one can be stopped by someone else)
-            let peer_frame = json!({"type":"publish","payload":{"topic":self.topic,"message":evaluation,"fromMe":true}});
-            self.broadcast(Some(sender), Frame::Text(peer_frame.to_string().into()));
-        } else {
-            for frame_str in frames {
-                self.broadcast(None, Frame::Text(frame_str.into()));
-            }
+        for peer_id in stalled {
+            self.remove(peer_id);
         }
     }
 }
