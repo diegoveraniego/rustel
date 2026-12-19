@@ -8730,10 +8730,10 @@ impl Pattern {
                     }
                 }
                 Node::NumberSignal(body) | Node::SegmentSignal { body, .. } => {
-                    if signal::is_rand_body(*body) {
-                        2
-                    } else {
+                    if signal::is_settings_independent_body(*body) {
                         3
+                    } else {
+                        2
                     }
                 }
                 Node::Sequence(layers) => {
@@ -9032,7 +9032,7 @@ impl Pattern {
         }
         match self.node_kind() {
             Node::IntRange { .. } => true,
-            Node::SegmentSignal { body, .. } => !signal::is_rand_body(*body),
+            Node::SegmentSignal { body, .. } => signal::is_settings_independent_body(*body),
             Node::Sequence(layers) => sequence::holds_data(layers),
             Node::Iter(node) => {
                 !node.inner.has_runtime_settings()
@@ -9071,12 +9071,20 @@ impl Pattern {
         if !sequence::builds_each_node()
             && !self.has_runtime_settings()
             && !self.is_volatile()
-            && let Node::NumberSignal(body) = *self.node_kind()
             && rate.denom() == 1
             && rate.numer() >= 1
             && let Ok(steps) = u32::try_from(rate.numer())
         {
-            return Pattern::of(Node::SegmentSignal { body, steps }).with_steps(Some(rate));
+            let body = match *self.node_kind() {
+                Node::NumberSignal(body) => Some(body),
+                _ if (steps & 1) == 0 && self.pure_loc_raw().is_none() => {
+                    signal::even_segment_body(self)
+                }
+                _ => None,
+            };
+            if let Some(body) = body {
+                return Pattern::of(Node::SegmentSignal { body, steps }).with_steps(Some(rate));
+            }
         }
         let pulse = if !sequence::builds_each_node()
             && rate.denom() == 1

@@ -203,18 +203,18 @@ impl StepGrid {
     }
 }
 
-/// Populate `out` with unclipped dyadic `rand.segment(2^shift)` haps directly
-/// into `out`'s spare capacity. Kept out of line so LTO inlining into
-/// `query_inner` does not degrade the tight loop.
+/// Populate `out` with unclipped dyadic `segment(2^shift)` haps directly into
+/// `out`'s spare capacity. Kept out of line so LTO inlining into `query_inner`
+/// does not degrade the tight loop.
 #[inline(never)]
-fn fill_dyadic_rand<F: Fn(i64) -> f64>(
+fn fill_dyadic_steps<F: FnMut(i64) -> f64>(
     out: &mut Vec<Hap>,
     start_k: i64,
     end_k: i64,
     shift: u32,
     cur_bn: &mut i64,
     cur_bd: &mut std::num::NonZeroU32,
-    sample: F,
+    mut sample: F,
 ) {
     let count = (end_k - start_k) as usize;
     out.reserve(count);
@@ -246,6 +246,102 @@ fn fill_dyadic_rand<F: Fn(i64) -> f64>(
     *cur_bd = bd;
 }
 
+/// Exact integer-ratio mapping from step index `k` to sample time `f64` when
+/// numerator and denominator stay below 2^52 (matching `Fraction::to_f64`).
+#[derive(Clone, Copy)]
+enum StepTime {
+    Dyadic(f64),
+    Ratio(f64),
+    Affine { mul: i64, add: i64, denom: f64 },
+}
+
+impl StepTime {
+    const LIMIT: i128 = 1i128 << 52;
+
+    fn from_wave(times: &WaveTimes, steps: u32, first_k: i64, last_k: i64) -> Option<Self> {
+        let steps_i128 = i128::from(steps);
+        let first = i128::from(first_k);
+        let last = i128::from(last_k);
+        match *times {
+            WaveTimes::None => Some(if steps.is_power_of_two() {
+                Self::Dyadic(1.0 / f64::from(steps))
+            } else {
+                Self::Ratio(f64::from(steps))
+            }),
+            WaveTimes::One(WaveTime::Fast(n, d), 0) => {
+                let denom = steps_i128 * i128::from(d.get());
+                let mul = i128::from(n);
+                if denom >= Self::LIMIT
+                    || (first * mul).abs() >= Self::LIMIT
+                    || (last * mul).abs() >= Self::LIMIT
+                {
+                    return None;
+                }
+                if n == 1 && (denom as u64).is_power_of_two() {
+                    Some(Self::Dyadic(1.0 / (denom as f64)))
+                } else {
+                    Some(Self::Affine {
+                        mul: mul as i64,
+                        add: 0,
+                        denom: denom as f64,
+                    })
+                }
+            }
+            WaveTimes::One(WaveTime::Late(n, d), 0) => {
+                let denom = steps_i128 * i128::from(d.get());
+                let mul = i128::from(d.get());
+                let add = -i128::from(n) * steps_i128;
+                if denom >= Self::LIMIT
+                    || (first * mul + add).abs() >= Self::LIMIT
+                    || (last * mul + add).abs() >= Self::LIMIT
+                {
+                    return None;
+                }
+                Some(Self::Affine {
+                    mul: mul as i64,
+                    add: add as i64,
+                    denom: denom as f64,
+                })
+            }
+            WaveTimes::One(_, _) | WaveTimes::Many(_) => None,
+        }
+    }
+
+    #[inline]
+    fn at(self, k: i64) -> f64 {
+        match self {
+            Self::Dyadic(inv) => (k as f64) * inv,
+            Self::Ratio(denom) => (k as f64) / denom,
+            Self::Affine { mul, add, denom } => ((k * mul + add) as f64) / denom,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LinearMath {
+    None,
+    MulAdd { mul: f64, add: f64 },
+}
+
+impl LinearMath {
+    #[inline]
+    fn from_wave(math: &WaveMath) -> Option<Self> {
+        match *math {
+            WaveMath::None => Some(Self::None),
+            WaveMath::MulAdd { mul, add } => Some(Self::MulAdd { mul, add }),
+            WaveMath::One(_, _) | WaveMath::Boxed(_) => None,
+        }
+    }
+
+    #[inline]
+    fn apply(self, value: f64) -> f64 {
+        match self {
+            Self::None => value,
+            Self::MulAdd { mul, add } => value * mul + add,
+        }
+    }
+}
+
 /// Direct scalar wave path for `FilterValues(remove_undefineds, AppRight)`
 /// (i.e. `wave.segment(n)`): returns `true` only when every emitted hap is a
 /// `Value::F64` (never `Undefined`/`Null`), so the enclosing filter pass can be
@@ -257,15 +353,10 @@ pub(crate) fn app_right_wave_onto(
     out: &mut Vec<Hap>,
 ) -> bool {
     let crate::AppNode(functions, values, apply, flow) = node;
-    let Some(segment) = Segment::of(functions, values, apply, *flow) else {
+    let Some((count, wave)) = Segment::direct_wave(functions, values, apply, *flow) else {
         return false;
     };
-    let Some(wave) = &segment.direct_wave else {
-        return false;
-    };
-    segment
-        .answer_wave(thread, wave, state.span, &state.controls, out)
-        .is_some()
+    Segment::answer_wave(count, thread, &wave, state.span, &state.controls, out).is_some()
 }
 
 /// Like [`app_right_onto`], reusing the caller's [`QueryThread`] reference.
@@ -276,14 +367,13 @@ pub(crate) fn app_right_onto_on(
     out: &mut Vec<Hap>,
 ) -> bool {
     let crate::AppNode(functions, values, apply, flow) = node;
+    if let Some((count, wave)) = Segment::direct_wave(functions, values, apply, *flow) {
+        return Segment::answer_wave(count, thread, &wave, state.span, &state.controls, out)
+            .is_some();
+    }
     let Some(segment) = Segment::of(functions, values, apply, *flow) else {
         return false;
     };
-    if let Some(wave) = &segment.direct_wave {
-        return segment
-            .answer_wave(thread, wave, state.span, &state.controls, out)
-            .is_some();
-    }
     segment
         .answer(state.span, &mut state.clone(), out)
         .is_some()
@@ -293,7 +383,6 @@ pub(crate) fn app_right_onto_on(
 /// `appRight` of the signal and a pulse of equal steps.
 pub(crate) struct Segment {
     signal: Signal,
-    direct_wave: Option<Wave>,
     count: i128,
     /// The value of each step of the pulse.
     pulse: Value,
@@ -302,6 +391,39 @@ pub(crate) struct Segment {
 }
 
 impl Segment {
+    /// Extract the direct scalar wave and step count without building a boxed
+    /// `Signal` or cloning `pulse` and `apply`.
+    fn direct_wave(
+        functions: &Pattern,
+        values: &Pattern,
+        apply: &Combine,
+        flow: LookupFlow,
+    ) -> Option<(i128, Wave)> {
+        if is_unfused() || flow != LookupFlow::Left || functions.has_runtime_settings() {
+            return None;
+        }
+        let Node::Sequence(layers) = values.node_kind() else {
+            return None;
+        };
+        if values.has_runtime_settings() || values.is_volatile() || functions.is_discrete() {
+            return None;
+        }
+        let is_keep_if = match apply {
+            Combine::Composed(crate::compose::ComposeOp::KeepIf) => true,
+            Combine::With(f) => crate::compose::is_keep_if(f),
+            _ => false,
+        };
+        if !is_keep_if {
+            return None;
+        }
+        let (count, pulse) = crate::sequence::pulse(layers)?;
+        if !pulse.js_truthy() {
+            return None;
+        }
+        let wave = Wave::of(functions).filter(|w| !w.has_cuts())?;
+        Some((count, wave))
+    }
+
     /// The segment that `functions` and `values` make, when they are the
     /// signal and the pulse of one.
     pub(crate) fn of(
@@ -321,45 +443,122 @@ impl Segment {
             return None;
         }
         let (count, pulse) = crate::sequence::pulse(layers)?;
-        let direct_wave = if pulse.js_truthy()
-            && flow == LookupFlow::Left
-            && matches!(
-                apply,
-                Combine::Composed(crate::compose::ComposeOp::KeepIf) | Combine::With(_)
-            )
-            && match apply {
-                Combine::Composed(crate::compose::ComposeOp::KeepIf) => true,
-                Combine::With(f) => crate::compose::is_keep_if(f),
-                _ => false,
-            }
-            && !functions.has_runtime_settings()
-        {
-            Wave::of(functions).filter(|w| !w.has_cuts())
-        } else {
-            None
-        };
         Some(Self {
             signal: signal_of(functions)?,
-            direct_wave,
             count,
+            // Owned on Segment so `answer` can pass references after `of`.
             pulse: pulse.clone(),
             apply: apply.clone(),
             flow,
         })
     }
 
+    fn emit_fast_wave_range(
+        thread: &crate::QueryThread,
+        out: &mut Vec<Hap>,
+        range: crate::WholeStepSlice,
+        spec: (crate::signal::ScalarSignal, StepTime, LinearMath, bool),
+        rng: crate::signal::RngParams,
+        cache: &mut Option<(f64, f64, f64)>,
+    ) {
+        let crate::WholeStepSlice {
+            from,
+            first_k: start_k,
+            last_k: end_k,
+            steps,
+        } = range;
+        let (sig, step_time, math, unshifted) = spec;
+        if start_k >= end_k {
+            return;
+        }
+        if steps.is_power_of_two() && steps.trailing_zeros() < 24 {
+            let shift = steps.trailing_zeros();
+            let (mut cur_bn, mut cur_bd) = Fraction::dyadic_i64_parts(start_k, shift);
+            let mut k = start_k;
+            while k < end_k {
+                if k != start_k && thread.stop_requested() {
+                    out.truncate(from);
+                    return;
+                }
+                let chunk_end = (k + 256).min(end_k);
+                match (sig, step_time) {
+                    (crate::signal::ScalarSignal::Sine, StepTime::Dyadic(inv)) => {
+                        fill_dyadic_steps(
+                            out,
+                            k,
+                            chunk_end,
+                            shift,
+                            &mut cur_bn,
+                            &mut cur_bd,
+                            |s| {
+                                let raw = (crate::fdlibm::sin(
+                                    std::f64::consts::TAU * ((s as f64) * inv),
+                                ) + 1.0)
+                                    / 2.0;
+                                math.apply(raw)
+                            },
+                        );
+                    }
+                    (crate::signal::ScalarSignal::Rand, StepTime::Dyadic(inv))
+                        if matches!(rng.mode, crate::rng::RngMode::Legacy)
+                            && ((start_k as f64) * inv + rng.seed).abs() < 300.0
+                            && (((end_k - 1) as f64) * inv + rng.seed).abs() < 300.0 =>
+                    {
+                        fill_dyadic_steps(
+                            out,
+                            k,
+                            chunk_end,
+                            shift,
+                            &mut cur_bn,
+                            &mut cur_bd,
+                            |s| {
+                                let raw = if unshifted && rng.seed == 0.0 {
+                                    crate::rng::legacy_rand_dyadic_unit(s, shift)
+                                } else {
+                                    crate::rng::legacy_rand_unit_range((s as f64) * inv + rng.seed)
+                                };
+                                math.apply(raw)
+                            },
+                        );
+                    }
+                    _ => {
+                        fill_dyadic_steps(
+                            out,
+                            k,
+                            chunk_end,
+                            shift,
+                            &mut cur_bn,
+                            &mut cur_bd,
+                            |s| {
+                                let raw = sig.eval_f64(step_time.at(s), rng, cache).unwrap_or(0.0);
+                                math.apply(raw)
+                            },
+                        );
+                    }
+                }
+                k = chunk_end;
+            }
+        } else {
+            let _ = crate::emit_whole_steps(thread, out, from, start_k, end_k, steps, |s| {
+                let raw = sig.eval_f64(step_time.at(s), rng, cache).unwrap_or(0.0);
+                math.apply(raw)
+            });
+        }
+    }
+
     /// Direct scalar wave path for truthy `KeepIf` segments (e.g.
-    /// `rand.segment(128)`): emits one `Value::F64` hap per step without
-    /// temporary pulse/signal `Hap`s, `HapBuffer`, or per-step TLS lookups.
+    /// `sine.range(400, 2000).segment(128)`): emits one `Value::F64` hap per
+    /// step without temporary pulse/signal `Hap`s, `HapBuffer`, or per-step
+    /// TLS lookups.
     fn answer_wave(
-        &self,
+        count: i128,
         thread: &crate::QueryThread,
         wave: &Wave,
         span: TimeSpan,
         controls: &crate::OrderedMap,
         out: &mut Vec<Hap>,
     ) -> Option<()> {
-        let grid = StepGrid::over(self.count, span)?;
+        let grid = StepGrid::over(count, span)?;
         note(Hit::Segment);
         let from = out.len();
         let len = grid.len();
@@ -368,149 +567,77 @@ impl Segment {
         }
         let first_k = grid.steps().start;
         let after_k = grid.steps().end;
-        let mut start = grid.time(first_k)?;
         out.reserve(len);
-        // Fast path for unshifted power-of-two `rand.segment(2^p)`: hoists
-        // `rng_mode`, `randSeed`, `1/count`, and `dyadic_i64` out of the loop.
-        if matches!(wave.times, WaveTimes::None)
-            && crate::signal::is_rand_body(wave.body)
-            && self.count > 0
-            && (self.count & (self.count - 1)) == 0
-            && let (Ok(first_i64), Ok(after_i64)) = (i64::try_from(first_k), i64::try_from(after_k))
+        if let Ok(steps) = u32::try_from(count)
+            && steps > 0
+            && first_k.abs() <= (1i128 << 36)
+            && after_k.abs() <= (1i128 << 36)
+            && let Some(sig) = crate::signal::ScalarSignal::classify(wave.body)
+            && !matches!(sig, crate::signal::ScalarSignal::TriEven(_))
+            && let Some(step_time) =
+                StepTime::from_wave(&wave.times, steps, first_k as i64, (after_k - 1) as i64)
+            && let Some(math) = LinearMath::from_wave(&wave.math)
         {
-            let shift = self.count.trailing_zeros();
-            let inv_count = 1.0 / (self.count as f64);
-            let seed = controls
-                .get("randSeed")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let mode = crate::rng::rng_mode();
-            let seed_i32 = if matches!(mode, crate::rng::RngMode::Precise) {
-                crate::compose::to_int32(seed)
-            } else {
-                0
-            };
+            let first_i64 = first_k as i64;
+            let after_i64 = after_k as i64;
             let last_i64 = after_i64 - 1;
-            // First step (may be cut by span.begin / span.end).
-            {
-                let Some(stop) = Fraction::dyadic_i64(first_i64 + 1, shift) else {
-                    out.truncate(from);
-                    return None;
-                };
+            let rng = crate::signal::RngParams::for_signal(sig, controls);
+            let mut cache = None;
+            let start = grid.time(first_k)?;
+            let end_edge = grid.time(after_k)?;
+            let exact_begin = start == span.begin;
+            let exact_end = end_edge == span.end && span.begin < span.end;
+            let mut mid_start = first_i64;
+            let mut mid_end = after_i64;
+            if !exact_begin {
+                let stop = grid.time(first_k + 1)?;
                 let whole = TimeSpan::new(start, stop);
                 let part = TimeSpan::new(whole.begin.max(span.begin), whole.end.min(span.end));
-                start = stop;
-                let raw = crate::rng::rand_at_time_with_mode(
-                    mode,
-                    (first_i64 as f64) * inv_count,
-                    seed,
-                    seed_i32,
-                );
-                let Some(val) = wave.math.apply(raw) else {
-                    out.truncate(from);
-                    return None;
-                };
-                out.push(Hap::new(Some(whole), part, Value::F64(val)));
+                let raw = sig.eval_f64(step_time.at(first_i64), rng, &mut cache)?;
+                out.push(Hap::new(Some(whole), part, Value::F64(math.apply(raw))));
+                mid_start = first_i64 + 1;
             }
-            // Interior unclipped steps: `part == whole`, no cut branches.
-            let mut k = first_i64 + 1;
-            let mut idx = 1usize;
-            if matches!(wave.math, WaveMath::None)
-                && matches!(mode, crate::rng::RngMode::Legacy)
-                && shift < 24
-                && ((first_i64 as f64) * inv_count + seed).abs() < 300.0
-                && ((last_i64 as f64) * inv_count + seed).abs() < 300.0
-                && k < last_i64
-            {
-                let (mut cur_bn, mut cur_bd) = Fraction::dyadic_i64_parts(k, shift);
-                while k < last_i64 {
-                    if k != first_i64 + 1 && thread.stop_requested() {
-                        out.truncate(from);
-                        return Some(());
-                    }
-                    let chunk_end = (k + 256).min(last_i64);
-                    let chunk_len = (chunk_end - k) as usize;
-                    if seed == 0.0 {
-                        fill_dyadic_rand(
-                            out,
-                            k,
-                            chunk_end,
-                            shift,
-                            &mut cur_bn,
-                            &mut cur_bd,
-                            |step| crate::rng::legacy_rand_dyadic_unit(step, shift),
-                        );
-                    } else {
-                        fill_dyadic_rand(
-                            out,
-                            k,
-                            chunk_end,
-                            shift,
-                            &mut cur_bn,
-                            &mut cur_bd,
-                            |step| {
-                                crate::rng::legacy_rand_unit_range((step as f64) * inv_count + seed)
-                            },
-                        );
-                    }
-                    k = chunk_end;
-                    idx += chunk_len;
-                }
-                start = Fraction::from_reduced_parts_i64(cur_bn, cur_bd);
-            } else {
-                while k < last_i64 {
-                    if (idx & 63) == 0 && thread.stop_requested() {
-                        out.truncate(from);
-                        return Some(());
-                    }
-                    let Some(stop) = Fraction::dyadic_i64(k + 1, shift) else {
-                        out.truncate(from);
-                        return None;
-                    };
-                    let whole = TimeSpan::new(start, stop);
-                    start = stop;
-                    let raw = crate::rng::rand_at_time_with_mode(
-                        mode,
-                        (k as f64) * inv_count,
-                        seed,
-                        seed_i32,
-                    );
-                    let Some(val) = wave.math.apply(raw) else {
-                        out.truncate(from);
-                        return None;
-                    };
-                    out.push(Hap::new(Some(whole), whole, Value::F64(val)));
-                    k += 1;
-                    idx += 1;
-                }
+            if !exact_end && last_i64 >= mid_start {
+                mid_end = last_i64;
             }
-            // Last step if distinct from first (may be cut by span.end).
-            if last_i64 > first_i64 {
-                if (idx & 63) == 0 && thread.stop_requested() {
+            let unshifted = matches!(wave.times, WaveTimes::None);
+            Self::emit_fast_wave_range(
+                thread,
+                out,
+                crate::WholeStepSlice {
+                    from,
+                    first_k: mid_start,
+                    last_k: mid_end,
+                    steps,
+                },
+                (sig, step_time, math, unshifted),
+                rng,
+                &mut cache,
+            );
+            if mid_start < mid_end && out.len() == from {
+                return Some(());
+            }
+            if mid_end < after_i64 {
+                if thread.stop_requested() {
                     out.truncate(from);
                     return Some(());
                 }
-                let Some(stop) = Fraction::dyadic_i64(last_i64 + 1, shift) else {
+                let Some(last_start) = grid.time(after_k - 1) else {
                     out.truncate(from);
                     return None;
                 };
-                let whole = TimeSpan::new(start, stop);
+                let whole = TimeSpan::new(last_start, end_edge);
                 let part = TimeSpan::new(whole.begin.max(span.begin), whole.end.min(span.end));
-                let raw = crate::rng::rand_at_time_with_mode(
-                    mode,
-                    (last_i64 as f64) * inv_count,
-                    seed,
-                    seed_i32,
-                );
-                let Some(val) = wave.math.apply(raw) else {
+                let Some(raw) = sig.eval_f64(step_time.at(last_i64), rng, &mut cache) else {
                     out.truncate(from);
                     return None;
                 };
-                out.push(Hap::new(Some(whole), part, Value::F64(val)));
+                out.push(Hap::new(Some(whole), part, Value::F64(math.apply(raw))));
             }
             thread.note_accumulated(out.len() - from);
             return Some(());
         }
+        let mut start = grid.time(first_k)?;
         for (idx, k) in grid.steps().enumerate() {
             if (idx & 63) == 0 && thread.stop_requested() {
                 out.truncate(from);

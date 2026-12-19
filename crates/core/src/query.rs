@@ -2688,6 +2688,220 @@ fn try_query_iter_int_range_scaled_onto(
     Some(true)
 }
 
+/// Emit unclipped `Hap::of_whole_parts` entries for `first_k..last_k` at
+/// `steps = 1 << shift` (`shift < 24`) divisions per cycle. Returns `false`
+/// (after truncating `out` to `from`) if a stop was requested mid-loop.
+pub(crate) fn emit_whole_steps_dyadic<F: FnMut(i64) -> f64>(
+    thread: &QueryThread,
+    out: &mut Vec<Hap>,
+    from: usize,
+    first_k: i64,
+    last_k: i64,
+    shift: u32,
+    mut sample: F,
+) -> bool {
+    let mut cur_k = first_k;
+    if cur_k >= last_k {
+        return true;
+    }
+    let (mut cur_bn, mut cur_bd) = Fraction::dyadic_i64_parts(cur_k, shift);
+    while cur_k < last_k {
+        if cur_k != first_k && thread.stop_requested() {
+            out.truncate(from);
+            return false;
+        }
+        let chunk_end = (cur_k + 256).min(last_k);
+        out.extend((cur_k..chunk_end).map(|k| {
+            let (bn, bd) = (cur_bn, cur_bd);
+            let (en, ed) = Fraction::dyadic_i64_parts(k + 1, shift);
+            cur_bn = en;
+            cur_bd = ed;
+            Hap::of_whole_parts(
+                bn,
+                bd,
+                en,
+                ed,
+                Value::F64(sample(k)),
+                Locations::new(),
+                ContextKeys::default(),
+            )
+        }));
+        cur_k = chunk_end;
+    }
+    true
+}
+
+/// Emit unclipped `Hap::of_whole_parts` entries for `first_k..last_k` at
+/// `steps` divisions per cycle. Returns `false` (after truncating `out` to
+/// `from`) if a stop was requested mid-loop.
+pub(crate) fn emit_whole_steps<F: FnMut(i64) -> f64>(
+    thread: &QueryThread,
+    out: &mut Vec<Hap>,
+    from: usize,
+    first_k: i64,
+    last_k: i64,
+    steps: u32,
+    mut sample: F,
+) -> bool {
+    if steps.is_power_of_two() && steps.trailing_zeros() < 24 {
+        return emit_whole_steps_dyadic(
+            thread,
+            out,
+            from,
+            first_k,
+            last_k,
+            steps.trailing_zeros(),
+            sample,
+        );
+    }
+    let mut cur_k = first_k;
+    if cur_k >= last_k {
+        return true;
+    }
+    let (mut cur_bn, mut cur_bd) = reduce_i64_u32(cur_k, steps);
+    while cur_k < last_k {
+        if cur_k != first_k && thread.stop_requested() {
+            out.truncate(from);
+            return false;
+        }
+        let chunk_end = (cur_k + 256).min(last_k);
+        out.extend((cur_k..chunk_end).map(|k| {
+            let (bn, bd) = (cur_bn, cur_bd);
+            let (en, ed) = reduce_i64_u32(k + 1, steps);
+            cur_bn = en;
+            cur_bd = ed;
+            Hap::of_whole_parts(
+                bn,
+                bd,
+                en,
+                ed,
+                Value::F64(sample(k)),
+                Locations::new(),
+                ContextKeys::default(),
+            )
+        }));
+        cur_k = chunk_end;
+    }
+    true
+}
+
+/// Contiguous integer step slice `[first_k, last_k)` at `steps` per cycle.
+#[derive(Clone, Copy)]
+pub(crate) struct WholeStepSlice {
+    pub(crate) from: usize,
+    pub(crate) first_k: i64,
+    pub(crate) last_k: i64,
+    pub(crate) steps: u32,
+}
+
+fn emit_scalar_signal_steps(
+    thread: &QueryThread,
+    out: &mut Vec<Hap>,
+    range: WholeStepSlice,
+    sig: signal::ScalarSignal,
+    controls: &OrderedMap,
+) -> bool {
+    use signal::ScalarSignal;
+    let WholeStepSlice {
+        from,
+        first_k,
+        last_k,
+        steps,
+    } = range;
+    let dyadic_shift =
+        (steps.is_power_of_two() && steps.trailing_zeros() < 24).then(|| steps.trailing_zeros());
+    let rng = signal::RngParams::for_signal(sig, controls);
+    if let ScalarSignal::Rand = sig {
+        if let Some(shift) = dyadic_shift {
+            let inv_count = 1.0 / f64::from(steps);
+            let unit_range = matches!(rng.mode, rng::RngMode::Legacy)
+                && ((first_k as f64) * inv_count + rng.seed).abs() < 300.0
+                && (((last_k - 1) as f64) * inv_count + rng.seed).abs() < 300.0;
+            if unit_range && rng.seed == 0.0 {
+                return emit_whole_steps_dyadic(thread, out, from, first_k, last_k, shift, |k| {
+                    rng::legacy_rand_dyadic_unit(k, shift)
+                });
+            }
+            if unit_range {
+                return emit_whole_steps_dyadic(thread, out, from, first_k, last_k, shift, |k| {
+                    rng::legacy_rand_unit_range((k as f64) * inv_count + rng.seed)
+                });
+            }
+            return emit_whole_steps_dyadic(thread, out, from, first_k, last_k, shift, |k| {
+                rng::rand_at_time_with_mode(
+                    rng.mode,
+                    (k as f64) * inv_count,
+                    rng.seed,
+                    rng.seed_i32,
+                )
+            });
+        }
+        let steps_f64 = f64::from(steps);
+        return emit_whole_steps(thread, out, from, first_k, last_k, steps, |k| {
+            rng::rand_at_time_with_mode(rng.mode, (k as f64) / steps_f64, rng.seed, rng.seed_i32)
+        });
+    }
+    if let ScalarSignal::TriEven(kind) = sig
+        && (steps & 1) == 0
+    {
+        if let Some(shift) = dyadic_shift {
+            let inv_half = 1.0 / f64::from(steps >> 1);
+            return emit_whole_steps_dyadic(thread, out, from, first_k, last_k, shift, |k| {
+                kind.eval_dyadic_step(k, shift, inv_half)
+            });
+        }
+        let half_f64 = f64::from(steps >> 1);
+        return emit_whole_steps(thread, out, from, first_k, last_k, steps, |k| {
+            kind.eval_step(k, steps, half_f64)
+        });
+    }
+    let mut cache = None;
+    if let Some(shift) = dyadic_shift {
+        let inv_count = 1.0 / f64::from(steps);
+        match sig {
+            ScalarSignal::Sine => {
+                emit_whole_steps_dyadic(thread, out, from, first_k, last_k, shift, |k| {
+                    (crate::fdlibm::sin(std::f64::consts::TAU * ((k as f64) * inv_count)) + 1.0)
+                        / 2.0
+                })
+            }
+            ScalarSignal::Saw if first_k >= 0 => {
+                let mask = i64::from(steps) - 1;
+                emit_whole_steps_dyadic(thread, out, from, first_k, last_k, shift, |k| {
+                    ((k & mask) as f64) * inv_count
+                })
+            }
+            ScalarSignal::Square if first_k >= 0 => {
+                let half = i64::from(steps) >> 1;
+                let mask = i64::from(steps) - 1;
+                emit_whole_steps_dyadic(thread, out, from, first_k, last_k, shift, |k| {
+                    if half != 0 && (k & mask) >= half {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                })
+            }
+            ScalarSignal::Perlin => {
+                emit_whole_steps_dyadic(thread, out, from, first_k, last_k, shift, |k| {
+                    signal::perlin_at((k as f64) * inv_count, rng, &mut cache)
+                })
+            }
+            other => emit_whole_steps_dyadic(thread, out, from, first_k, last_k, shift, |k| {
+                other
+                    .eval_f64((k as f64) * inv_count, rng, &mut cache)
+                    .unwrap_or(0.0)
+            }),
+        }
+    } else {
+        let steps_f64 = f64::from(steps);
+        emit_whole_steps(thread, out, from, first_k, last_k, steps, |k| {
+            sig.eval_f64((k as f64) / steps_f64, rng, &mut cache)
+                .unwrap_or(0.0)
+        })
+    }
+}
+
 /// Direct sorted emission for `Node::SegmentSignal { body, steps }`
 /// (`rand.segment(128)`, `sine.segment(16)`, etc.) with zero wrapper nodes.
 pub(crate) fn query_segment_signal_onto(
@@ -2769,124 +2983,91 @@ pub(crate) fn query_segment_signal_onto(
         return;
     }
     let exact_edges = scaled_b.denom() == 1 && scaled_e.denom() == 1;
-    let is_rand = signal::is_rand_body(body);
-    if is_rand && exact_edges && first_k.abs() <= (1i128 << 36) && last_k.abs() <= (1i128 << 36) {
+    if exact_edges && first_k.abs() <= (1i128 << 36) && last_k.abs() <= (1i128 << 36) {
         let first_i64 = first_k as i64;
         let last_i64 = last_k as i64;
-        let seed = state
-            .controls
-            .get("randSeed")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let mode = rng::rng_mode();
-        let seed_i32 = if matches!(mode, rng::RngMode::Precise) {
-            compose::to_int32(seed)
-        } else {
-            0
-        };
         crate::hap::reserve_haps(out, total);
-        if steps.is_power_of_two() && steps.trailing_zeros() < 24 {
-            let shift = steps.trailing_zeros();
-            let inv_count = 1.0 / f64::from(steps);
-            let mut cur_k = first_i64;
-            let (mut cur_bn, mut cur_bd) = Fraction::dyadic_i64_parts(cur_k, shift);
-            let unit_range = matches!(mode, rng::RngMode::Legacy)
-                && ((first_i64 as f64) * inv_count + seed).abs() < 300.0
-                && (((last_i64 - 1) as f64) * inv_count + seed).abs() < 300.0;
-            while cur_k < last_i64 {
-                if cur_k != first_i64 && thread.stop_requested() {
-                    out.truncate(from);
-                    return;
-                }
-                let chunk_end = (cur_k + 256).min(last_i64);
-                if unit_range && seed == 0.0 {
-                    out.extend((cur_k..chunk_end).map(|k| {
-                        let (bn, bd) = (cur_bn, cur_bd);
-                        let (en, ed) = Fraction::dyadic_i64_parts(k + 1, shift);
-                        cur_bn = en;
-                        cur_bd = ed;
-                        let val = rng::legacy_rand_dyadic_unit(k, shift);
-                        Hap::of_whole_parts(
-                            bn,
-                            bd,
-                            en,
-                            ed,
-                            Value::F64(val),
-                            Locations::new(),
-                            ContextKeys::default(),
-                        )
-                    }));
-                } else if unit_range {
-                    out.extend((cur_k..chunk_end).map(|k| {
-                        let (bn, bd) = (cur_bn, cur_bd);
-                        let (en, ed) = Fraction::dyadic_i64_parts(k + 1, shift);
-                        cur_bn = en;
-                        cur_bd = ed;
-                        let val = rng::legacy_rand_unit_range((k as f64) * inv_count + seed);
-                        Hap::of_whole_parts(
-                            bn,
-                            bd,
-                            en,
-                            ed,
-                            Value::F64(val),
-                            Locations::new(),
-                            ContextKeys::default(),
-                        )
-                    }));
+        let finished = match signal::ScalarSignal::classify(body) {
+            Some(sig) if !matches!(sig, signal::ScalarSignal::TriEven(_)) || (steps & 1) == 0 => {
+                emit_scalar_signal_steps(
+                    thread,
+                    out,
+                    WholeStepSlice {
+                        from,
+                        first_k: first_i64,
+                        last_k: last_i64,
+                        steps,
+                    },
+                    sig,
+                    &state.controls,
+                )
+            }
+            _ => {
+                let mut ok = true;
+                let mut cur_k = first_i64;
+                if steps.is_power_of_two() && steps.trailing_zeros() < 24 {
+                    let shift = steps.trailing_zeros();
+                    let (mut cur_bn, mut cur_bd) = Fraction::dyadic_i64_parts(cur_k, shift);
+                    while cur_k < last_i64 {
+                        if cur_k != first_i64 && thread.stop_requested() {
+                            out.truncate(from);
+                            ok = false;
+                            break;
+                        }
+                        let chunk_end = (cur_k + 256).min(last_i64);
+                        out.extend((cur_k..chunk_end).map(|k| {
+                            let (bn, bd) = (cur_bn, cur_bd);
+                            let (en, ed) = Fraction::dyadic_i64_parts(k + 1, shift);
+                            cur_bn = en;
+                            cur_bd = ed;
+                            let val =
+                                body(Fraction::from_reduced_parts_i64(bn, bd), &state.controls);
+                            Hap::of_whole_parts(
+                                bn,
+                                bd,
+                                en,
+                                ed,
+                                Value::F64(val),
+                                Locations::new(),
+                                ContextKeys::default(),
+                            )
+                        }));
+                        cur_k = chunk_end;
+                    }
                 } else {
-                    out.extend((cur_k..chunk_end).map(|k| {
-                        let (bn, bd) = (cur_bn, cur_bd);
-                        let (en, ed) = Fraction::dyadic_i64_parts(k + 1, shift);
-                        cur_bn = en;
-                        cur_bd = ed;
-                        let val = rng::rand_at_time_with_mode(
-                            mode,
-                            (k as f64) * inv_count,
-                            seed,
-                            seed_i32,
-                        );
-                        Hap::of_whole_parts(
-                            bn,
-                            bd,
-                            en,
-                            ed,
-                            Value::F64(val),
-                            Locations::new(),
-                            ContextKeys::default(),
-                        )
-                    }));
+                    let (mut cur_bn, mut cur_bd) = reduce_i64_u32(cur_k, steps);
+                    while cur_k < last_i64 {
+                        if cur_k != first_i64 && thread.stop_requested() {
+                            out.truncate(from);
+                            ok = false;
+                            break;
+                        }
+                        let chunk_end = (cur_k + 256).min(last_i64);
+                        out.extend((cur_k..chunk_end).map(|k| {
+                            let (bn, bd) = (cur_bn, cur_bd);
+                            let (en, ed) = reduce_i64_u32(k + 1, steps);
+                            cur_bn = en;
+                            cur_bd = ed;
+                            let val =
+                                body(Fraction::from_reduced_parts_i64(bn, bd), &state.controls);
+                            Hap::of_whole_parts(
+                                bn,
+                                bd,
+                                en,
+                                ed,
+                                Value::F64(val),
+                                Locations::new(),
+                                ContextKeys::default(),
+                            )
+                        }));
+                        cur_k = chunk_end;
+                    }
                 }
-                cur_k = chunk_end;
+                ok
             }
-        } else {
-            let steps_f64 = f64::from(steps);
-            let mut cur_k = first_i64;
-            let (mut cur_bn, mut cur_bd) = reduce_i64_u32(cur_k, steps);
-            while cur_k < last_i64 {
-                if cur_k != first_i64 && thread.stop_requested() {
-                    out.truncate(from);
-                    return;
-                }
-                let chunk_end = (cur_k + 256).min(last_i64);
-                out.extend((cur_k..chunk_end).map(|k| {
-                    let (bn, bd) = (cur_bn, cur_bd);
-                    let (en, ed) = reduce_i64_u32(k + 1, steps);
-                    cur_bn = en;
-                    cur_bd = ed;
-                    let val =
-                        rng::rand_at_time_with_mode(mode, (k as f64) / steps_f64, seed, seed_i32);
-                    Hap::of_whole_parts(
-                        bn,
-                        bd,
-                        en,
-                        ed,
-                        Value::F64(val),
-                        Locations::new(),
-                        ContextKeys::default(),
-                    )
-                }));
-                cur_k = chunk_end;
-            }
+        };
+        if !finished {
+            return;
         }
         let added = out.len() - from;
         if added > 0 {
@@ -2896,20 +3077,26 @@ pub(crate) fn query_segment_signal_onto(
         return;
     }
 
-    // General path: arbitrary signal body, fractional query edges, or wide spans.
+    // General path: fractional query edges or wide spans.
     crate::hap::reserve_haps(out, total);
     let mut k = first_k;
+    let Some(mut wb) = Fraction::int(k).checked_div(n_frac) else {
+        out.truncate(from);
+        refuse(QueryLimit::NativeFraction {
+            operation: "segment",
+        });
+        return;
+    };
     let mut step_num = 0usize;
     while k < last_k {
         if step_num != 0 && (step_num & 63) == 0 && thread.stop_requested() {
             out.truncate(from);
             return;
         }
-        let (Some(wb), Some(we)) = (
-            Fraction::int(k).checked_div(n_frac),
-            k.checked_add(1)
-                .and_then(|next| Fraction::int(next).checked_div(n_frac)),
-        ) else {
+        let Some(we) = k
+            .checked_add(1)
+            .and_then(|next| Fraction::int(next).checked_div(n_frac))
+        else {
             out.truncate(from);
             refuse(QueryLimit::NativeFraction {
                 operation: "segment",
@@ -2922,6 +3109,7 @@ pub(crate) fn query_segment_signal_onto(
             let val = body(wb, &state.controls);
             out.push(Hap::new(Some(whole), part, Value::F64(val)));
         }
+        wb = we;
         k += 1;
         step_num += 1;
     }
@@ -7412,7 +7600,7 @@ impl Pattern {
                     && let Node::AppRight(app) = pat.node_kind()
                     && fused::app_right_wave_onto(thread, app, state, out)
                 {
-                    crate::hap::sort_haps_for_query_in_place(&mut out[from..]);
+                    // `app_right_wave_onto` emits disjoint steps in ascending `k` order.
                     return true;
                 }
                 pat.answer_child_sorted_onto(thread, state, out);
