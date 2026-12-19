@@ -909,8 +909,15 @@ fn samples_imports_scan(source: &str) -> Vec<SamplesImport> {
                 // The literal has to BE the argument: `'github:a/b' + kit`
                 // registers a map this text does not name.
                 let after = body[end + quote.len_utf8()..].trim_start();
-                (after.starts_with(')') || after.starts_with(','))
-                    .then(|| (body[..end].to_owned(), rest_at + 1, rest_at + 1 + end))
+                if !(after.starts_with(')') || after.starts_with(',')) {
+                    return None;
+                }
+                // The engine reads the escapes, so the check does too.
+                Some((
+                    js_string_value(&body[..end])?,
+                    rest_at + 1,
+                    rest_at + 1 + end,
+                ))
             });
         imports.push(match spec {
             Some((spec, from, to)) => SamplesImport {
@@ -1064,6 +1071,56 @@ fn without_interpolations(text: &str) -> String {
     out
 }
 
+/// The value of a quoted JavaScript string from its text between the
+/// quotes, or `None` for an escape the engine would refuse.
+fn js_string_value(raw: &str) -> Option<String> {
+    if !raw.contains('\\') {
+        return Some(raw.to_owned());
+    }
+    fn hex(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<u32> {
+        (0..digits).try_fold(0, |value, _| Some(value * 16 + chars.next()?.to_digit(16)?))
+    }
+    // UTF-16 units, so an escaped surrogate pair makes one character.
+    let mut units: Vec<u16> = Vec::with_capacity(raw.len());
+    let push = |c: char, units: &mut Vec<u16>| units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            push(c, &mut units);
+            continue;
+        }
+        let code = match chars.next()? {
+            'n' => u32::from('\n'),
+            'r' => u32::from('\r'),
+            't' => u32::from('\t'),
+            'b' => 0x08,
+            'f' => 0x0c,
+            'v' => 0x0b,
+            '0' if !chars
+                .clone()
+                .next()
+                .is_some_and(|next| next.is_ascii_digit()) =>
+            {
+                0
+            }
+            'x' => hex(&mut chars, 2)?,
+            'u' if chars.clone().next() == Some('{') => {
+                chars.next();
+                let digits: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                u32::from_str_radix(&digits, 16).ok()?
+            }
+            'u' => hex(&mut chars, 4)?,
+            digit if digit.is_ascii_digit() => return None,
+            other => u32::from(other),
+        };
+        match u16::try_from(code) {
+            Ok(unit) => units.push(unit),
+            Err(_) => push(char::from_u32(code)?, &mut units),
+        }
+    }
+    String::from_utf16(&units).ok()
+}
+
 /// Where a string that opened with `quote` ends, as an index into `body`:
 /// at its closing quote, or - still being typed - at the end of its line,
 /// so an open `s("bd sd` already names `bd` and `sd` and nothing on the
@@ -1088,7 +1145,16 @@ pub fn string_end(body: &str, quote: char) -> usize {
     }
     // A plain string cannot cross a line, so the line bounds the search:
     // a quote on the line below opens that line's string, not closes this.
-    body[..line].find(quote).unwrap_or(line)
+    // An escaped quote is part of the string.
+    let mut escaped = false;
+    body[..line]
+        .char_indices()
+        .find(|&(_, c)| {
+            let closes = !escaped && c == quote;
+            escaped = !escaped && c == '\\';
+            closes
+        })
+        .map_or(line, |(at, _)| at)
 }
 
 #[cfg(test)]
@@ -1139,6 +1205,26 @@ mod tests {
         assert_eq!(&source[imports[1].from..imports[1].to], "samples");
         assert_eq!(imports[2].spec.as_deref(), Some("https://x/y.json"));
         assert_eq!(&source[imports[2].from..imports[2].to], "https://x/y.json");
+    }
+
+    /// The spec is the string the engine reads, escapes and all.
+    #[test]
+    fn an_import_spec_reads_its_escapes() {
+        let specs = samples_specs(
+            r#"samples('local:bob\'s_kit')
+samples("local:\u002e\x2e")
+samples('local:\u{1F941}\\kit')
+samples('local:\1')"#,
+        );
+        assert_eq!(
+            specs,
+            [
+                Some("local:bob's_kit".to_owned()),
+                Some("local:..".to_owned()),
+                Some("local:\u{1F941}\\kit".to_owned()),
+                None,
+            ]
+        );
     }
 
     /// A `samples(…)` inside a comment or a string is no call: nothing
