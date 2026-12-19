@@ -1417,8 +1417,9 @@ fn report_session_diagnostics(
     for diagnostic in diagnostics {
         // The session gives a plugin line one time for each evaluation, so
         // the list does not take it. The list still has the lines of the
-        // score before, and would hide the line of the new score.
-        if diagnostic.kind != rustel_runtime::PLUGIN_DIAGNOSTIC {
+        // score before, and would hide the line of the new score. A log line
+        // is one for each event or call, so a repeat is printed too.
+        if diagnostic.kind != rustel_runtime::PLUGIN_DIAGNOSTIC && diagnostic.kind != "log" {
             let key = (diagnostic.kind.clone(), diagnostic.message.clone());
             if reported.contains(&key) {
                 continue;

@@ -3441,6 +3441,34 @@ fn musician_prebake_failures_are_structured_and_no_file_is_auto_discovered() {
     let _ = std::fs::remove_dir_all(directory);
 }
 
+/// Each log call prints, also when its line is the same as the one before.
+#[cfg(feature = "device-audio")]
+#[test]
+fn play_prints_a_repeated_log_line_each_time() {
+    let score = scratch("play-repeated-log.strudel");
+    std::fs::write(
+        &score,
+        "console.log('repeat-marker')\nconsole.log('repeat-marker')\n$: note('c4').gain(0.1)",
+    )
+    .expect("write score");
+    let out = run(&[
+        "play",
+        score.to_str().expect("UTF-8 score"),
+        "--output",
+        "silent",
+        "--duration",
+        "0.5",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(printed.matches("repeat-marker").count(), 2, "{printed}");
+    let _ = std::fs::remove_file(score);
+}
+
 #[test]
 fn musician_prebake_cpu_deadline_is_a_typed_resource_refusal() {
     let prebake = scratch("musician-prebake-runaway.js");

@@ -134,7 +134,8 @@ impl Session {
             message: message.into(),
             recoverable: true,
         };
-        if self.pending_diagnostics.back() == Some(&diagnostic) {
+        // A log line is one for each event or call, so a repeat is kept.
+        if diagnostic.kind != "log" && self.pending_diagnostics.back() == Some(&diagnostic) {
             return;
         }
         if self.pending_diagnostics.len() == MAX_PENDING_SESSION_DIAGNOSTICS {
