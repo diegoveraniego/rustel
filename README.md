@@ -36,6 +36,52 @@ command line, your preferred editor, or its embedded terminal Studio.
 Play synths, samples, Csound orchestras, and VST3 instruments and effects. Control MIDI/OSC
 devices, add live visuals, and export audio. No browser is required.
 
+## Fork additions (LAN collab, NixOS flake & Emacs themes)
+
+This fork of [tzfm/rustel](https://github.com/tzfm/rustel) adds built-in **LAN (Troop-style) collaboration**, a **NixOS `flake.nix` devShell**, and an optional **506 Emacs theme pack**.
+
+### 1. Built-in LAN collaboration (no external server or browser)
+
+Jam on the same local network (or private VPN) directly from Studio:
+
+- **Host**: open **Settings → Collaboration**, press `a`, choose **LAN (Troop)**, and set a bind address + evaluation mode, e.g. `http://0.0.0.0:57890?mode=anarchy` (modes: `anarchy`, `democracy`, `dictatorship`, `turn-taking`). Then pick **Scene → Collab → Host…** and send the copied invitation link privately.
+- **Guest**: no prior LAN server setup is required. Either paste the invitation link under **Scene → Collab → Join…** or launch directly from the terminal:
+  ```sh
+  rustel studio --join '<invitation link>' --link
+  ```
+- **Privacy & transport**: invitation links (IP + 128-bit key) stay hidden in UI/logs by default (click the hidden link in the Collab panel to reveal/hide). Enable **Ableton Link** (`--link` or `Ctrl+P` → Link) on both machines for shared tempo/phase while the LAN room controls evaluation and room-wide Stop (`Ctrl+G` / `Ctrl+.`).
+- Allow the chosen TCP port (e.g. `57890`) through the host firewall on trusted private networks. Full details in [Studio guide — Hosting a LAN session](docs/studio.md#hosting-a-lan-session).
+
+### 2. Building and running on NixOS (`flake.nix`)
+
+Clone this branch and run inside the included Nix devShell (reads `rust-toolchain.toml` and provides the required graphics/audio libraries):
+
+```sh
+git clone -b feat/lan-collab https://github.com/diegoveraniego/rustel.git
+cd rustel
+nix --extra-experimental-features 'nix-command flakes' develop -c \
+  cargo run --locked --profile local -p rustel -- studio
+```
+
+To join a LAN host with Ableton Link clock sync:
+
+```sh
+nix --extra-experimental-features 'nix-command flakes' develop -c \
+  cargo run --locked --profile local -p rustel -- studio --join '<invitation link>' --link
+```
+
+### 3. Optional 506 Emacs themes pack (Base16, Doom & Emacs built-ins)
+
+Install the ported theme JSON files into `~/.rustel/themes` from the [lan-v0.1 release](https://github.com/diegoveraniego/rustel/releases/tag/lan-v0.1):
+
+```sh
+mkdir -p ~/.rustel/themes
+curl -L https://github.com/diegoveraniego/rustel/releases/download/lan-v0.1/rustel-emacs-themes.tar.gz \
+  | tar -xzf - -C ~/.rustel/themes
+```
+
+Restart Studio (or open **Settings → Theme**) to pick any of the installed themes.
+
 ## What you get
 
 | | |
