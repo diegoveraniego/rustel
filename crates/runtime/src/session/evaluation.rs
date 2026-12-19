@@ -2194,8 +2194,9 @@ impl Session {
                 // the control name, by the rule a render refuses a voice by.
                 let non_finite = crate::hap_json::non_finite_control(&hap.value);
                 let duration = hap.duration().to_f64();
+                // A negative length stays negative, as the voice refuses it.
                 let duration_secs = if cps.is_finite() && cps > 0.0 && duration.is_finite() {
-                    duration.max(0.0) / cps
+                    duration / cps
                 } else {
                     0.25
                 };

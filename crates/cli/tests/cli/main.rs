@@ -2509,6 +2509,17 @@ fn check_finds_a_refusal_in_a_later_cycle() {
     );
 }
 
+/// A negative note length fails the check, as the render refuses it.
+#[test]
+fn check_refuses_a_negative_note_length() {
+    for call in [".dur(-1)", ".clip(-1)", ".legato(-1)"] {
+        let out = run(&["check", "-e", &format!(r#"note("c4").s("sine"){call}"#)]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{call}: {said}");
+        assert!(said.contains("invalid gain/duration"), "{call}: {said}");
+    }
+}
+
 /// A gain that is no number plays at 1 and says so, as on strudel.cc.
 #[test]
 fn a_gain_that_is_no_number_plays_and_says_so() {
