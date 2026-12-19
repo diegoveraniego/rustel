@@ -867,12 +867,31 @@ fn wire_manifest(root: &ServedRoot, limits: SampleScanLimits) -> Result<Vec<u8>,
             if path_index != 0 {
                 body.write_all(b",").map_err(ManifestError::Write)?;
             }
-            write_json_string(&mut body, Some('/'), path).map_err(ManifestError::Write)?;
+            write_json_string(&mut body, Some('/'), &url_path(path))
+                .map_err(ManifestError::Write)?;
         }
         body.write_all(b"]").map_err(ManifestError::Write)?;
     }
     body.write_all(b"}").map_err(ManifestError::Write)?;
     Ok(body.into_inner())
+}
+
+/// A served path as a URL path: the characters a URL reads as an escape, a
+/// query or a fragment are escaped, so `request_path` gives back the file name.
+fn url_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if !path.contains(['%', '?', '#']) {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut url = String::with_capacity(path.len() + 8);
+    for character in path.chars() {
+        match character {
+            '%' => url.push_str("%25"),
+            '?' => url.push_str("%3F"),
+            '#' => url.push_str("%23"),
+            _ => url.push(character),
+        }
+    }
+    std::borrow::Cow::Owned(url)
 }
 
 fn server_banks(
@@ -2248,6 +2267,33 @@ mod tests {
         assert!(contains(body(&manifest), b"tone.wav"));
         assert!(!contains(body(&manifest), b"Cargo.toml"));
         assert!(!contains(body(&manifest), b"hidden"));
+    }
+
+    #[test]
+    fn manifest_urls_reach_names_with_url_characters() {
+        let _lock = TEST_LOCK.lock().expect("test lock");
+        let fixture = Fixture::new("url-characters");
+        fixture.write("pct/100%20kick.wav", b"RIFF");
+        fixture.write("piano/C#3.wav", b"RIFF");
+        let budget = manifest_budget();
+        let get = |target: &str| {
+            exchange(
+                &fixture.path,
+                &default_policy(),
+                &budget,
+                SampleScanLimits::DEFAULT,
+                &format!("GET {target} HTTP/1.1\r\n\r\n"),
+            )
+        };
+        let manifest = get("/");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(body(&manifest)).expect("manifest json");
+        for bank in ["pct", "piano"] {
+            let url = manifest[bank][0].as_str().expect("one url");
+            let file = get(url);
+            assert_eq!(status(&file), 200, "{url}");
+            assert_eq!(body(&file), b"RIFF", "{url}");
+        }
     }
 
     #[test]
