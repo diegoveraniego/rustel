@@ -1700,6 +1700,8 @@ fn a_sample_number_past_the_last_one_is_a_hint_naming_what_plays() {
         "{}",
         diagnostics[0].message
     );
+    // `bus:drums` reads a named bus, as `s("bus").n("drums")` does.
+    assert!(checked("$: s(\"bus:drums\")").is_empty());
     // A machine-prefixed bank name is one bank: the underscore is part
     // of the name, not a bank separator.
     assert_eq!(

@@ -806,6 +806,10 @@ fn lint_with_scan(
                             return Some(finding);
                         }
                         let index = word.split(':').nth(1)?;
+                        // `bus:drums` names a bus, as `.bus("drums")` does.
+                        if head == "bus" {
+                            return None;
+                        }
                         // `bd:1ssd` is not a sample number, and the engine would
                         // drop every one of its onsets while the rest played on -
                         // a score that has quietly lost a track.
