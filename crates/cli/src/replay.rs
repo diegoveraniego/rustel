@@ -114,6 +114,8 @@ pub(super) fn run_replay(
     // somewhere you can watch.
     let (scratch, target) = match &out {
         Some(path) => (None, path.clone()),
+        // An export renders the tape and watches no file, so it needs no folder.
+        None if export.is_some() => (None, PathBuf::from("replay.strudel")),
         None => {
             let scratch = private_scratch_dir().map_err(|error| {
                 RuntimeError::Message(format!("cannot create a replay folder: {error}"))
@@ -123,9 +125,11 @@ pub(super) fn run_replay(
         }
     };
 
-    std::fs::write(&target, plan.watched_opening()).map_err(|error| {
-        RuntimeError::Message(format!("cannot write {}: {error}", target.display()))
-    })?;
+    if export.is_none() {
+        std::fs::write(&target, plan.watched_opening()).map_err(|error| {
+            RuntimeError::Message(format!("cannot write {}: {error}", target.display()))
+        })?;
+    }
     let total_saves = script.saves.len();
     // Only a sounding opening is announced.
     if export.is_none()
@@ -272,7 +276,6 @@ pub(super) fn run_replay(
                 )
             },
         );
-        remove_scratch(scratch.as_deref());
         // Written, but not the score: see `RenderReport::failure`.
         if let Some(message) = report.failure() {
             return Err(RuntimeError::Message(message));

@@ -646,7 +646,7 @@ pub(crate) enum Command {
         /// Also write the score to this path as it replays, so an editor
         /// pointed at it shows the set being typed. Off by default: replay
         /// then writes its working file to a temporary directory and removes
-        /// it at the end.
+        /// it at the end. `--export` writes no score file.
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
         /// The audio output to open: a device name, or `silent` for none -

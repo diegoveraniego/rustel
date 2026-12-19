@@ -4226,6 +4226,35 @@ fn an_impossibly_slow_replay_is_refused_not_panicked_in_delivery() {
     }
 }
 
+/// A bounce writes the audio only: a score at `--out` stays as it was.
+#[test]
+fn a_replay_export_leaves_the_out_score_alone() {
+    let tape = installed_tape(
+        "replay-export-out.rustel-session",
+        &[(1.0, r#"note("c4").gain(0.2)"#)],
+    );
+    let score = scratch("replay-export-out.strudel");
+    std::fs::write(&score, "// my song\n").expect("write score");
+    let bounce = scratch("replay-export-out.wav");
+    ok_output(&[
+        "replay",
+        tape.to_str().expect("UTF-8 tape"),
+        "--export",
+        bounce.to_str().expect("UTF-8 bounce"),
+        "--duration",
+        "0.5",
+        "--out",
+        score.to_str().expect("UTF-8 score"),
+    ]);
+    assert_eq!(
+        std::fs::read_to_string(&score).expect("read score"),
+        "// my song\n"
+    );
+    for path in [tape, score, bounce] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[test]
 fn a_closed_output_pipe_ends_the_output_quietly() {
     let args = ["trace", "-e", r#"s("bd*16")"#, "--duration", "60"];
