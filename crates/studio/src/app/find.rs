@@ -8,6 +8,7 @@ impl App {
     /// both arrive here. The editor says whether its profile keeps the bar
     /// open, so a modal profile closes it on Enter and repeats with `n`.
     pub(super) fn open_find(&mut self) {
+        self.disarm_slider();
         self.focus_editor_for_locator();
         if let Err(error) = self.editor_mut().leave_key_mode_for_find() {
             self.set_error(ErrorOwner::Editor, error.to_string());

@@ -624,16 +624,30 @@ Owner: `view/source.rs` `draw_slider_control`, `slider_track_span`. State:
 `App.live_sliders`, `App.armed_slider` in `app/slider.rs`.
 
 ```text
-$: s("bd").lpf(─────█──────────────800, 100, 4000))
+$: s("bd").lpf(─────█──────────────(800, 100, 4000))
                |<---- 20 cells --->|
 ```
 
-- The pill covers `slider(` and its widened bracket. The numbers stay text.
+- The pill covers the widened `slider` name. The bracket and the numbers
+  stay text.
 - States: normal, armed by the arrow keys (`selection`), selected text
   under it.
-- Keys: `Alt+Up` and `Alt+Down` change the value by its step. With the slider
-  armed, `Left` and `Right` move one notch, Shift moves one step, `Enter` opens
-  the precision popup, `Esc` lets go.
+- Keys: `Alt+Up` and `Alt+Down` change the value by its step. `Alt+Enter`
+  arms the slider under the caret, or the nearest, as a click does, and
+  brings the caret to it (in Vim, only in Normal): it is
+  `BindAction::ArmSlider`, which keeps its Alt key until a chord is learnt.
+  With the slider armed, `Left` and `Right` move one notch (`h` and `l` in
+  Vim's Normal), Shift moves one step, `Up` and `Down` (`k` and `j`) arm the
+  slider before or after it, wrapping at the ends, `Enter` opens the
+  precision popup (`h` and `l` step there too, and `T` switches Hz travel
+  between linear and log), `Esc` lets go. A held key's step doubles every
+  three repeats, up to eight times. In Vim's Normal an armed slider takes
+  every plain key, so no motion runs under it.
+- Status: with the caret on a slider, the footer names `Alt+Up/Down` and the
+  arm key. Armed, it shows the value and the keys, spelt for the mode: `0.5
+  · h/l adjust · H/L 0.01 · k/j other sliders · Enter opens popup · Esc lets
+  go`. During a drag it shows the value, the mouse resolution and the fine
+  drag state instead.
 - Mouse: a press moves the knob there and arms the slider. Drag moves it.
   Shift or Alt drag, or the fine lock, moves it at 0.1 speed. The wheel
   moves one notch.
@@ -952,7 +966,7 @@ All popups use the sheet frame. Their content is a short list or a form.
 | Popup | Owner | Opens from | Content |
 | --- | --- | --- | --- |
 | quick action | `app/smart_action.rs` `render` | `^J` | actions for the caret, then a number form |
-| slider precision | `app/slider_precision.rs` `PrecisionView` | `Enter` on an armed slider, `Alt+Enter` | rail, value entry, travel and smoothing switches |
+| slider precision | `app/slider_precision.rs` `PrecisionView` | `Enter` on an armed slider | rail, value entry, travel and smoothing switches |
 | replay edit | `app/replay_edit.rs` `ReplayEdit` | `T` or `Delete` on a timeline block | block duration form, or a delete question |
 | add a knob | `knobs_panel.rs` `draw_add_list` | `a` in the knobs column | search and parameter list |
 | edit the knob | `knobs_panel.rs` `draw_edit_form` | `e` or `Enter` in the knobs column | number form |

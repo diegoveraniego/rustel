@@ -107,7 +107,9 @@ impl HelpContext {
             Self::Editor => "Type normally; this is a modeless source editor.",
             Self::SceneRename => "The scene name is being edited; the score stays untouched.",
             Self::SceneLearn => "The current scene is waiting for a MIDI pad press.",
-            Self::Slider => "The last pointer-touched slider owns the plain left/right arrows.",
+            Self::Slider => {
+                "An armed slider owns the arrows, and in Vim's Normal every plain key, until Esc."
+            }
             Self::Timeline => {
                 "{timeline} focuses the tape timeline; its arrows choose the block shown in the editor."
             }
@@ -217,7 +219,10 @@ impl HelpContext {
                 ),
             ],
             Self::Slider => [
-                ("Left / Right", "step the armed slider"),
+                (
+                    "←/→ · ↑/↓ (h/l · k/j in Vim)",
+                    "step the armed slider, faster when held / arm the one before or after",
+                ),
                 ("Enter / Esc", "expand for exact entry / let go"),
                 (
                     "drag · Shift/Alt drag · wheel",
@@ -718,6 +723,10 @@ fn shortcut_rows_with_keybinds(
         HelpRow::new(
             "Alt+Up/Down",
             "nudge the slider under the caret by its step",
+        ),
+        HelpRow::new(
+            hint(BindAction::ArmSlider),
+            "arm the nearest slider for the arrows",
         ),
         HelpRow::new(hint(BindAction::Zen), "toggle zen mode"),
         HelpRow::new(hint(BindAction::SelectAll), "select all score text"),

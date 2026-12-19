@@ -1662,6 +1662,7 @@ struct App {
     /// A slider the arrows adjust: set by any gesture on a control, let go
     /// by Esc, an edit, or a press anywhere else.
     armed_slider: Option<(SceneId, usize)>,
+    slider_key_run: Option<slider::SliderKeyRun>,
     slider_precision: Option<slider_precision::PrecisionSlider>,
     /// The quick action's menu, open at the caret.
     smart_action: Option<smart_action::SmartAction>,
@@ -2172,6 +2173,7 @@ impl App {
             patterns_menu_open: false,
             clicks: super::textblock::ClickCounter::default(),
             armed_slider: None,
+            slider_key_run: None,
             slider_precision: None,
             smart_action: None,
             replay_edit: None,

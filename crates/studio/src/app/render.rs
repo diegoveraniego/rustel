@@ -362,6 +362,7 @@ impl App {
         if self.slider_precision.is_some() && self.precision_slider_view().is_none() {
             self.slider_precision = None;
         }
+        self.disarm_slider_if_stale();
         // Hydra's newest picture, if a sketch is drawing for the terminal.
         // Kept across frames: the terminal redraws on its own schedule, and a
         // frame nothing has replaced is still the picture.

@@ -166,9 +166,9 @@ impl PrecisionView {
             "Enter applies · Esc cancels entry"
         } else {
             if self.fine_lock {
-                "←/→ adjust · Shift: one step · F: fine drag on · Esc closes"
+                "←/→ h/l adjust · Shift: one step · F: fine drag on · Esc closes"
             } else {
-                "←/→ adjust · Shift: one step · F or Shift/Alt drag: fine · Esc closes"
+                "←/→ h/l adjust · Shift: one step · F or Shift/Alt drag: fine · Esc closes"
             }
         };
         frame.render_widget(
@@ -177,7 +177,7 @@ impl PrecisionView {
         );
         let travel_hint = if self.frequency && self.span.min > 0.0 {
             format!(
-                "L: frequency travel {} (all Hz sliders)",
+                "T: frequency travel {} (all Hz sliders)",
                 if self.travel == slider::Travel::Logarithmic {
                     "Log"
                 } else {
@@ -232,6 +232,9 @@ impl App {
 
     pub(super) fn open_precision_slider(&mut self, scene: SceneId, call_from: usize) {
         if self.live_chip_at(scene, call_from).is_none() {
+            if self.armed_slider == Some((scene, call_from)) {
+                self.disarm_slider();
+            }
             return;
         }
         self.dismiss_dialogs(None);
@@ -244,23 +247,6 @@ impl App {
             invalid: false,
         });
         self.dirty_frame = true;
-    }
-
-    /// Alt+Enter's answer on a fader: arm the live slider under the caret
-    /// and open its precision control. `false` when the caret is on none.
-    pub(super) fn open_precision_slider_at_caret(&mut self) -> bool {
-        let scene = self.scenes.current().id;
-        let caret = self.editor().primary_selection().head.0;
-        if let Some(chip) = self
-            .live_chips(scene)
-            .into_iter()
-            .find(|chip| chip.call.contains(&caret))
-        {
-            self.armed_slider = Some((scene, chip.call.start));
-            self.open_precision_slider(scene, chip.call.start);
-            return true;
-        }
-        false
     }
 
     pub(super) fn precision_slider_view(&self) -> Option<PrecisionView> {
@@ -366,16 +352,19 @@ impl App {
                     self.dirty_frame = true;
                     return true;
                 }
-                KeyCode::Left | KeyCode::Right if !primary && !alt => self.nudge_live_slider(
-                    state.scene,
-                    &chip,
-                    if key.code == KeyCode::Right {
+                KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'H' | 'l' | 'L')
+                    if !primary && !alt =>
+                {
+                    let direction = if matches!(key.code, KeyCode::Right | KeyCode::Char('l' | 'L'))
+                    {
                         1.0
                     } else {
                         -1.0
-                    },
-                    shift,
-                ),
+                    };
+                    let shift = shift || matches!(key.code, KeyCode::Char('H' | 'L'));
+                    let notches = self.slider_key_notches(state.scene, state.call_from, direction);
+                    self.nudge_live_slider(state.scene, &chip, notches, shift)
+                }
                 KeyCode::Home if !primary && !alt => {
                     self.set_slider(state.scene, &chip, chip.span.min)
                 }
@@ -392,7 +381,7 @@ impl App {
                 KeyCode::Enter | KeyCode::Tab if !primary && !alt => {
                     state.entry = Some(NumberEntry::new(chip.span.value))
                 }
-                KeyCode::Char('l' | 'L')
+                KeyCode::Char('t' | 'T')
                     if !primary
                         && !alt
                         && key.kind == KeyEventKind::Press

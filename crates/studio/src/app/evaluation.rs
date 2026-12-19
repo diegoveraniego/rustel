@@ -991,6 +991,7 @@ impl App {
                 },
             );
             self.sync_scene_pins(scene);
+            self.disarm_slider_if_stale();
         }
     }
 

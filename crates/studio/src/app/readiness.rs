@@ -682,10 +682,22 @@ impl App {
         // A live slider is text until the caret touches its control. Say what
         // that extra state unlocks while it is true, and put the useful part
         // first so a narrow terminal clips old status rather than the key.
-        if self.focus == Focus::Editor && self.slider_at_caret().is_some() {
-            let hint = super::super::keybinds::shortcut_label("Alt+Up/Down changes slider");
+        // Once armed, the status already names the keys.
+        if self.focus == Focus::Editor
+            && self.live_armed_slider().is_none()
+            && self.slider_at_caret().is_some()
+        {
+            let mut hint =
+                super::super::keybinds::shortcut_label("Alt+Up/Down changes slider").into_owned();
+            let arm = self
+                .keybinds
+                .hint(super::super::keybinds::BindAction::ArmSlider);
+            let can_arm = !self.editor().uses_modal_keys() || self.editor().vim_is_normal();
+            if !arm.is_empty() && can_arm {
+                hint = format!("{hint} · {arm} arms it");
+            }
             status = if status.is_empty() {
-                hint.into_owned()
+                hint
             } else {
                 format!("{hint} · {status}")
             };

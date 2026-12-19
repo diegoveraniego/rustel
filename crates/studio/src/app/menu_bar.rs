@@ -16,7 +16,7 @@ impl App {
             SceneStripMode::Learning => return HelpContext::SceneLearn,
             SceneStripMode::Idle => {}
         }
-        if self.armed_slider.is_some() {
+        if self.live_armed_slider().is_some() {
             return HelpContext::Slider;
         }
         match self.focus {

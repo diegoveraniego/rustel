@@ -752,3 +752,4 @@ fn print_lines_reach_the_log_from_vim_mode() {
 
 mod mappings;
 mod search;
+mod sliders;

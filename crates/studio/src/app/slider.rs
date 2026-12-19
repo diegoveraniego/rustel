@@ -199,36 +199,66 @@ impl App {
         self.sync_scene_pins(audible);
     }
 
-    /// Whether the editor's caret sits on a live slider's call, where
-    /// Alt+Enter opens the precision control.
-    pub(super) fn caret_on_live_slider(&self) -> bool {
-        if self.focus != Focus::Editor {
-            return false;
+    /// The slider arming would take: the one under the caret, or else
+    /// the nearest, by lines and then by distance in the text. None in a
+    /// score without sliders, away from the score, or in Vim outside
+    /// Normal, where the letters are being typed.
+    pub(super) fn slider_to_arm(&self) -> Option<LiveChip> {
+        if !self.editor_accepts_raw_paste()
+            || self.editor().find_open()
+            || (self.editor().uses_modal_keys() && !self.editor().vim_is_normal())
+        {
+            return None;
         }
-        let scene = self.scenes.current().id;
+        if let Some(chip) = self.slider_at_caret() {
+            return Some(chip);
+        }
+        let document = self.editor().document();
+        let lines = |at: usize| document.line_of(ByteOffset(at)).unwrap_or(usize::MAX);
         let caret = self.editor().primary_selection().head.0;
-        self.live_chips(scene)
+        let line = lines(caret);
+        self.live_chips(self.scenes.current().id)
             .into_iter()
-            .any(|chip| chip.call.contains(&caret))
+            .min_by_key(|chip| {
+                let distance = if caret < chip.call.start {
+                    chip.call.start - caret
+                } else {
+                    caret.saturating_sub(chip.call.end)
+                };
+                (line.abs_diff(lines(chip.call.start)), distance)
+            })
     }
 
     pub(super) fn slider_hint(&self, value: f64, step: f64, travel: Travel) -> String {
-        let mouse = if self.features.pixel_mouse {
-            "pixels"
-        } else {
-            "cells"
-        };
         let scale = if travel == Travel::Logarithmic {
             " · Log"
         } else {
             ""
         };
+        // A drag wants to know what the pointer reports; the keys can wait.
+        if matches!(self.pointer, Some(Pointer::Slider { .. })) {
+            let mouse = if self.features.pixel_mouse {
+                "pixels"
+            } else {
+                "cells"
+            };
+            return format!(
+                "{}{scale} · mouse: {mouse}{}",
+                format_value(value),
+                self.fine_drag_hint()
+            );
+        }
+        let (adjust, step_keys, walk) =
+            if self.editor().uses_modal_keys() && self.editor().vim_is_normal() {
+                ("h/l", "H/L".to_owned(), "k/j")
+            } else {
+                let shift = crate::terminal::symbol("⇧");
+                ("←/→", format!("{shift}←/→"), "↑/↓")
+            };
         format!(
-            "{} · mouse: {mouse}{scale} · {}←/→ {}{} · Enter expands · Esc lets go",
+            "{}{scale} · {adjust} adjust · {step_keys} {} · {walk} other sliders · Enter opens popup · Esc lets go",
             format_value(value),
-            crate::terminal::symbol("⇧"),
             format_value(step),
-            self.fine_drag_hint()
         )
     }
 
@@ -265,7 +295,7 @@ impl App {
             Command::DeleteBackward => self
                 .live_chips(scene)
                 .into_iter()
-                .find(|chip| chip.span.from == caret),
+                .find(|chip| chip.cover_end() == caret),
             Command::DeleteForward => self
                 .live_chips(scene)
                 .into_iter()
@@ -333,12 +363,13 @@ impl App {
             .map(|chip| {
                 let span = &chip.span;
                 super::super::view::SliderChip {
-                    // The pill covers `slider(` and the room after it, as
+                    // The pill covers `slider` and the room after it, as
                     // the web editor's widget sits before the numbers: the
-                    // numbers stay text, read and edited in place, and the
-                    // value is written into them as the knob is dragged.
+                    // bracket and the numbers stay text, read and edited in
+                    // place, and the value is written into them as the knob
+                    // is dragged.
                     from: chip.call.start,
-                    to: chip.span.from,
+                    to: chip.cover_end(),
                     notch: chip.travel.ratio(span.value, span.min, span.max),
                     armed: self.armed_slider == Some((scene_id, chip.call.start)),
                 }
@@ -355,7 +386,7 @@ impl App {
         self.live_chips(scene_id)
             .into_iter()
             .map(|chip| super::super::editor::InlineWidth {
-                at: ByteOffset(chip.span.from.saturating_sub(1)),
+                at: ByteOffset(chip.cover_end() - 1),
                 extra: SLIDER_PILL_EXTRA,
             })
             .collect()
@@ -369,12 +400,11 @@ impl App {
     }
 
     /// The live control whose drawn cover holds `offset` - the pill over
-    /// `slider(`. The value text after it is ordinary text and stays the
-    /// editor's.
+    /// `slider`. The text after it is ordinary text and stays the editor's.
     fn slider_cover_at(&self, scene_id: SceneId, offset: usize) -> Option<LiveChip> {
         self.live_chips(scene_id)
             .into_iter()
-            .find(|chip| offset >= chip.call.start && offset < chip.span.from)
+            .find(|chip| offset >= chip.call.start && offset < chip.cover_end())
     }
 
     /// The control under a pointer position, in whichever pane it is over.
@@ -398,57 +428,176 @@ impl App {
         None
     }
 
-    /// Whether an armed slider takes this key, whatever else is open: ←/→
-    /// held or pressed, Enter and Esc. Anything else is not its business.
+    /// Clear the armed slider and its repeat-speed run, if one is armed.
+    pub(super) fn disarm_slider(&mut self) {
+        if let Some(armed) = self.armed_slider.take() {
+            self.slider_key_run.take_if(|run| run.slider == armed);
+            self.dirty_frame = true;
+        }
+    }
+
+    /// Clear the armed slider when it belongs to `scene_id`.
+    pub(super) fn disarm_slider_for_scene(&mut self, scene_id: SceneId) {
+        if self
+            .armed_slider
+            .is_some_and(|(scene, _)| scene == scene_id)
+        {
+            self.disarm_slider();
+        }
+    }
+
+    /// The armed slider while the focused editor pane still shows its scene
+    /// and its call still starts at the recorded byte offset.
+    pub(super) fn live_armed_slider(&self) -> Option<(SceneId, LiveChip)> {
+        let (scene, call_from) = self.armed_slider?;
+        if self.focus != Focus::Editor
+            || self.scenes.current().id != scene
+            || !self
+                .panes
+                .get(self.focused)
+                .is_some_and(|pane| pane.scene == scene)
+        {
+            return None;
+        }
+        let chip = self.live_chip_at(scene, call_from)?;
+        (chip.call.start == call_from).then_some((scene, chip))
+    }
+
+    /// Drop the armed slider once its invariant no longer holds.
+    pub(super) fn disarm_slider_if_stale(&mut self) {
+        if self.armed_slider.is_some() && self.live_armed_slider().is_none() {
+            self.disarm_slider();
+        }
+    }
+
+    /// Whether an armed slider takes this key, whatever else is open: the
+    /// arrows held or pressed, Enter and Esc. In Vim's Normal it takes
+    /// every plain key, so no motion runs under it: h/l step it, j/k move
+    /// to the slider above or below, and the rest wait for Esc.
     /// A Vim command in progress keeps them: its Esc cancels it, and an
     /// operator waits for its motion.
     pub(super) fn armed_slider_takes(&self, key: &crossterm::event::KeyEvent) -> bool {
+        self.live_armed_slider().is_some() && self.armed_slider_takes_key(key)
+    }
+
+    fn armed_slider_takes_key(&self, key: &crossterm::event::KeyEvent) -> bool {
         let primary = key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        self.armed_slider.is_some()
-            && !self.editor().vim_key_in_progress()
+        !self.editor().vim_key_in_progress()
             && match key.code {
-                KeyCode::Enter => !primary && !alt && key.kind == KeyEventKind::Press,
-                KeyCode::Left | KeyCode::Right => {
-                    !primary && !alt && key.kind != KeyEventKind::Release
-                }
                 KeyCode::Esc => key.kind == KeyEventKind::Press,
-                _ => false,
+                _ if primary || alt => false,
+                KeyCode::Enter => key.kind == KeyEventKind::Press,
+                KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => {
+                    key.kind != KeyEventKind::Release
+                }
+                KeyCode::F(_) | KeyCode::Modifier(_) => false,
+                _ => self.editor().vim_is_normal() && key.kind != KeyEventKind::Release,
             }
     }
 
-    /// The keys an armed slider takes. ←/→ step it by a notch, or with ⇧
-    /// by the control's own step. Enter expands it and Esc lets it go.
+    /// The keys an armed slider takes. ←/→, or h/l, step it by a notch, or
+    /// with ⇧ by the control's own step. ↑/↓, or k/j, arm the slider before
+    /// or after it. Enter expands it and Esc lets it go.
     pub(super) fn armed_slider_key(&mut self, key: &crossterm::event::KeyEvent) -> bool {
-        let Some((scene, call_from)) = self.armed_slider else {
+        let Some((scene, chip)) = self.live_armed_slider() else {
+            self.disarm_slider_if_stale();
             return false;
         };
-        if !self.armed_slider_takes(key) {
+        if !self.armed_slider_takes_key(key) {
             return false;
         }
+        let call_from = chip.call.start;
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT)
+            || matches!(key.code, KeyCode::Char('H' | 'L'));
+        let step = match key.code {
+            KeyCode::Right | KeyCode::Char('l' | 'L') => Some(1.0),
+            KeyCode::Left | KeyCode::Char('h' | 'H') => Some(-1.0),
+            _ => None,
+        };
         match key.code {
             KeyCode::Enter => self.open_precision_slider(scene, call_from),
             KeyCode::Esc => {
-                self.armed_slider = None;
+                self.disarm_slider();
                 self.status = "slider let go".to_owned();
-                self.dirty_frame = true;
             }
-            _ => {
-                let direction = if key.code == KeyCode::Right {
-                    1.0
-                } else {
-                    -1.0
-                };
-                let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-                match self.live_chip_at(scene, call_from) {
-                    Some(chip) => self.nudge_live_slider(scene, &chip, direction, shift),
-                    None => self.armed_slider = None,
+            KeyCode::Down | KeyCode::Char('j') => self.arm_neighbour_slider(scene, call_from, 1),
+            KeyCode::Up | KeyCode::Char('k') => self.arm_neighbour_slider(scene, call_from, -1),
+            _ => match step {
+                Some(direction) => {
+                    let notches = self.slider_key_notches(scene, call_from, direction);
+                    self.nudge_live_slider(scene, &chip, notches, shift);
                 }
-            }
+                None => {
+                    self.status = self.slider_hint(chip.span.value, chip.span.step, chip.travel);
+                    self.dirty_frame = true;
+                }
+            },
         }
         true
+    }
+
+    /// Arm the slider `offset` places from the armed one, in score order,
+    /// wrapping around at either end.
+    fn arm_neighbour_slider(&mut self, scene: SceneId, call_from: usize, offset: isize) {
+        let mut chips = self.live_chips(scene);
+        chips.sort_by_key(|chip| chip.call.start);
+        if let Some(at) = chips.iter().position(|chip| chip.call.start == call_from) {
+            let next = (at as isize + offset).rem_euclid(chips.len() as isize) as usize;
+            self.arm_slider(scene, &chips[next]);
+        } else {
+            self.disarm_slider();
+        }
+    }
+
+    /// Arm a slider from the keyboard, as a click on it does, and bring the
+    /// caret to it, so the view scrolls to a slider off screen.
+    fn arm_slider(&mut self, scene: SceneId, chip: &LiveChip) {
+        let editor = self.editor_mut();
+        if editor
+            .set_selection(crate::editor::Selection::caret(ByteOffset(chip.call.start)))
+            .is_ok()
+        {
+            editor.reveal_selection();
+        }
+        self.armed_slider = Some((scene, chip.call.start));
+        self.status = self.slider_hint(chip.span.value, chip.span.step, chip.travel);
+        self.dirty_frame = true;
+    }
+
+    /// How far one keyboard step goes. A quick run of steps on one slider,
+    /// one way - a held key - doubles its reach every few steps, up to
+    /// [`SLIDER_KEY_MAX_SPEED`] times, so a long rail is crossed without
+    /// losing the single step a tap gives.
+    pub(super) fn slider_key_notches(
+        &mut self,
+        scene: SceneId,
+        call_from: usize,
+        direction: f64,
+    ) -> f64 {
+        let now = Instant::now();
+        let count = match self.slider_key_run {
+            Some(run)
+                if run.slider == (scene, call_from)
+                    && run.direction == direction
+                    && now.duration_since(run.at) <= SLIDER_KEY_RUN_GAP =>
+            {
+                run.count + 1
+            }
+            _ => 0,
+        };
+        self.slider_key_run = Some(SliderKeyRun {
+            slider: (scene, call_from),
+            direction,
+            at: now,
+            count,
+        });
+        let speed = 2f64
+            .powi((count / SLIDER_KEY_STEPS_PER_DOUBLING) as i32)
+            .min(SLIDER_KEY_MAX_SPEED);
+        direction * speed
     }
 
     pub(super) fn slider_at_caret(&self) -> Option<LiveChip> {
@@ -469,9 +618,25 @@ impl App {
             && matches!(key.code, KeyCode::Up | KeyCode::Down)
         {
             let direction = if key.code == KeyCode::Up { 1.0 } else { -1.0 };
-            return self.nudge_slider_at_caret(direction);
+            let Some(chip) = self.slider_at_caret() else {
+                return false;
+            };
+            let scene = self.scenes.current().id;
+            let notches = self.slider_key_notches(scene, chip.call.start, direction);
+            return self.nudge_slider_at_caret(notches);
         }
         false
+    }
+
+    /// Arm the slider under the caret, or the nearest one: the arrows step
+    /// it, ↑/↓ walk to its neighbours, Enter expands it and Esc lets it go.
+    /// `false` when there is none to arm.
+    pub(super) fn arm_slider_at_caret(&mut self) -> bool {
+        let Some(chip) = self.slider_to_arm() else {
+            return false;
+        };
+        self.arm_slider(self.scenes.current().id, &chip);
+        true
     }
 
     pub(super) fn nudge_slider_at_caret(&mut self, direction: f64) -> bool {
@@ -576,7 +741,7 @@ impl App {
                 continue;
             };
             let Some((start, end)) =
-                view::slider_cover_bounds(row, chip.call.start, chip.span.from)
+                view::slider_cover_bounds(row, chip.call.start, chip.cover_end())
             else {
                 continue;
             };
@@ -648,15 +813,25 @@ impl App {
                 return;
             }
         }
+        let rearm = self.armed_slider.take_if(|(scene, _)| *scene == scene_id);
         self.after_edit(scene_id, before, false);
         let Some(editor) = self.scenes.get(scene_id).map(|scene| &scene.editor) else {
+            if let Some(armed) = rearm {
+                self.slider_key_run.take_if(|run| run.slider == armed);
+            }
             return;
         };
+        let mapped_armed = rearm.and_then(|(_, start)| {
+            editor
+                .map_range_since(before, start..start + 1)
+                .map(|call| (start, call.start))
+        });
         let after = editor.revision();
 
         // The replacement collapses both ends of the old value range, so the
         // edited control is placed by hand everywhere it is tracked; its
         // neighbours follow the edit as usual.
+        let mut kept_armed = false;
         if let Some(set) = self.live_sliders.get_mut(&scene_id) {
             let mut kept = Vec::with_capacity(set.sliders.len());
             for live in set.sliders.drain(..) {
@@ -672,6 +847,7 @@ impl App {
                 }) else {
                     continue;
                 };
+                kept_armed |= mapped_armed.is_some_and(|(_, next)| call.start == next);
                 kept.push(rustel_runtime::ui_events::LiveSlider {
                     frequency: live.frequency,
                     label: live.label.clone(),
@@ -686,6 +862,18 @@ impl App {
             }
             set.sliders = kept;
             set.revision = after;
+        }
+        if let Some((old_start, new_start)) = mapped_armed
+            && kept_armed
+        {
+            self.armed_slider = Some((scene_id, new_start));
+            if let Some(run) = &mut self.slider_key_run
+                && run.slider == (scene_id, old_start)
+            {
+                run.slider = (scene_id, new_start);
+            }
+        } else if let Some(armed) = rearm {
+            self.slider_key_run.take_if(|run| run.slider == armed);
         }
 
         // The engine's own copy, when the running score has this control.
@@ -806,9 +994,26 @@ impl App {
     }
 }
 
-/// A normal `slider(` becomes a twenty-cell track. The numeric arguments
-/// remain editable text after it and never change the track's length.
-const SLIDER_PILL_EXTRA: u16 = 13;
+/// Keyboard steps closer together than this make one run: a held key.
+const SLIDER_KEY_RUN_GAP: Duration = Duration::from_millis(150);
+/// A run's reach doubles after this many steps, about a tenth of a second
+/// of key repeat. Taps a little apart never accelerate.
+const SLIDER_KEY_STEPS_PER_DOUBLING: u32 = 3;
+const SLIDER_KEY_MAX_SPEED: f64 = 8.0;
+
+/// The last keyboard step on a slider, which a held key's next one extends.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SliderKeyRun {
+    slider: (SceneId, usize),
+    direction: f64,
+    at: Instant,
+    count: u32,
+}
+
+/// A normal `slider` becomes a twenty-cell track. The bracket and the
+/// numeric arguments remain editable text after it and never change the
+/// track's length.
+const SLIDER_PILL_EXTRA: u16 = 14;
 
 /// A scene's live controls, pinned to the text revision they were read from.
 ///
@@ -832,6 +1037,14 @@ pub(super) struct LiveChip {
     /// The call this slider is the first argument of - `lpf` for
     /// `.lpf(slider(800, 100, 4000))`. What the mixer's fader is called.
     pub(super) label: Option<String>,
+}
+
+impl LiveChip {
+    /// Where the pill's cover ends: after the `slider` name, so the
+    /// opening bracket shows beside the closing one.
+    pub(super) fn cover_end(&self) -> usize {
+        self.call.start + "slider".len()
+    }
 }
 
 /// A slider literal of the audible score, followed into the coordinates of
@@ -1494,7 +1707,7 @@ mod tests {
                 .source()
                 .find("slider(")
                 .unwrap()
-                + "slider(".len();
+                + "slider".len();
             app.editor_mut()
                 .set_selection(Selection::caret(ByteOffset(cover)))
                 .expect("caret at the pill's right edge");
@@ -1700,6 +1913,14 @@ mod tests {
                 app.footer_status()
             );
             let before = app.editor().source();
+            assert!(
+                app.footer_status().contains(&format!(
+                    "· {} arms it",
+                    app.keybinds.hint(crate::keybinds::BindAction::ArmSlider)
+                )),
+                "the arm key is named too: {}",
+                app.footer_status()
+            );
             precision_key(&mut app, KeyCode::Up, KeyModifiers::ALT);
             assert_ne!(app.editor().source(), before, "Alt+Up moves the slider");
             assert!(
@@ -1717,6 +1938,27 @@ mod tests {
                     .contains(crate::keybinds::shortcut_label("Alt+Up/Down").as_ref()),
                 "the hint leaves with the slider"
             );
+        }
+
+        /// A chord learnt for arming a slider takes over from Alt+Enter,
+        /// which goes back to updating the score.
+        #[test]
+        fn a_learnt_arm_chord_retires_alt_enter() {
+            use crate::keybinds::{BindAction, KeyCombo};
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, scene, call) = slider_app(directory.path());
+            app.editor_mut()
+                .set_selection(Selection::caret(ByteOffset(call)))
+                .expect("caret on slider");
+            app.keybinds.learn(
+                BindAction::ArmSlider,
+                Some(KeyCombo::parse("ctrl+f6").expect("chord")),
+            );
+            precision_key(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            assert_eq!(app.armed_slider, None, "Alt+Enter is retired");
+            precision_key(&mut app, KeyCode::F(6), KeyModifiers::CONTROL);
+            assert_eq!(app.armed_slider, Some((scene, call)));
+            assert!(app.slider_precision.is_none());
         }
 
         #[test]
@@ -2550,7 +2792,7 @@ mod tests {
         }
 
         #[test]
-        fn expanded_slider_opens_from_caret_without_a_mouse_click() {
+        fn alt_enter_arms_the_slider_at_the_caret_as_a_click_does() {
             let directory = tempfile::tempdir().unwrap();
             let (mut app, scene, call) = slider_app(directory.path());
             app.editor_mut()
@@ -2558,9 +2800,18 @@ mod tests {
                 .unwrap();
             let before = app.editor().source();
             precision_key(&mut app, KeyCode::Enter, KeyModifiers::ALT);
-            assert!(app.slider_precision.is_some());
             assert_eq!(app.armed_slider, Some((scene, call)));
+            assert!(app.slider_precision.is_none());
             assert_eq!(app.editor().source(), before);
+            assert!(
+                app.footer_status().contains(
+                    "←/→ adjust · ⇧←/→ 0.0001 · ↑/↓ other sliders · Enter opens popup · Esc lets go"
+                ),
+                "{}",
+                app.footer_status()
+            );
+            precision_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.slider_precision.is_some(), "Enter expands it");
         }
 
         #[test]
@@ -2705,7 +2956,7 @@ mod tests {
             assert!(text.contains("frequency travel Log"));
             let before = app.editor().source();
             let revision = app.editor().revision();
-            precision_key(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+            precision_key(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
             assert!(!app.ui_settings.frequency_slider_log);
             assert_eq!(app.prefs.frequency_slider_log, Some(false));
             assert!(!app.status.contains(" · Log"));
@@ -2720,7 +2971,7 @@ mod tests {
             let (knob, text) = render(&app);
             assert_eq!(knob, left + 9);
             assert!(text.contains("frequency travel Linear"));
-            precision_key(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+            precision_key(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
             assert_eq!(app.prefs.frequency_slider_log, Some(true));
             assert!(app.status.contains(" · Log"));
             assert_eq!(app.editor().revision(), revision);
@@ -2730,12 +2981,20 @@ mod tests {
             assert_eq!(value(&app, scene, call), 1047.13);
             precision_key(&mut app, KeyCode::Left, KeyModifiers::NONE);
             assert_eq!(value(&app, scene, call), 1000.0);
+            precision_key(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+            assert_eq!(value(&app, scene, call), 1047.13, "l is Right");
+            precision_key(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
+            assert_eq!(value(&app, scene, call), 1000.0, "h is Left");
             mouse(&mut app, MouseEventKind::ScrollUp, left, area.y + 3);
             assert_eq!(value(&app, scene, call), 1047.13);
             precision_key(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
             assert_eq!(value(&app, scene, call), 1047.14);
             precision_key(&mut app, KeyCode::Left, KeyModifiers::SHIFT);
             assert_eq!(value(&app, scene, call), 1047.13);
+            precision_key(&mut app, KeyCode::Char('L'), KeyModifiers::SHIFT);
+            assert_eq!(value(&app, scene, call), 1047.14, "L is one step");
+            precision_key(&mut app, KeyCode::Char('H'), KeyModifiers::SHIFT);
+            assert_eq!(value(&app, scene, call), 1047.13, "H is one step");
             precision_key(&mut app, KeyCode::Home, KeyModifiers::NONE);
             assert_eq!(value(&app, scene, call), 100.0);
             precision_key(&mut app, KeyCode::End, KeyModifiers::NONE);
@@ -2841,7 +3100,7 @@ mod tests {
                 app.open_precision_slider(scene, call);
                 let before = app.editor().source();
                 let preference = app.prefs.frequency_slider_log;
-                precision_key(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+                precision_key(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
                 assert!(app.ui_settings.frequency_slider_log);
                 assert_eq!(app.prefs.frequency_slider_log, preference);
                 assert_eq!(app.editor().source(), before);
@@ -3195,6 +3454,134 @@ mod tests {
             }
         }
 
+        /// In Vim's Normal, h and l step an armed slider as ← and → do, and
+        /// H and L as ⇧← and ⇧→. In Insert they are typed.
+        #[test]
+        fn h_and_l_step_an_armed_slider_in_vim_normal() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, scene, call) = slider_app(directory.path());
+            app.ui_settings.editor_keybindings = crate::editor::EditorKeybindings::Vim;
+            app.sync_editor_keybindings();
+            app.editor_mut()
+                .set_selection(Selection::caret(ByteOffset(call)))
+                .expect("caret on slider");
+            press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            assert_eq!(app.armed_slider, Some((scene, call)));
+            assert!(
+                app.footer_status().contains(
+                    "h/l adjust · H/L 0.0001 · k/j other sliders · Enter opens popup · Esc lets go"
+                ),
+                "{}",
+                app.footer_status()
+            );
+            let caret = app.editor().primary_selection().head.0;
+            let start = value(&app, scene, call);
+
+            press(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+            let notch = value(&app, scene, call);
+            assert!(notch > start, "l stepped the slider");
+            press(&mut app, KeyCode::Char('h'), KeyModifiers::NONE);
+            assert_value(&app, scene, call, start);
+            press(&mut app, KeyCode::Char('L'), KeyModifiers::SHIFT);
+            assert_value(&app, scene, call, start + 0.0001);
+            assert_eq!(app.editor().primary_selection().head.0, caret);
+
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(app.armed_slider, None);
+            press(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+            assert!(app.editor().vim_is_insert(), "i enters Insert once let go");
+            let source = app.editor().source();
+            press(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+            assert_eq!(
+                app.editor().source().matches('l').count(),
+                source.matches('l').count() + 1,
+                "Insert types the l"
+            );
+        }
+
+        /// While a slider is armed in Vim's Normal, no motion runs under
+        /// it, and j/k, like ↓/↑, arm the next or previous slider.
+        #[test]
+        fn an_armed_slider_keeps_vim_motions_and_walks_to_its_neighbours() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, scene, first) = slider_app_with_source(
+                directory.path(),
+                "$: s(\"bd\").gain(slider(0.5, 0, 1, 0.01))\n  .lpf(slider(800, 100, 4000, 1))\n",
+            );
+            let second = app
+                .editor()
+                .source()
+                .rfind("slider(")
+                .expect("second slider");
+            app.ui_settings.editor_keybindings = crate::editor::EditorKeybindings::Vim;
+            app.sync_editor_keybindings();
+            app.editor_mut()
+                .set_selection(Selection::caret(ByteOffset(first)))
+                .expect("caret on slider");
+            press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            let caret = app.editor().primary_selection().head.0;
+            for motion in ['w', 'e', 'b', '0', 'x'] {
+                press(&mut app, KeyCode::Char(motion), KeyModifiers::NONE);
+            }
+            assert_eq!(app.editor().primary_selection().head.0, caret);
+            assert_eq!(app.armed_slider, Some((scene, first)));
+
+            press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+            assert_eq!(app.armed_slider, Some((scene, second)));
+            assert_eq!(app.editor().primary_selection().head.0, second);
+            press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+            assert_eq!(
+                app.armed_slider,
+                Some((scene, first)),
+                "j wraps to the first"
+            );
+            press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+            assert_eq!(
+                app.armed_slider,
+                Some((scene, second)),
+                "↑ wraps to the last"
+            );
+        }
+
+        /// A held key steps further the longer it is held; a tap after a
+        /// pause is one notch again.
+        #[test]
+        fn a_held_key_accelerates_a_slider() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, scene, call) = slider_app_with_source(
+                directory.path(),
+                "$: s(\"bd\").lpf(slider(100, 0, 10000, 1))\n",
+            );
+            app.armed_slider = Some((scene, call));
+            let mut steps = Vec::new();
+            for _ in 0..15 {
+                let before = value(&app, scene, call);
+                press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+                steps.push(value(&app, scene, call) - before);
+            }
+            assert_eq!(steps[14], steps[0] * 8.0, "{steps:?}");
+            app.slider_key_run = None;
+            let before = value(&app, scene, call);
+            press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+            assert_eq!(value(&app, scene, call) - before, steps[0]);
+        }
+
+        /// The pill covers the `slider` name; its bracket stays on screen
+        /// right after it, to match the closing one.
+        #[test]
+        fn the_pill_leaves_the_opening_bracket_visible() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, scene, call) = slider_app(directory.path());
+            let (x, width, row) = lay_out(&mut app, scene, call);
+            let bracket = app.panes[0]
+                .last_map
+                .as_ref()
+                .unwrap()
+                .cell_for_offset(ByteOffset(call + "slider".len()))
+                .expect("the bracket is text");
+            assert_eq!((bracket.x, bracket.y), (x + width, row));
+        }
+
         /// Typing into the score lets a clicked slider go in Vim's Insert,
         /// as it does outside Vim, so the arrows move the caret again. The
         /// slider once stayed armed through the typing.
@@ -3330,6 +3717,127 @@ mod tests {
                 moved.replacen("// two\n", "", 1),
                 "D took the selected line and kept the slider's"
             );
+        }
+
+        /// Reloading from disk, replacing a range, or holding a stale offset
+        /// disarms the slider without swallowing Enter or the first arrow.
+        #[test]
+        fn external_reload_and_replace_disarm_the_slider() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, scene, call) = slider_app(directory.path());
+            let chip = app.live_chip_at(scene, call).expect("slider");
+            press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            assert_eq!(app.armed_slider, Some((scene, call)));
+
+            app.replace_range_in_scene(scene, chip.call, "0.5");
+            assert_eq!(app.armed_slider, None);
+            let before = app.editor().source();
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.editor().source().len(), before.len() + 1);
+
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, scene, call) = slider_app(directory.path());
+            press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            let updated = format!("// ext\n{}", app.editor().source());
+            app.scenes
+                .get_mut(scene)
+                .expect("scene")
+                .adopt_source(&updated);
+            app.note_external_change(scene, Instant::now());
+            assert_eq!(app.armed_slider, None);
+            app.editor_mut()
+                .set_selection(crate::editor::Selection::caret(ByteOffset(0)))
+                .expect("caret at start");
+            press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+            assert_eq!(app.editor().primary_selection().head.0, 1);
+
+            app.armed_slider = Some((scene, call + 10_000));
+            let before = app.editor().source();
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.armed_slider, None);
+            assert_eq!(app.editor().source().len(), before.len() + 1);
+
+            app.armed_slider = Some((scene, call + 10_000));
+            app.open_precision_slider(scene, call + 10_000);
+            assert_eq!(app.armed_slider, None);
+            assert!(app.slider_precision.is_none());
+        }
+
+        /// Changing an earlier slider's text length keeps a later armed slider
+        /// locked onto its call so arrows still step it.
+        #[test]
+        fn earlier_slider_length_change_keeps_later_slider_armed() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let source = "$: s(\"bd\").gain(slider(0.9, 0, 1, 0.1))\n\
+                          $: s(\"hh\").lpf(slider(800, 100, 4000, 1))\n";
+            let (mut app, scene, first) = slider_app_with_source(directory.path(), source);
+            let second_before = source.rfind("slider(").expect("second slider");
+            app.armed_slider = Some((scene, second_before));
+
+            let chip = app.live_chip_at(scene, first).expect("first slider");
+            app.set_slider(scene, &chip, 1.0);
+            let second_after = app
+                .editor()
+                .source()
+                .rfind("slider(")
+                .expect("shifted second slider");
+            assert_eq!(app.armed_slider, Some((scene, second_after)));
+            press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+            assert!(!app.editor().source().contains("slider(800"));
+        }
+
+        /// Menus, help, find, piano mode, quick actions, and strip modes block
+        /// arming behind them, and modal editor modes disarm an armed slider.
+        #[test]
+        fn overlays_and_strip_modes_block_arming() {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (mut app, scene, call) = slider_app(directory.path());
+
+            press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            assert_eq!(app.armed_slider, Some((scene, call)));
+            app.toggle_piano_mode();
+            assert_eq!(app.armed_slider, None);
+            assert!(app.slider_to_arm().is_none());
+            press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            assert_eq!(app.armed_slider, None);
+            app.toggle_piano_mode();
+
+            press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            app.open_smart_action();
+            assert!(app.smart_action.is_some());
+            assert_eq!(app.armed_slider, None);
+            assert!(app.slider_to_arm().is_none());
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(app.armed_slider, None);
+
+            press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            app.begin_rename();
+            assert_eq!(app.armed_slider, None);
+            assert!(app.slider_to_arm().is_none());
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(app.armed_slider, None);
+
+            app.strip_mode = SceneStripMode::Learning;
+            assert!(app.slider_to_arm().is_none());
+            app.strip_mode = SceneStripMode::Idle;
+
+            press(&mut app, KeyCode::F(1), KeyModifiers::NONE);
+            assert!(app.menu.is_some());
+            assert!(app.slider_to_arm().is_none());
+            press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            assert_eq!(app.armed_slider, None);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+            app.open_find();
+            assert!(app.editor().find_open());
+            assert!(app.slider_to_arm().is_none());
+            app.editor_mut().find_cancel();
+
+            press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.slider_precision.is_some());
+            assert!(app.slider_to_arm().is_none());
+            assert_eq!(app.armed_slider, Some((scene, call)));
         }
     }
 }

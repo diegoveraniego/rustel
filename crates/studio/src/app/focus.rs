@@ -372,6 +372,7 @@ impl App {
         if self.theme_editor_sheet_visible() && self.focus != Focus::Panel(PanelKind::ThemeEditor) {
             self.focus = Focus::Panel(PanelKind::ThemeEditor);
         }
+        self.disarm_slider_if_stale();
         #[cfg(feature = "hydra")]
         self.sync_settings_webcam_preview();
     }

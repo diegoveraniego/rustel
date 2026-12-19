@@ -1458,15 +1458,7 @@ impl App {
                             self.keybinds
                                 .binding(action)
                                 .map(|binding| binding.hint())
-                                .or_else(|| {
-                                    action.panel_letter().map(|letter| {
-                                        super::super::keybinds::shortcut_label(&format!(
-                                            "Alt+{}",
-                                            letter.to_ascii_uppercase()
-                                        ))
-                                        .into_owned()
-                                    })
-                                })
+                                .or_else(|| action.alt_key_hint())
                                 .unwrap_or_default(),
                             false,
                         ),

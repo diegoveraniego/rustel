@@ -248,6 +248,7 @@ impl App {
             self.focused = 0;
         }
         self.panes[self.focused].scene = fallback;
+        self.disarm_slider_if_stale();
         self.invalidate_maps();
     }
 

@@ -154,8 +154,8 @@ impl PanelKind {
 /// A live slider control, as the text renderer draws it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SliderChip {
-    /// The cover the pill is drawn over: `slider(` alone, keyword to the
-    /// opening bracket. The numbers after it stay text.
+    /// The cover the pill is drawn over: the `slider` name alone. The
+    /// bracket and the numbers after it stay text.
     pub from: usize,
     pub to: usize,
     /// Where the value sits between its bounds, 0..=1.

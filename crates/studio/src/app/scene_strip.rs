@@ -269,6 +269,7 @@ impl App {
             return;
         }
         let name = self.scenes.current().name();
+        self.disarm_slider();
         self.strip_mode = SceneStripMode::Renaming(name);
         self.rename_untouched = true;
         self.status = "renaming - type the new name, Enter keeps it, Esc cancels".into();

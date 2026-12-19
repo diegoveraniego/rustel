@@ -312,7 +312,7 @@ fn mapping_prefixes_preserve_insert_text_and_native_shortcuts() {
 
 /// A reload notice can repeat the last one. Clear it first, so the wait
 /// below sees the notice for this write, not the one before it.
-fn write_vimrc_reload(studio: &mut Hermetic, path: &std::path::Path, text: &str) {
+pub(super) fn write_vimrc_reload(studio: &mut Hermetic, path: &std::path::Path, text: &str) {
     studio.clear_status();
     std::fs::write(path, text).expect("mapping file");
     studio.pump_until(Duration::from_secs(5), "Vim mappings reloaded", |studio| {

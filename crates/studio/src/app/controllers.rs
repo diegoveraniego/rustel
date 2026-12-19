@@ -65,6 +65,7 @@ impl App {
             self.dirty_frame = true;
             return;
         }
+        self.disarm_slider();
         self.strip_mode = SceneStripMode::Learning;
         self.status = format!(
             "learning - hit the pad that should launch {:?} (Esc cancels)",

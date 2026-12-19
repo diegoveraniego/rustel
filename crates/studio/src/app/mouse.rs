@@ -605,6 +605,14 @@ impl App {
             // The release can contain the last motion (or be the
             // only report after a quick click-and-drag).
             self.drag_slider(scene, call_from, track, x);
+            // A release that moved nothing leaves the drag's mouse hint up;
+            // an armed slider goes back to naming its keys.
+            if self.armed_slider == Some((scene, call_from))
+                && let Some(chip) = self.live_chip_at(scene, call_from)
+            {
+                self.status = self.slider_hint(chip.span.value, chip.span.step, chip.travel);
+                self.dirty_frame = true;
+            }
             self.follow_pointer_shape(x, y);
             return true;
         }

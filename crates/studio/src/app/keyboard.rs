@@ -1074,7 +1074,8 @@ impl App {
             && alt
             && !primary
             && self.focus == Focus::Editor
-            && self.open_precision_slider_at_caret()
+            && !self.keybinds.overridden(BindAction::ArmSlider)
+            && self.arm_slider_at_caret()
         {
             return Ok(true);
         }
@@ -1167,10 +1168,12 @@ impl App {
             return Ok(true);
         }
         // Alt+Enter and Alt+. are the browser spellings of update and stop.
-        // Alt+Enter on a live slider keeps opening its precision control:
-        // the caret on a fader is asking for the fader.
+        // Alt+Enter arms a live slider when the editor can take one; otherwise
+        // it keeps evaluating the score.
         if let Some(action) = self.keybinds.browser_spelling(key)
-            && !(action == BindAction::Evaluate && self.caret_on_live_slider())
+            && !(action == BindAction::Evaluate
+                && self.slider_to_arm().is_some()
+                && !self.keybinds.overridden(BindAction::ArmSlider))
             && self.dispatch_bind_action(action, false)?
         {
             return Ok(true);

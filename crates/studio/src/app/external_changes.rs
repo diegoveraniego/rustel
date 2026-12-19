@@ -288,7 +288,7 @@ impl App {
     }
 
     /// What an edit made outside the studio owes the studio.
-    fn note_external_change(&mut self, scene_id: SceneId, now: Instant) {
+    pub(super) fn note_external_change(&mut self, scene_id: SceneId, now: Instant) {
         self.last_edit_at = now;
         self.lint_pending = true;
         // The pause that was owed belonged to text this reload replaced.
@@ -297,6 +297,7 @@ impl App {
         self.readiness_due = Some((scene_id, now + super::readiness::READINESS_SETTLE));
         self.marks_muted = Some(scene_id);
         self.invalidate_maps();
+        self.disarm_slider_for_scene(scene_id);
         // The sounding score's inline painters keep their rows: the edit
         // above moved their anchors with it.
         if Some(scene_id) == self.audible_scene

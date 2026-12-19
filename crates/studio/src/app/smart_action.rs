@@ -876,6 +876,7 @@ impl App {
             _ => "quick action: Enter chooses \u{b7} Esc closes".into(),
         };
         self.dismiss_dialogs(None);
+        self.disarm_slider();
         self.smart_action = Some(SmartAction {
             scene,
             target,

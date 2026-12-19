@@ -1700,6 +1700,7 @@ impl App {
             }
         }
         self.invalidate_maps();
+        self.disarm_slider_for_scene(id);
         self.rebuild_slider_spans();
         self.lint_pending = true;
         self.submit_lint();

@@ -160,16 +160,17 @@ impl App {
         let Some(chip) = self
             .live_chips(scene_id)
             .into_iter()
-            .find(|chip| caret > chip.call.start && caret < chip.span.from)
+            .find(|chip| caret > chip.call.start && caret < chip.cover_end())
         else {
             return;
         };
+        let end = chip.cover_end();
         let target = if previous <= chip.call.start {
-            chip.span.from
-        } else if previous >= chip.span.from || caret - chip.call.start <= chip.span.from - caret {
+            end
+        } else if previous >= end || caret - chip.call.start <= end - caret {
             chip.call.start
         } else {
-            chip.span.from
+            end
         };
         let _ = self
             .scenes
@@ -208,6 +209,7 @@ impl App {
         self.readiness_due = Some((scene_id, self.last_edit_at + READINESS_SETTLE));
         self.marks_muted = Some(scene_id);
         self.invalidate_maps();
+        self.disarm_slider_for_scene(scene_id);
         // A widget whose call was just deleted or commented out gives
         // its rows back at once, and an undo that brings the call back
         // gets them back too.
@@ -766,8 +768,8 @@ mod tests {
                 .source()
                 .find("slider(")
                 .unwrap();
-            // The pill covers `slider(` alone; the numbers stay text.
-            let end = call + "slider(".len();
+            // The pill covers `slider` alone; the bracket stays text.
+            let end = call + "slider".len();
 
             // Stand just before the call and step Right: the caret lands after
             // the whole block, not one byte into it.
