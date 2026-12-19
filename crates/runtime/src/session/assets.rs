@@ -8,7 +8,7 @@ impl Session {
     /// loud-once sample failure channel; this only returns an error when the
     /// compiled manifest metadata or loader construction itself is invalid.
     pub fn enable_default_samples(&mut self) -> Result<(), RuntimeError> {
-        self.default_samples_on_demand = false;
+        self.default_samples_on_demand = DefaultSamplesOnDemand::Off;
         if self.samples.is_none() {
             let library = crate::samples::SampleLibrary::load_default_async_for_session()
                 .map_err(RuntimeError::Message)?;
@@ -38,7 +38,15 @@ impl Session {
     /// manifest loader unless the rendered onsets actually request a sample.
     pub fn enable_default_samples_on_demand(&mut self) {
         if self.samples.is_none() {
-            self.default_samples_on_demand = true;
+            self.default_samples_on_demand = DefaultSamplesOnDemand::Sounds;
+        }
+    }
+
+    /// Arm the default sample library for a command that plays no sample:
+    /// it starts only for a score that asks a sample's duration.
+    pub fn enable_default_samples_for_durations(&mut self) {
+        if self.samples.is_none() {
+            self.default_samples_on_demand = DefaultSamplesOnDemand::Durations;
         }
     }
 
@@ -445,7 +453,10 @@ impl Session {
     /// would after it, so each command reads the same durations. Without a
     /// library the lookup knows only the bundled `bd`.
     pub(super) fn ensure_sample_library_for_durations(&mut self, source: &str) {
-        if self.default_samples_on_demand && self.samples.is_none() && source.contains("getDur") {
+        if self.default_samples_on_demand != DefaultSamplesOnDemand::Off
+            && self.samples.is_none()
+            && source.contains("getDur")
+        {
             self.start_default_samples_on_demand();
         }
     }
@@ -453,7 +464,9 @@ impl Session {
     /// Lazily attach an empty sample library when a score calls
     /// `loadSoundfont(...)` on a session that has not enabled default samples.
     pub(super) fn ensure_sample_library_for_soundfont(&mut self) {
-        if self.default_samples_on_demand && self.samples.is_none() {
+        if self.default_samples_on_demand == DefaultSamplesOnDemand::Sounds
+            && self.samples.is_none()
+        {
             self.start_default_samples_on_demand();
             return;
         }

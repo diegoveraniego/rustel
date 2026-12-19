@@ -948,6 +948,8 @@ fn run_command(
                 session_config(dispatch).with_cps(cps),
                 &input.sample_access,
             )?)?;
+            // A trace plays no sample, but a getDuration call reads one.
+            session.enable_default_samples_for_durations();
             let live_output = LiveOutput::new(verbosity, false, json_asked());
             if watch {
                 session.set_direct_diagnostic_logging(live_output.structured());
@@ -1123,9 +1125,11 @@ fn run_command(
             )?)?;
             let _watcher = watch_for_interrupt(session.transport());
             // Armed before the score runs, so a getDuration call starts the
-            // library as a sound does.
+            // library as a sound does. A MIDI file plays no sample.
             if midi_options.is_none() {
                 session.enable_default_samples_on_demand();
+            } else {
+                session.enable_default_samples_for_durations();
             }
             if let Some(path) = &prebake {
                 let source = read_bounded_file(path, "prebake")?;

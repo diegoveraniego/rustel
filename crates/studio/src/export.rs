@@ -1032,6 +1032,9 @@ fn render(
                 .samples
                 .adopt(library, &session.config().score_sample_access);
         }
+    } else {
+        // A MIDI file plays no sample, but a getDuration call reads one.
+        session.enable_default_samples_for_durations();
     }
     if !shared {
         // What play runs, the bounce runs: the two setups first, so a score can

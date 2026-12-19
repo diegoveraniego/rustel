@@ -1087,7 +1087,7 @@ impl Session {
     /// Start the default sample library when deferred on-demand loading is
     /// armed and at least one onset needs host sample/IR/plugin resolution.
     fn ensure_default_samples_for_onsets(&mut self, onsets: &[OnsetEventJson]) {
-        if self.default_samples_on_demand
+        if self.default_samples_on_demand == DefaultSamplesOnDemand::Sounds
             && self.samples.is_none()
             && crate::render::onsets_need_sample_library(
                 onsets,

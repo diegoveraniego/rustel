@@ -142,6 +142,8 @@ pub(crate) fn run_bench(
     rustel_runtime::forget_mini_literals();
 
     let mut session = Session::with_config(config)?;
+    // The measured score reads a sample's duration as a render reads it.
+    session.enable_default_samples_for_durations();
     let _watcher = watch_for_interrupt(session.transport());
 
     let eval_timed = measure_seam(|| {

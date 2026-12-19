@@ -918,6 +918,19 @@ enum PendingHydra {
     Ready(Box<rustel_jsruntime::HydraCandidate>),
 }
 
+/// What starts a session's default sample library while it waits for its
+/// first use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DefaultSamplesOnDemand {
+    /// Nothing: the library starts only when a host enables it.
+    #[default]
+    Off,
+    /// A score that asks a sample's duration, as `getDuration` does.
+    Durations,
+    /// That, a soundfont, and the first onset that needs a sample.
+    Sounds,
+}
+
 /// One-process headless runtime: one QuickJS heap, one scheduler transport.
 pub struct Session {
     js: JsRuntime,
@@ -1218,9 +1231,8 @@ pub struct Session {
     /// The default sample banks. `None` until enabled;
     /// resolution then falls back to the bundled `bd` alone.
     samples: Option<std::sync::Arc<crate::samples::SampleLibrary>>,
-    /// When set, offline renders start the default sample library lazily on the
-    /// first score whose onsets actually reference a sample, soundfont, or IR.
-    default_samples_on_demand: bool,
+    /// What starts the default sample library while it waits for its first use.
+    default_samples_on_demand: DefaultSamplesOnDemand,
     /// The orchestra store of this session, made at the first use: a score
     /// with no orchestra pays for none.
     csound: OnceCell<crate::csound::State>,
@@ -1489,7 +1501,7 @@ impl Session {
             last_path: EvaluateSource::Pattern,
             last_play_iterations: 0,
             samples: None,
-            default_samples_on_demand: false,
+            default_samples_on_demand: DefaultSamplesOnDemand::Off,
             csound: OnceCell::new(),
             websocket_hub: None,
             import_sources: std::collections::BTreeMap::new(),
