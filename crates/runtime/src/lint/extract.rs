@@ -428,8 +428,9 @@ pub struct NamedSound {
 }
 
 /// Whether the pattern `literal` builds sends its notes to an instrument
-/// outside this engine's sounds. `.osc()` sends `s` to SuperDirt verbatim,
-/// so `superzow` is the point of an example, not a slip. A Csound
+/// outside this engine's sounds. `.osc()`, `.oscport()` and `.superdirt()`
+/// send `s` to SuperDirt verbatim, so `superzow` is the point of an
+/// example, not a slip. A Csound
 /// instrument reads `s` its own way (Meta reads `pad`, `bow`, `organ`), and
 /// a `.vsti()` plays the note with the engine's own sound silent. Only the
 /// links of the literal's own chain count, as for its bank: a sibling in a
@@ -442,7 +443,7 @@ pub(crate) fn plays_elsewhere(code: &str, literal: &Literal) -> bool {
         .any(|link| {
             matches!(
                 &code[link.name.clone()],
-                "osc" | "csound" | "csoundm" | "vsti" | "scsynth"
+                "osc" | "oscport" | "superdirt" | "csound" | "csoundm" | "vsti" | "scsynth"
             )
         })
 }

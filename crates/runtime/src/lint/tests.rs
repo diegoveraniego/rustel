@@ -2330,6 +2330,8 @@ fn live_sound_names_read_only_what_plays() {
     );
     assert!(names("s(\"bd\").bank(kit)").is_empty());
     assert!(names("s(\"superzow\").osc()").is_empty());
+    assert!(names("s(\"superzow\").superdirt()").is_empty());
+    assert!(names("s(\"superzow\").oscport(57120)").is_empty());
     assert!(names("s(\"superzow\")\n  // to SuperDirt\n  .osc()").is_empty());
     assert!(names("note(\"c3 e3\").s(\"in:1\")").is_empty());
 
