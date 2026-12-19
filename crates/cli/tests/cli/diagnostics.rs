@@ -78,6 +78,25 @@ fn doc_preserves_score_names_and_resolves_exact_graph_names() {
     }
 }
 
+#[cfg(all(feature = "studio", feature = "supercollider"))]
+#[test]
+fn doc_supercollider_names_show_their_supercollider_entry() {
+    for name in ["Pbind", "SinOsc", "Saw"] {
+        let output = run(&["doc", name, "--json"]);
+        assert!(output.status.success(), "{output:?}");
+        let entry: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+        assert_eq!(entry["name"], name);
+        assert!(
+            entry["tags"]
+                .as_array()
+                .expect("the field is an array")
+                .iter()
+                .any(|tag| tag == "supercollider"),
+            "{entry}"
+        );
+    }
+}
+
 #[cfg(all(feature = "studio", feature = "hydra"))]
 #[test]
 fn doc_hydra_names_show_their_hydra_entry() {

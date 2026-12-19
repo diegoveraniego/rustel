@@ -1402,6 +1402,14 @@ pub(crate) fn resolve_doc_entry<'a>(
     name: &str,
 ) -> Option<&'a rustel_studio::reference::Entry> {
     use rustel_studio::reference::ReferenceScope;
+    // SuperCollider names keep their case, so `Saw` is the UGen, not `saw`.
+    #[cfg(feature = "supercollider")]
+    if let Some(entry) = reference
+        .lookup_in(name, ReferenceScope::SuperCollider)
+        .and_then(|index| reference.entry(index))
+    {
+        return Some(entry);
+    }
     let resolved = reference.resolve(name);
     if let Some(entry) = resolved
         .filter(|&index| {
