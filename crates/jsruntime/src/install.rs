@@ -33,6 +33,7 @@ mod unsupported;
 mod websocket;
 
 mod foundation;
+pub use foundation::hap_method_names;
 mod generators;
 mod pattern_bindings;
 

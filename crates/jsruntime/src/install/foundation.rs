@@ -3,6 +3,7 @@ use super::*;
 mod lists;
 mod stepwise;
 mod values;
+pub use values::hap_method_names;
 
 pub(super) struct SemanticSurface<'js> {
     pub(super) globals: rquickjs::Object<'js>,

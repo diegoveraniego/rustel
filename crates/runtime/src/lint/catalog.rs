@@ -509,6 +509,9 @@ pub(super) fn unknown_calls(
 /// valid; `filterValues(x => x.log())` calls a pattern method on a value.
 const VALUE_CALLBACKS: &[&str] = &["filterValues", "filterHaps", "fmap", "withValue", "withHap"];
 
+/// The callbacks of [`VALUE_CALLBACKS`] whose argument is the hap itself.
+const HAP_CALLBACKS: &[&str] = &["filterHaps", "withHap"];
+
 /// The identifier after `index`, skipping whitespace. It may not start with
 /// a digit.
 fn ident_at(code: &str, index: usize) -> Option<(usize, usize)> {
@@ -551,7 +554,15 @@ pub(super) fn pattern_methods_on_value_callbacks(
         let Some((param, body)) = value_callback_param_and_body(&code, open, close) else {
             continue;
         };
-        scan_param_pattern_methods(&code, &param, body, methods, name, &mut found);
+        let mut calls = Vec::new();
+        scan_param_pattern_methods(&code, &param, body, methods, name, &mut calls);
+        // A hap callback may call the methods a hap has, such as `withContext`.
+        if HAP_CALLBACKS.contains(&name) {
+            calls.retain(|(start, end, ..)| {
+                !rustel_jsruntime::hap_method_names().any(|hap| hap == &code[*start..*end])
+            });
+        }
+        found.append(&mut calls);
         index = close.saturating_add(1);
     }
     found

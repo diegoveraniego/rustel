@@ -952,6 +952,13 @@ $: keys(".5").filterValues(x => x.log()).s("hh:4")"#;
         "{:?}",
         check("$: s(\"bd\").log()")
     );
+    // A hap callback may call what a hap has.
+    for source in [
+        "$: s(\"bd\").withHap(h => h.withContext(c => ({ ...c, ok: 1 })))",
+        "$: s(\"bd\").filterHaps(h => h.setContext(h.context))",
+    ] {
+        assert!(check(source).is_empty(), "{source}: {:?}", check(source));
+    }
 }
 
 /// A multi-byte character in a value callback's parameter must not make

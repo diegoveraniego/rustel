@@ -53,6 +53,35 @@ enum SpanMethod {
     Show,
 }
 
+/// The methods of a `Hap`, with their arity.
+const HAP_METHODS: [(&str, usize, HapMethod); 20] = [
+    ("isActive", 1, HapMethod::IsActive),
+    ("isInPast", 1, HapMethod::IsInPast),
+    ("isInNearPast", 2, HapMethod::IsInNearPast),
+    ("isInFuture", 1, HapMethod::IsInFuture),
+    ("isInNearFuture", 2, HapMethod::IsInNearFuture),
+    ("isWithinTime", 2, HapMethod::IsWithinTime),
+    ("wholeOrPart", 0, HapMethod::WholeOrPart),
+    ("withSpan", 1, HapMethod::WithSpan),
+    ("withValue", 1, HapMethod::WithValue),
+    ("hasOnset", 0, HapMethod::HasOnset),
+    ("hasTag", 1, HapMethod::HasTag),
+    ("resolveState", 1, HapMethod::ResolveState),
+    ("spanEquals", 1, HapMethod::SpanEquals),
+    ("equals", 1, HapMethod::Equals),
+    ("show", 0, HapMethod::Show),
+    ("showWhole", 0, HapMethod::ShowWhole),
+    ("combineContext", 1, HapMethod::CombineContext),
+    ("setContext", 1, HapMethod::SetContext),
+    ("withContext", 1, HapMethod::WithContext),
+    ("ensureObjectValue", 0, HapMethod::EnsureObjectValue),
+];
+
+/// The names of the methods a `Hap` has, as a callback on haps can call them.
+pub fn hap_method_names() -> impl Iterator<Item = &'static str> {
+    HAP_METHODS.iter().map(|(name, _, _)| *name)
+}
+
 #[derive(Clone, Copy)]
 enum HapMethod {
     Duration,
@@ -1045,28 +1074,7 @@ fn install_classes<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     ctx.globals().set(TIME_SPAN, span)?;
 
     let hap_proto = rquickjs::Object::new(ctx.clone())?;
-    for (name, length, kind) in [
-        ("isActive", 1, HapMethod::IsActive),
-        ("isInPast", 1, HapMethod::IsInPast),
-        ("isInNearPast", 2, HapMethod::IsInNearPast),
-        ("isInFuture", 1, HapMethod::IsInFuture),
-        ("isInNearFuture", 2, HapMethod::IsInNearFuture),
-        ("isWithinTime", 2, HapMethod::IsWithinTime),
-        ("wholeOrPart", 0, HapMethod::WholeOrPart),
-        ("withSpan", 1, HapMethod::WithSpan),
-        ("withValue", 1, HapMethod::WithValue),
-        ("hasOnset", 0, HapMethod::HasOnset),
-        ("hasTag", 1, HapMethod::HasTag),
-        ("resolveState", 1, HapMethod::ResolveState),
-        ("spanEquals", 1, HapMethod::SpanEquals),
-        ("equals", 1, HapMethod::Equals),
-        ("show", 0, HapMethod::Show),
-        ("showWhole", 0, HapMethod::ShowWhole),
-        ("combineContext", 1, HapMethod::CombineContext),
-        ("setContext", 1, HapMethod::SetContext),
-        ("withContext", 1, HapMethod::WithContext),
-        ("ensureObjectValue", 0, HapMethod::EnsureObjectValue),
-    ] {
+    for (name, length, kind) in HAP_METHODS {
         let function = Function::new(ctx.clone(), move |ctx, this, args| {
             hap_method(kind, ctx, this, args)
         })?;
