@@ -648,7 +648,7 @@ fn run_command(
             json,
         } => {
             let source = read_source(&input)?;
-            let mut session = Session::with_config(with_sample_access(
+            let mut session = Session::with_config(with_offline_access(
                 session_config(dispatch),
                 &input.sample_access,
             )?)?;
@@ -870,7 +870,7 @@ fn run_command(
             end,
             json,
         } => {
-            let mut session = Session::with_config(with_sample_access(
+            let mut session = Session::with_config(with_offline_access(
                 session_config(dispatch),
                 &input.sample_access,
             )?)?;
@@ -1117,7 +1117,7 @@ fn run_command(
                 (None, Some(text)) => parse_render_length(text)?,
                 (None, None) => RenderLength::Cycles(DEFAULT_RENDER_CYCLES),
             };
-            let mut session = Session::with_config(with_sample_access(
+            let mut session = Session::with_config(with_offline_access(
                 session_config(dispatch)
                     .with_cps(cps)
                     .with_sample_rate(sample_rate),
@@ -1290,7 +1290,7 @@ fn run_command(
             json,
         } => bench::run_bench(dispatch, &input, &begin, &end, iterations, json),
         Command::Validate { input, json } => {
-            let mut session = Session::with_config(with_sample_access(
+            let mut session = Session::with_config(with_offline_access(
                 session_config(dispatch),
                 &input.sample_access,
             )?)?;

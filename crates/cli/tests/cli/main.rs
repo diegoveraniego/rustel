@@ -5948,6 +5948,38 @@ fn a_refused_inline_samples_map_fails_the_check() {
     }
 }
 
+/// A command that reads or bounces a score opens no WebSocket, even with
+/// the address allowed.
+#[test]
+fn an_offline_command_opens_no_websocket() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let address = format!("ws://{}", listener.local_addr().expect("address"));
+    let score = format!(
+        "const s0 = websocket('{address}')\n$: note('c3').s('sine').lpf(s0.fmap(m => m.f ?? 600))"
+    );
+    let wav = scratch("offline-websocket.wav");
+    let wav = wav.to_str().expect("utf-8 path");
+    for command in [
+        &["check", "-e", &score][..],
+        &["query", "-e", &score][..],
+        &["export", "-e", &score, "-o", wav, "--cycles", "1"][..],
+    ] {
+        let mut arguments = command.to_vec();
+        arguments.extend(["--allow-websocket", &address]);
+        let out = run(&arguments);
+        assert!(
+            out.status.success(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    listener.set_nonblocking(true).expect("nonblocking");
+    assert!(
+        listener.accept().is_err(),
+        "an offline command connected to {address}"
+    );
+}
+
 // -- query: refusing a score that does not evaluate ---------------------
 
 /// `query` does not fall back to the mini parser when the JavaScript fails.

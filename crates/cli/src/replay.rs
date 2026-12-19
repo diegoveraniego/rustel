@@ -177,7 +177,7 @@ pub(super) fn run_replay(
     // An export renders the plan's timeline offline in one pass, with no
     // audio device; see [`ReplayPlan::export_timeline`].
     if let Some(export) = &export {
-        let mut session = Session::with_config(with_sample_access(
+        let mut session = Session::with_config(with_offline_access(
             session_config(dispatch)
                 .with_cps(script.baseline_cps.unwrap_or(SessionConfig::default().cps)),
             &sample_access,

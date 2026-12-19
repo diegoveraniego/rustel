@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::{
     EVALUATION_CANCELLED, SourceInput, evaluate_source, json_err, parse_fraction, read_source,
-    session_config, style, watch_for_interrupt, with_sample_access,
+    session_config, style, watch_for_interrupt, with_offline_access,
 };
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -131,7 +131,7 @@ pub(crate) fn run_bench(
     let source = read_source(input)?;
     let begin = parse_fraction(begin)?;
     let end = parse_fraction(end)?;
-    let config = with_sample_access(session_config(dispatch), &input.sample_access)?;
+    let config = with_offline_access(session_config(dispatch), &input.sample_access)?;
 
     // Warm process-wide static registries with one native throwaway session so
     // the measured eval reflects the score itself rather than one-time tables.

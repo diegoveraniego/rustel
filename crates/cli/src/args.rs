@@ -1106,6 +1106,16 @@ pub(crate) struct SampleAccessArgs {
     pub(crate) websocket_addresses: Vec<String>,
 }
 
+/// [`with_sample_access`] for a command that reads or bounces a score with
+/// no live input: as an offline bounce, it opens no WebSocket.
+pub(crate) fn with_offline_access(
+    config: SessionConfig,
+    args: &SampleAccessArgs,
+) -> Result<SessionConfig, RuntimeError> {
+    Ok(with_sample_access(config, args)?
+        .with_score_websocket_access(rustel_runtime::ScoreWebSocketAccess::denied()))
+}
+
 pub(crate) fn with_sample_access(
     mut config: SessionConfig,
     args: &SampleAccessArgs,
