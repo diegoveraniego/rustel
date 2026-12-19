@@ -227,8 +227,9 @@ pub(crate) struct MusicianArgs {
     /// Tempo and phase follow the session's grid, and play and stop travel
     /// both ways with whatever else speaks the protocol. Nothing starts
     /// playback by itself: a session that is playing is followed, not
-    /// obeyed. Not kept between runs, in the studio as here.
-    #[arg(long, help_heading = "Playing")]
+    /// obeyed. Not kept between runs, in the studio as here. Not with
+    /// `--midi-clock-in`, as one clock at a time drives the tempo.
+    #[arg(long, help_heading = "Playing", conflicts_with = "midi_clock_in")]
     pub(crate) link: bool,
     /// The audio input to open for `s("in")`: a device name, or a distinctive
     /// substring of one. `rustel devices` lists the inputs with their channel

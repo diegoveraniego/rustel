@@ -2119,6 +2119,25 @@ fn live_watch_requires_a_rereadable_file_and_has_no_finite_duration() {
 }
 
 #[test]
+fn play_refuses_link_with_a_midi_clock_in() {
+    let path = scratch("link-and-clock-in.js");
+    std::fs::write(&path, r#"note("c4")"#).expect("write score");
+    let out = run(&[
+        "play",
+        path.to_str().expect("utf-8 path"),
+        "--output",
+        "silent",
+        "--link",
+        "--midi-clock-in",
+        "x",
+        "--duration",
+        "1",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used with"));
+}
+
+#[test]
 fn trace_accepts_export_duration_spellings_without_rounding_seconds() {
     for (length, expected_seconds) in [
         ("3s", 3.0),
