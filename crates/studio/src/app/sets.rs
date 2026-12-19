@@ -1238,6 +1238,11 @@ impl App {
                 }
                 picker
             }
+            SetPrompt::CommandPalette => FilePicker::command_palette(
+                "M-x",
+                "runs command",
+                self.command_palette_candidates(),
+            ),
             SetPrompt::VimMappingsPath => {
                 let mut picker =
                     FilePicker::text("Vim mappings path", "read Vim mappings from this file");
@@ -1367,6 +1372,10 @@ impl App {
                 "edit a source - cut it down to a domain, such as github.com, to allow all of it · Enter allows · Esc back"
                     .into()
             }
+            SetPrompt::CommandPalette => {
+                "M-x - type to filter commands · ↑/↓ or ^N/^P select · Enter runs · Esc cancels"
+                    .into()
+            }
             SetPrompt::VimMappingsPath => {
                 "Vim mappings path - type a full path · Enter keeps · Esc back".into()
             }
@@ -1444,6 +1453,7 @@ impl App {
                     | SetPrompt::ImportStrudel
                     | SetPrompt::ImportMidi => "import cancelled",
                     SetPrompt::ConfirmLeaveCollab => "stayed in the shared session",
+                    SetPrompt::CommandPalette => "command palette cancelled",
                     _ => "set prompt closed",
                 }
                 .into();
@@ -1609,6 +1619,11 @@ impl App {
                 }
                 SetPrompt::LocalSampleFolder => self.choose_local_sample_folder(&path),
                 SetPrompt::EditSource => self.edit_typed_source(&path.to_string_lossy()),
+                SetPrompt::CommandPalette => {
+                    let id = path.to_string_lossy().into_owned();
+                    self.close_set_prompt();
+                    self.execute_command_palette(&id);
+                }
                 SetPrompt::VimMappingsPath => {
                     if path.is_absolute() {
                         self.close_set_prompt();
@@ -2622,6 +2637,87 @@ pub(super) enum SetSwitch {
     New,
 }
 
+impl App {
+    /// Open the `M-x` searchable command palette over all Studio actions.
+    pub(super) fn open_command_palette(&mut self) {
+        self.emacs_prefix = None;
+        self.open_set_prompt(SetPrompt::CommandPalette);
+    }
+
+    fn command_palette_candidates(&self) -> Vec<Candidate> {
+        let mut items = Vec::new();
+        for action in BindAction::ALL {
+            if action.panel_letter().is_some() {
+                continue;
+            }
+            let detail = self.keybinds.hint(action);
+            items.push(Candidate {
+                label: format!("{} · {}", action.key(), action.label()),
+                detail,
+                path: PathBuf::from(format!("bind:{}", action.key())),
+            });
+        }
+        let extras = [
+            ("collab-host", "host shared / LAN session", "collab"),
+            ("collab-join", "join shared / LAN session", "collab"),
+            ("collab-leave", "leave shared session", "collab"),
+            ("collab-copy-link", "copy session invitation link", "collab"),
+            ("collab-panel", "toggle session details panel", "collab"),
+            ("line-numbers", "toggle line numbers", "view"),
+            ("keybindings-default", "editor keybindings: Default", "mode"),
+            ("keybindings-vim", "editor keybindings: Vim", "mode"),
+            ("keybindings-emacs", "editor keybindings: Emacs", "mode"),
+        ];
+        for (id, label, detail) in extras {
+            items.push(Candidate {
+                label: format!("{id} · {label}"),
+                detail: detail.into(),
+                path: PathBuf::from(format!("extra:{id}")),
+            });
+        }
+        items
+    }
+
+    fn set_editor_keybindings_mode(&mut self, mode: crate::editor::EditorKeybindings) {
+        self.ui_settings.editor_keybindings = mode;
+        self.emacs_prefix = None;
+        self.emacs_mark = None;
+        self.prefs.set_ui_settings(&self.ui_settings);
+        self.save_prefs_soon();
+        self.keybinds.set_editor_keybindings(mode);
+        self.sync_editor_keybindings();
+        self.status = format!("editor keybindings: {}", mode.label());
+        self.dirty_frame = true;
+    }
+
+    fn execute_command_palette(&mut self, id: &str) {
+        if let Some(key) = id.strip_prefix("bind:") {
+            if let Some(action) = BindAction::ALL.into_iter().find(|a| a.key() == key) {
+                let _ = self.dispatch_bind_action(action, false);
+            }
+            return;
+        }
+        match id.strip_prefix("extra:") {
+            Some("collab-host") => self.new_collab_session(),
+            Some("collab-join") => self.start_join_collab_session(),
+            Some("collab-leave") => self.request_leave_collab_session(),
+            Some("collab-copy-link") => self.copy_session_link(),
+            Some("collab-panel") => self.toggle_collab_panel(),
+            Some("line-numbers") => self.toggle_line_numbers(),
+            Some("keybindings-default") => {
+                self.set_editor_keybindings_mode(crate::editor::EditorKeybindings::Default)
+            }
+            Some("keybindings-vim") => {
+                self.set_editor_keybindings_mode(crate::editor::EditorKeybindings::Vim)
+            }
+            Some("keybindings-emacs") => {
+                self.set_editor_keybindings_mode(crate::editor::EditorKeybindings::Emacs)
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Which of the File menu's prompts is up: a set to open, a recent one,
 /// a new name for this set, or the folder new sets are made in.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2668,6 +2764,8 @@ pub(super) enum SetPrompt {
     /// A source of the permissions page, to cut down to its domain. Which
     /// one is in `editing_source`.
     EditSource,
+    /// Searchable command palette (`M-x` / `Alt+x`).
+    CommandPalette,
     VimMappingsPath,
     /// A folder of samples, or a pack's address, to import for every set.
     AddSampleSource,

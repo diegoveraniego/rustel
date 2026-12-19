@@ -104,6 +104,9 @@ impl HelpContext {
             Self::Editor if keybinds.editor_keybindings() == EditorKeybindings::Vim => {
                 "Built-in Vim bindings. Custom mappings can override these keys."
             }
+            Self::Editor if keybinds.editor_keybindings() == EditorKeybindings::Emacs => {
+                "Built-in Emacs bindings (C-f/b/n/p/a/e, C-k/w/y, C-Space mark, C-c C-c eval, M-x palette)."
+            }
             Self::Editor => "Type normally; this is a modeless source editor.",
             Self::SceneRename => "The scene name is being edited; the score stays untouched.",
             Self::SceneLearn => "The current scene is waiting for a MIDI pad press.",
@@ -438,6 +441,13 @@ impl HelpContext {
                         "move / delete a line in Normal mode",
                     ),
                     (":42 Enter".to_owned(), "go to line 42 in Normal mode"),
+                ];
+            }
+            Self::Editor if keybinds.editor_keybindings() == EditorKeybindings::Emacs => {
+                rows = [
+                    ("C-c C-c · C-x C-s".to_owned(), "evaluate / play score"),
+                    ("C-c C-s · C-g".to_owned(), "stop audio / cancel mark"),
+                    ("M-x · C-x 2/1/o".to_owned(), "command palette / split panes"),
                 ];
             }
             Self::Editor => {

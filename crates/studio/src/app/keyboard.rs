@@ -566,6 +566,9 @@ impl App {
     /// learnt over the action retires the letter, so it is not recovered.
     /// An Option digit is the strip's own: it names a score on the strip.
     fn alt_panel_action_applies(&self, letter: char) -> bool {
+        if letter == 'x' && self.set_prompt.is_none() {
+            return true;
+        }
         if letter.is_ascii_digit() {
             return self.strip_digit_applies(letter);
         }
@@ -637,7 +640,7 @@ impl App {
             && allow_modal_keys
             && self.editor_accepts_raw_paste()
             && let Event::Key(key) = &terminal_event
-            && super::vim::dispatch(self, *key)?
+            && (super::vim::dispatch(self, *key)? || super::emacs::dispatch(self, *key)?)
         {
             return Ok(());
         }
@@ -653,6 +656,10 @@ impl App {
         let paste = matches!(&terminal_event, Event::Paste(_));
         if pointer_press || paste || matches!(&terminal_event, Event::FocusLost) {
             super::vim::flush_pending(self)?;
+            super::emacs::cancel_pending(self);
+            if pointer_press {
+                self.emacs_mark = None;
+            }
         }
         // Vim's `:` line takes a paste as typed text, as the find bar does.
         if let Event::Paste(text) = &terminal_event
@@ -974,6 +981,11 @@ impl App {
             return Ok(true);
         }
         if self.help_press(key) {
+            return Ok(true);
+        }
+        // Global `M-x` (`Alt+x`) searchable command palette across all editing modes.
+        if alt && !primary && letter == Some('x') && self.set_prompt.is_none() {
+            self.open_command_palette();
             return Ok(true);
         }
         if self.retired_editor_binding(key) || self.retired_panel_toggle(key) {

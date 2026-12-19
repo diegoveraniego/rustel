@@ -543,6 +543,10 @@ pub(super) fn keybinds_footer_hint(
             _ => {}
         }
     }
+    if settings.editor_keybindings == EditorKeybindings::Emacs {
+        return "Emacs: C-c C-c eval · C-x 2/1/o split · M-x commands · Enter: rebind · Esc: close"
+            .to_owned();
+    }
     "Enter: rebind a key or a control · Del: terminal default · Tab: pages · Esc: close".to_owned()
 }
 

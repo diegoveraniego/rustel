@@ -130,19 +130,27 @@ fn picker_key_inner(
             }
             None => PickerKey::Handled,
         },
-        KeyCode::Up if !picker.typing => {
+        KeyCode::Up if !picker.typing || picker.filter_candidates => {
             picker.move_by(-1);
             PickerKey::Handled
         }
-        KeyCode::Down if !picker.typing => {
+        KeyCode::Down if !picker.typing || picker.filter_candidates => {
+            picker.move_by(1);
+            PickerKey::Handled
+        }
+        KeyCode::Char('p' | 'P') if primary && picker.filter_candidates => {
+            picker.move_by(-1);
+            PickerKey::Handled
+        }
+        KeyCode::Char('n' | 'N') if primary && picker.filter_candidates => {
             picker.move_by(1);
             PickerKey::Handled
         }
         KeyCode::PageUp | KeyCode::PageDown => {
-            if !picker.typing {
+            if !picker.typing || picker.filter_candidates {
                 picker.selected = page_selection(
                     picker.selected,
-                    picker.candidates.len(),
+                    picker.row_count(),
                     page,
                     code == KeyCode::PageDown,
                 );

@@ -164,6 +164,7 @@ mod completion;
 mod controllers;
 mod device_picker;
 mod editing;
+mod emacs;
 mod error_navigation;
 mod evaluation;
 mod evaluation_flash;
@@ -1013,6 +1014,10 @@ struct App {
     collab_sessions: HashMap<SceneId, collab::SharedScene>,
     /// Server chosen for an in-progress Create / Join flow.
     pending_collab_server: Option<super::prefs::CollabServerPref>,
+    /// Pending Emacs prefix chord (`C-x` or `C-c`) when Emacs keybindings are active.
+    emacs_prefix: Option<emacs::EmacsPrefix>,
+    /// Scene currently holding an active Emacs mark (`C-Space`).
+    emacs_mark: Option<SceneId>,
     /// Draft server being assembled in the Settings > Collab add wizard.
     pending_collab_draft: Option<collab::PendingCollabServerDraft>,
     /// A room waiting for the name to join it as.
@@ -1905,6 +1910,8 @@ impl App {
             lint: HashMap::new(),
             collab_sessions: HashMap::new(),
             pending_collab_server: None,
+            emacs_prefix: None,
+            emacs_mark: None,
             pending_collab_draft: None,
             pending_session: None,
             leave_armed: None,

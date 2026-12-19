@@ -330,6 +330,9 @@ pub struct FilePicker {
     /// Fixed choice list only (e.g. a confirmation dialog): no text field and
     /// no typing mode.
     pub choice_only: bool,
+    /// Typing filters `candidates` live (command palette / `M-x`): Enter picks
+    /// the highlighted visible candidate rather than submitting raw typed text.
+    pub filter_candidates: bool,
     /// Optional explanatory line drawn in place of the input field when
     /// `choice_only` is set.
     pub prompt_note: Option<String>,
@@ -368,6 +371,7 @@ impl FilePicker {
             literal: false,
             folders: false,
             choice_only: false,
+            filter_candidates: false,
             prompt_note: None,
             error: None,
             scroll: std::cell::Cell::new(0),
@@ -422,6 +426,54 @@ impl FilePicker {
         picker
     }
 
+    /// A searchable command palette (`M-x`): typing filters `candidates` live
+    /// and Enter runs the highlighted match.
+    pub fn command_palette(title: &str, verb: &str, candidates: Vec<Candidate>) -> Self {
+        let mut picker = Self::new(title, verb, candidates, Path::new("."));
+        picker.browsable = false;
+        picker.typing = true;
+        picker.filter_candidates = true;
+        picker.label = "M-x";
+        picker
+    }
+
+    /// Candidates currently visible, applying live substring filtering when
+    /// `filter_candidates` is active.
+    pub fn visible_candidates(&self) -> Vec<&Candidate> {
+        if !self.filter_candidates {
+            return self.candidates.iter().collect();
+        }
+        let query = self.path.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return self.candidates.iter().collect();
+        }
+        let terms: Vec<&str> = query.split_whitespace().collect();
+        let mut prefix = Vec::new();
+        let mut label_hit = Vec::new();
+        let mut other = Vec::new();
+        for candidate in &self.candidates {
+            let label = candidate.label.to_ascii_lowercase();
+            let detail = candidate.detail.to_ascii_lowercase();
+            let slug = candidate.path.to_string_lossy().to_ascii_lowercase();
+            if !terms
+                .iter()
+                .all(|term| label.contains(term) || detail.contains(term) || slug.contains(term))
+            {
+                continue;
+            }
+            if label.starts_with(&query) || slug.starts_with(&query) {
+                prefix.push(candidate);
+            } else if terms.iter().all(|term| label.contains(term) || slug.contains(term)) {
+                label_hit.push(candidate);
+            } else {
+                other.push(candidate);
+            }
+        }
+        prefix.extend(label_hit);
+        prefix.extend(other);
+        prefix
+    }
+
     pub fn browsing(&self) -> bool {
         self.browser.is_some()
     }
@@ -472,7 +524,7 @@ impl FilePicker {
     }
 
     pub fn move_by(&mut self, delta: isize) {
-        let count = self.candidates.len();
+        let count = self.row_count();
         if count == 0 {
             return;
         }
@@ -573,7 +625,7 @@ impl FilePicker {
 
     /// Back to the list, where there is one.
     pub fn stop_typing(&mut self) -> bool {
-        if self.candidates.is_empty() {
+        if self.candidates.is_empty() || self.filter_candidates {
             return false;
         }
         self.typing = false;
@@ -588,6 +640,9 @@ impl FilePicker {
         self.path.insert(at, character);
         self.caret += 1;
         self.anchor = self.caret;
+        if self.filter_candidates {
+            self.selected = 0;
+        }
         self.error = None;
     }
 
@@ -622,6 +677,9 @@ impl FilePicker {
             self.caret -= 1;
             self.anchor = self.caret;
         }
+        if self.filter_candidates {
+            self.selected = 0;
+        }
         self.error = None;
     }
 
@@ -630,6 +688,9 @@ impl FilePicker {
         if !self.remove_selection() && self.caret < self.chars() {
             let (from, to) = (self.byte_at(self.caret), self.byte_at(self.caret + 1));
             self.path.replace_range(from..to, "");
+        }
+        if self.filter_candidates {
+            self.selected = 0;
         }
         self.error = None;
     }
@@ -696,6 +757,12 @@ impl FilePicker {
     /// the cursor while browsing (a folder is not a choice, Enter goes into
     /// it), else the row.
     pub fn choice(&self) -> Option<PickerChoice> {
+        if self.filter_candidates {
+            return self
+                .visible_candidates()
+                .get(self.selected)
+                .map(|candidate| PickerChoice::Candidate(candidate.path.clone()));
+        }
         if self.typing {
             let typed = self.path.trim();
             if self.literal {
@@ -722,8 +789,11 @@ impl FilePicker {
         match self.browser.as_mut() {
             Some(browser) => browser.selected = row.min(browser.entries.len().saturating_sub(1)),
             None => {
-                self.selected = row.min(self.candidates.len().saturating_sub(1));
-                self.typing = false;
+                let count = self.row_count();
+                self.selected = row.min(count.saturating_sub(1));
+                if !self.filter_candidates {
+                    self.typing = false;
+                }
             }
         }
     }
@@ -750,9 +820,10 @@ impl FilePicker {
     }
 
     /// How many rows the list up now has.
-    fn row_count(&self) -> usize {
+    pub fn row_count(&self) -> usize {
         match &self.browser {
             Some(browser) => browser.entries.len(),
+            None if self.filter_candidates => self.visible_candidates().len(),
             None => self.candidates.len(),
         }
     }
@@ -969,8 +1040,8 @@ impl ratatui::widgets::Widget for FilePickerView<'_> {
                 .collect(),
             None => self
                 .picker
-                .candidates
-                .iter()
+                .visible_candidates()
+                .into_iter()
                 .map(|candidate| (candidate.label.clone(), candidate.detail.clone(), false))
                 .collect(),
         };
@@ -982,7 +1053,8 @@ impl ratatui::widgets::Widget for FilePickerView<'_> {
             .skip(first)
             .take(usize::from(list.height))
         {
-            let selected = row == selected_index && !self.picker.typing;
+            let selected =
+                row == selected_index && (!self.picker.typing || self.picker.filter_candidates);
             let style = if selected {
                 Style::default()
                     .fg(theme.selection_text)

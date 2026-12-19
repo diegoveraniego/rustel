@@ -24,6 +24,7 @@ pub enum EditorKeybindings {
     #[default]
     Default,
     Vim,
+    Emacs,
 }
 
 impl EditorKeybindings {
@@ -31,6 +32,7 @@ impl EditorKeybindings {
         match self {
             Self::Default => "default",
             Self::Vim => "vim",
+            Self::Emacs => "emacs",
         }
     }
 
@@ -38,6 +40,7 @@ impl EditorKeybindings {
         match self {
             Self::Default => "Default",
             Self::Vim => "Vim",
+            Self::Emacs => "Emacs",
         }
     }
 
@@ -45,6 +48,7 @@ impl EditorKeybindings {
         match key {
             "default" => Some(Self::Default),
             "vim" => Some(Self::Vim),
+            "emacs" => Some(Self::Emacs),
             _ => None,
         }
     }
@@ -52,7 +56,8 @@ impl EditorKeybindings {
     pub fn cycle(&mut self) {
         *self = match self {
             Self::Default => Self::Vim,
-            Self::Vim => Self::Default,
+            Self::Vim => Self::Emacs,
+            Self::Emacs => Self::Default,
         };
     }
 }
@@ -190,7 +195,7 @@ impl Editor {
     }
 
     pub(crate) fn vim_is_insert(&self) -> bool {
-        self.vim.keybindings == EditorKeybindings::Default || self.vim.mode == Mode::Insert
+        self.vim.keybindings != EditorKeybindings::Vim || self.vim.mode == Mode::Insert
     }
 
     /// Whether typed text lands at the caret now. Normal editing always
