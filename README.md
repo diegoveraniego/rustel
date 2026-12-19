@@ -36,43 +36,43 @@ command line, your preferred editor, or its embedded terminal Studio.
 Play synths, samples, Csound orchestras, and VST3 instruments and effects. Control MIDI/OSC
 devices, add live visuals, and export audio. No browser is required.
 
-## Fork additions (LAN collab, NixOS flake & Emacs themes)
+## About this fork (AI-assisted prototype)
 
-This fork of [tzfm/rustel](https://github.com/tzfm/rustel) adds built-in **LAN (Troop-style) collaboration**, a **NixOS `flake.nix` devShell**, and an optional **506 Emacs theme pack**.
+This is an **AI-assisted experimental fork** of [tzfm/rustel](https://github.com/tzfm/rustel) exploring a self-contained solution for **collaborative live coding on a LAN**, inspired by [Troop](https://github.com/Qirky/Troop). It also includes a convenience NixOS `flake.nix` devShell and an optional Emacs/Base16 theme pack.
 
-### 1. Built-in LAN collaboration (no external server or browser)
+### 1. Built-in LAN collaboration (Troop-inspired)
 
-Jam on the same local network (or private VPN) directly from Studio:
+Jam on a local network (or private VPN) directly inside Studio — no external relay server or browser needed:
 
-- **Host**: open **Settings → Collaboration**, press `a`, choose **LAN (Troop)**, and set a bind address + evaluation mode, e.g. `http://0.0.0.0:57890?mode=anarchy` (modes: `anarchy`, `democracy`, `dictatorship`, `turn-taking`). Then pick **Scene → Collab → Host…** and send the copied invitation link privately.
-- **Guest**: no prior LAN server setup is required. Either paste the invitation link under **Scene → Collab → Join…** or launch directly from the terminal:
+- **Host**: open **Settings → Collaboration**, press `a`, choose **LAN (Troop)**, and enter a bind address with an evaluation mode (e.g. `http://0.0.0.0:57890?mode=anarchy`). Supported modes: `anarchy`, `democracy`, `dictatorship`, `turn-taking`. Then pick **Scene → Collab → Host…** and share the copied invitation link privately.
+- **Guest**: no prior LAN server setup needed. Paste the link under **Scene → Collab → Join…**, or launch from the terminal:
   ```sh
   rustel studio --join '<invitation link>' --link
   ```
-- **Privacy & transport**: invitation links (IP + 128-bit key) stay hidden in UI/logs by default (click the hidden link in the Collab panel to reveal/hide). Enable **Ableton Link** (`--link` or `Ctrl+P` → Link) on both machines for shared tempo/phase while the LAN room controls evaluation and room-wide Stop (`Ctrl+G` / `Ctrl+.`).
-- Allow the chosen TCP port (e.g. `57890`) through the host firewall on trusted private networks. Full details in [Studio guide — Hosting a LAN session](docs/studio.md#hosting-a-lan-session).
+- **Privacy & sync**: invitation links (IP + 128-bit key) stay hidden by default in UI, dialogs, and logs (click the hidden link in the Collab panel to reveal/hide). Enable **Ableton Link** (`--link` or `Ctrl+P` → Link) on both machines for shared tempo/phase while the LAN room controls evaluation and room-wide Stop (`Ctrl+G` / `Ctrl+.`).
+- Open the chosen TCP port (e.g. `57890`) in the host firewall on trusted private networks only (traffic is unencrypted WebSockets). Full details in [Studio guide — Hosting a LAN session](docs/studio.md#hosting-a-lan-session).
 
-### 2. Building and running on NixOS (`flake.nix`)
+### 2. NixOS convenience `flake.nix`
 
-Clone this branch and run inside the included Nix devShell (reads `rust-toolchain.toml` and provides the required graphics/audio libraries):
+Run directly inside the included Nix devShell (reads `rust-toolchain.toml` and provides the required graphics/audio runtime libraries):
 
 ```sh
-git clone -b feat/lan-collab https://github.com/diegoveraniego/rustel.git
+git clone https://github.com/diegoveraniego/rustel.git
 cd rustel
 nix --extra-experimental-features 'nix-command flakes' develop -c \
   cargo run --locked --profile local -p rustel -- studio
 ```
 
-To join a LAN host with Ableton Link clock sync:
+Join a host with Ableton Link enabled:
 
 ```sh
 nix --extra-experimental-features 'nix-command flakes' develop -c \
   cargo run --locked --profile local -p rustel -- studio --join '<invitation link>' --link
 ```
 
-### 3. Optional 506 Emacs themes pack (Base16, Doom & Emacs built-ins)
+### 3. Optional 506 Emacs & Base16 themes pack
 
-Install the ported theme JSON files into `~/.rustel/themes` from the [lan-v0.1 release](https://github.com/diegoveraniego/rustel/releases/tag/lan-v0.1):
+Install the ported JSON themes into `~/.rustel/themes` from the [lan-v0.1 release](https://github.com/diegoveraniego/rustel/releases/tag/lan-v0.1):
 
 ```sh
 mkdir -p ~/.rustel/themes
@@ -80,7 +80,13 @@ curl -L https://github.com/diegoveraniego/rustel/releases/download/lan-v0.1/rust
   | tar -xzf - -C ~/.rustel/themes
 ```
 
-Restart Studio (or open **Settings → Theme**) to pick any of the installed themes.
+Open **Settings → Theme** in Studio to select any installed theme.
+
+### Licensing & attribution
+
+- **Rustel & this fork's code changes**: licensed under [AGPL-3.0-or-later](LICENSE), following upstream [tzfm/rustel](https://github.com/tzfm/rustel) (see [NOTICE.md](NOTICE.md)).
+- **Inspiration**: LAN evaluation modes are inspired by [Troop](https://github.com/Qirky/Troop) (GPL-3.0); this implementation is written from scratch in Rust on top of Rustel's existing CRDT collab layer.
+- **Optional theme pack (`rustel-emacs-themes.tar.gz`)**: palette ports converted to Rustel's JSON theme format from upstream theme projects — Base16 (378, MIT), Doom Emacs Themes (77, MIT), Doric Themes (28, GPL-3.0-or-later), GNU Emacs built-in themes (15, GPL-3.0-or-later), and Modus Themes (8, GPL-3.0-or-later). All rights and licenses remain with their respective authors.
 
 ## What you get
 
