@@ -448,6 +448,10 @@ fn a_render_goes_through_the_plugin_a_score_names() {
             r#".vst("rustel fixture", { preset: "Nowhere" })"#,
             r#"Rustel Fixture has no preset "Nowhere""#,
         ),
+        (
+            r#".vst("rustel fixture", { 'preset': "Nowhere" })"#,
+            r#"Rustel Fixture has no preset "Nowhere""#,
+        ),
     ] {
         let (passed, report) = check(call);
         assert!(!passed && report.contains(line), "{call}: {report}");
