@@ -2448,6 +2448,30 @@ stack(s("bd*4"), note("c2 eb2").s("acid"))
     );
 }
 
+/// A SynthDef in an untagged template or in a text a name holds is read
+/// as the engine reads it, escapes and all.
+#[cfg(feature = "supercollider")]
+#[test]
+fn a_synthdef_given_as_a_plain_text_is_a_valid_sound() {
+    let library = SampleLibrary::empty();
+    library
+        .register_trusted_custom(r#"{"bd":["http://127.0.0.1:9/bd.wav"]}"#, None)
+        .expect("banks");
+    let def = r"SynthDef(\\bell, { |out=0, freq=440| Out.ar(out, SinOsc.ar(freq) * 0.1) }).add;";
+    for source in [
+        format!("supercollider(`{def}`)\n$: note(\"c4\").s(\"bell\")"),
+        format!("const def = '{def}';\nscd(def)\n$: note(\"c4\").s(\"bell\")"),
+    ] {
+        let diags = lint(&source, Language::Strudel, Some(&library));
+        assert!(diags.is_empty(), "{source}: {diags:?}");
+    }
+    let unused = format!("const def = '{def}';\n$: note(\"c4\").s(\"bell\")");
+    assert!(
+        !lint(&unused, Language::Strudel, Some(&library)).is_empty(),
+        "a text no SuperCollider call takes defines nothing"
+    );
+}
+
 #[test]
 fn init_tidal_lane_helpers_are_known_after_the_call() {
     let unknown = |source: &str| {
