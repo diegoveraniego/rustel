@@ -978,6 +978,21 @@ fn an_empty_sample_cache_variable_uses_the_default_folder() {
     );
 }
 
+#[test]
+fn samples_list_names_a_pack_two_requests_match_once() {
+    let output = ok_output(&[
+        "samples", "list", "--pack", "pi", "--pack", "piano", "--json",
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    let packs: Vec<&str> = report["packs"]
+        .as_array()
+        .expect("packs")
+        .iter()
+        .filter_map(|pack| pack["pack"].as_str())
+        .collect();
+    assert_eq!(packs, ["piano"]);
+}
+
 // -- samples -----------------------------------------------------------------
 
 #[test]

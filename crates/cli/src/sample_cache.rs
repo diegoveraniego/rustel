@@ -31,7 +31,7 @@ fn resolve_packs(
                     "no pack matches {request:?}: the shipped packs are {known}"
                 ));
             }
-            1 => found.push(matches[0].clone()),
+            1 => {}
             _ => {
                 // The first match wins, as a substring search on a shorter
                 // name does elsewhere; say the choice rather than leave it
@@ -48,8 +48,16 @@ fn resolve_packs(
                     } }),
                     || format!("{request:?} matches several packs ({names}); caching {selected}"),
                 );
-                found.push(matches[0].clone());
             }
+        }
+        // Two requests can name one pack, as `pi` and `piano` do: it is
+        // listed once.
+        let selected = matches[0];
+        if !found
+            .iter()
+            .any(|pack: &rustel_runtime::samples::DefaultSource| pack.name == selected.name)
+        {
+            found.push(selected.clone());
         }
     }
     Ok(found)
