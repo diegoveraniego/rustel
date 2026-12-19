@@ -112,6 +112,8 @@ pub struct LintContext {
     /// local-only samples (`local:`, Settings packs, set folder, other scenes'
     /// imports) and personal setup helpers that peers do not have.
     pub room: bool,
+    /// The bank aliases and voicings the setup registered.
+    pub setup_registrations: rustel_transpiler::SoundRegistrations,
 }
 
 impl LintContext {
@@ -123,6 +125,7 @@ impl LintContext {
         self.setup_has_dynamic_names |= definitions.has_dynamic_names
             || definitions.has_dynamic_globals
             || definitions.has_dynamic_methods;
+        self.setup_registrations = self.setup_registrations.and(definitions.registrations);
     }
 
     /// The context a text creates for itself and for whatever follows it.
@@ -149,7 +152,10 @@ impl LintContext {
             }
         }
         for source in sources {
-            for name in rustel_transpiler::setup_definitions(source).names {
+            let definitions = rustel_transpiler::setup_definitions(source);
+            context.setup_registrations =
+                context.setup_registrations.and(definitions.registrations);
+            for name in definitions.names {
                 if seen.insert(name.clone()) {
                     context.setup_names.push(name);
                 }
@@ -538,9 +544,11 @@ fn lint_with_scan(
     plugin_key_problems(source, &mut diagnostics);
     #[cfg(feature = "vst")]
     plugin_preset_problems(source, &mut diagnostics);
-    let registers_voicings = source.contains("addVoicings(");
-    let registers_bank_aliases = source.contains("aliasBank(");
-    let picks_dictionary = source.contains(".dict(") || source.contains("setDefaultVoicings(");
+    let registrations =
+        rustel_transpiler::SoundRegistrations::of(source).and(context.setup_registrations);
+    let registers_voicings = registrations.voicings;
+    let registers_bank_aliases = registrations.bank_aliases;
+    let picks_dictionary = source.contains(".dict(") || registrations.dictionary;
     // Sound names are judged only by a library that has its banks; an empty
     // one, or one still fetching manifests, knows too little to say no.
     let sounds = library.filter(|library| library.manifests_pending() == 0 && library.has_banks());

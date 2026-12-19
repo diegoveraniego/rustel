@@ -6567,6 +6567,13 @@ fn check_and_query_take_a_prebake() {
     let queried = ok_stdout(&["query", "--prebake", prebake, "-e", score, "--plain"]);
     assert!(queried.contains("3 events"), "{queried}");
     assert!(queried.contains("room:0.25"), "{queried}");
+    // The voicings a prebake picks are the ones a chord is checked in.
+    let voicings = scratch("prebake-voicings.js");
+    std::fs::write(&voicings, "setDefaultVoicings('lefthand')").expect("prebake");
+    let voicings = voicings.to_str().expect("utf-8 path");
+    let chord = r#"chord("CmM7").voicing().s("sine")"#;
+    let checked = ok_stdout(&["check", "--no-samples", "--prebake", voicings, "-e", chord]);
+    assert!(checked.contains("no issues found"), "{checked}");
     // A prebake that throws is one of the check's findings, in its JSON.
     let broken = scratch("prebake-throws.js");
     std::fs::write(&broken, "throw new Error('bad setup')").expect("prebake");

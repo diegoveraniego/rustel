@@ -1988,6 +1988,41 @@ pub struct SetupDefinitions {
     pub first_dynamic_method_offset: Option<usize>,
     /// Direct children of the program only.
     pub top_level_declarations: Vec<TopLevelDeclaration>,
+    /// The bank aliases and voicings the setup registers for later scores.
+    pub registrations: SoundRegistrations,
+}
+
+/// The sound names a text can make known to the code after it, by the calls
+/// that register them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SoundRegistrations {
+    /// `addVoicings(...)`: chord names of its own.
+    pub voicings: bool,
+    /// `aliasBank(...)`: bank names of its own.
+    pub bank_aliases: bool,
+    /// `setDefaultVoicings(...)`: a dictionary other than the default.
+    pub dictionary: bool,
+}
+
+impl SoundRegistrations {
+    /// Those `source` makes, read from its text.
+    pub fn of(source: &str) -> Self {
+        Self {
+            voicings: source.contains("addVoicings("),
+            bank_aliases: source.contains("aliasBank("),
+            dictionary: source.contains("setDefaultVoicings("),
+        }
+    }
+
+    /// Both sets of registrations.
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            voicings: self.voicings || other.voicings,
+            bank_aliases: self.bank_aliases || other.bank_aliases,
+            dictionary: self.dictionary || other.dictionary,
+        }
+    }
 }
 
 /// Maximum number of names expanded statically from one computed-key loop or
@@ -2212,6 +2247,7 @@ pub fn setup_definitions(source: &str) -> SetupDefinitions {
             first_dynamic_global_offset,
             first_dynamic_method_offset,
             top_level_declarations: top_level_declarations(&parsed.program),
+            registrations: SoundRegistrations::of(source),
         }
     })
     .unwrap_or_default()
