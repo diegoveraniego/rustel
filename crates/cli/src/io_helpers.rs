@@ -494,10 +494,13 @@ pub(crate) fn sample_import_failures(source: &str, session: &mut Session) -> Sam
             )
         })
     };
-    if session
-        .sample_library()
-        .is_some_and(|library| imports.iter().any(|import| loading(library, import)))
-    {
+    // An inline map registers in the background, so it is waited for too.
+    let inline = |import: &&rustel_runtime::sounds::SamplesImport| import.keys.is_some();
+    if session.sample_library().is_some_and(|library| {
+        imports
+            .iter()
+            .any(|import| loading(library, import) || inline(&import))
+    }) {
         session.wait_for_sample_loads(std::time::Duration::from_secs(5));
     }
     let mut failures = SampleImportFailures {
@@ -539,6 +542,27 @@ pub(crate) fn sample_import_failures(source: &str, session: &mut Session) -> Sam
                 to: import.to,
             }),
             None => failures.unplaced.push(message),
+        }
+    }
+    // An inline map has no text to look its state up by: its refusals
+    // come back as loader failures that name the map.
+    let mut inline_imports = imports.iter().filter(inline);
+    let inline_import = match (inline_imports.next(), inline_imports.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    };
+    for failure in session.take_sample_failures() {
+        if !failure.maps.iter().any(|map| map.starts_with('{')) {
+            continue;
+        }
+        match inline_import {
+            Some(import) => failures.placed.push(rustel_runtime::lint::Diagnostic {
+                level: rustel_runtime::lint::Level::Value,
+                message: failure.message,
+                from: import.from,
+                to: import.to,
+            }),
+            None => failures.unplaced.push(failure.message),
         }
     }
     let Some(library) = session.sample_library() else {

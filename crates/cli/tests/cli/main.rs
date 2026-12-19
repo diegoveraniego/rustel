@@ -5925,6 +5925,25 @@ fn a_refused_samples_import_is_reported_where_it_is_written() {
     );
 }
 
+/// An inline map that the engine refuses fails the check, as a quoted one does.
+#[test]
+fn a_refused_inline_samples_map_fails_the_check() {
+    for (map, words) in [
+        (
+            "http://127.0.0.1:9/k.wav",
+            "is not an allowed sample source",
+        ),
+        ("not-a-url", "names no scheme"),
+        ("file:///k.wav", "only http and https are allowed"),
+    ] {
+        let source = format!("samples({{ k: '{map}' }})\ns('k')");
+        let check = run(&["check", "-e", &source, "--no-samples"]);
+        let said = String::from_utf8_lossy(&check.stdout);
+        assert!(!check.status.success(), "{map}: {said}");
+        assert!(said.contains(words), "{map}: {said}");
+    }
+}
+
 // -- query: refusing a score that does not evaluate ---------------------
 
 /// `query` does not fall back to the mini parser when the JavaScript fails.
